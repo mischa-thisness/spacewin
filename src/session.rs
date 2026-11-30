@@ -1,0 +1,154 @@
+//! Crash-safe session & layout-tree persistence (`%USERPROFILE%\.local\state\spacewin\session.json`).
+//!
+//! Stores original pre-tiling window frames, manual float states, home monitors, and per-monitor
+//! `LayoutTree` split ratios keyed by `(hwnd, launched_at, exe)` so restarts and Gaming Mode
+//! lockdown/restore cycles preserve your exact layout without matching stale recycled HWNDs.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config;
+use crate::core::{LayoutTree, Rect};
+
+pub const SESSION_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedWindowSig {
+    pub hwnd: u32,
+    pub exe: String,
+    pub launched_at: u64,
+}
+
+impl SavedWindowSig {
+    #[must_use]
+    pub fn matches_live(&self, hwnd: u32, exe: &str, launched_at: u64) -> bool {
+        if self.hwnd != hwnd {
+            return false;
+        }
+        if self.launched_at != 0 && launched_at != 0 {
+            return self.launched_at == launched_at;
+        }
+        !self.exe.is_empty() && self.exe.eq_ignore_ascii_case(exe)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedSlot {
+    pub slot_id: u64,
+    pub sig: SavedWindowSig,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedMonitor {
+    pub tree: LayoutTree,
+    pub slots: Vec<SavedSlot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedOriginalFrame {
+    pub sig: SavedWindowSig,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedHomeMonitor {
+    pub sig: SavedWindowSig,
+    pub monitor_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionState {
+    pub version: u32,
+    pub monitors: HashMap<String, SavedMonitor>,
+    pub original_frames: Vec<SavedOriginalFrame>,
+    pub manual_floats: Vec<SavedWindowSig>,
+    pub home_monitors: Vec<SavedHomeMonitor>,
+}
+
+pub fn load_session(path: &Path) -> Option<SessionState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let state: SessionState = serde_json::from_str(&raw).ok()?;
+    if state.version != SESSION_VERSION {
+        return None;
+    }
+    Some(state)
+}
+
+pub fn save_session(path: &Path, state: &SessionState) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("failed to serialize session: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::write(path, &json)
+                .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+    }
+}
+
+pub fn clear_session() {
+    let p = config::session_path();
+    let _ = fs::remove_file(p);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Axis, SlotId};
+
+    #[test]
+    fn session_roundtrips_and_rejects_stale_hwnd_reuse() {
+        let dir = std::env::temp_dir().join(format!("spacewin-session-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let sig = SavedWindowSig {
+            hwnd: 0x1234,
+            exe: "chrome.exe".into(),
+            launched_at: 999_888_777,
+        };
+        let mut monitors = HashMap::new();
+        monitors.insert(
+            "DISPLAY-PRIMARY".into(),
+            SavedMonitor {
+                tree: LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2)]),
+                slots: vec![SavedSlot {
+                    slot_id: 1,
+                    sig: sig.clone(),
+                }],
+            },
+        );
+        let session = SessionState {
+            version: SESSION_VERSION,
+            monitors,
+            original_frames: vec![SavedOriginalFrame {
+                sig: sig.clone(),
+                rect: Rect::new(100, 100, 1200, 800),
+            }],
+            manual_floats: vec![sig.clone()],
+            home_monitors: vec![SavedHomeMonitor {
+                sig: sig.clone(),
+                monitor_id: "DISPLAY-PRIMARY".into(),
+            }],
+        };
+
+        save_session(&path, &session).expect("save session");
+        let loaded = load_session(&path).expect("load session");
+        assert_eq!(loaded, session);
+        assert!(sig.matches_live(0x1234, "chrome.exe", 999_888_777));
+        assert!(!sig.matches_live(0x1234, "chrome.exe", 111_222_333));
+        assert!(!sig.matches_live(0x9999, "chrome.exe", 999_888_777));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

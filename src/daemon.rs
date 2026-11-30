@@ -1,0 +1,802 @@
+//! Win32 hidden top-level message window, true 0%-idle event-driven loop, tray menu & flyout,
+//! transient OLED-safe Action HUD, live config watcher, power & hotkey host.
+
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{
+    POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, KillTimer, MSG, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+};
+
+use crate::config::{self, Config};
+use crate::engine::{CommandReply, Engine, FlyoutSnapshot, HudNotice, UiCommand};
+use crate::sw_log;
+use crate::win32::config_watch::{WM_CONFIG_CHANGED, spawn_config_watcher};
+use crate::win32::events::{WM_WINEVENT_WAKE, WinEventHooks, drain_win_events};
+use crate::win32::flyout::{FlyoutAction, FlyoutTab, FlyoutWindow, WM_FLYOUT_ACTION};
+use crate::win32::hotkeys::HotkeyRegistry;
+use crate::win32::hud::{ActionHud, HudGlyph, HudTone};
+use crate::win32::ipc::{IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
+use crate::win32::preview::PreviewOverlay;
+use crate::win32::tray::{
+    CMD_LAYOUT_COLUMNS, CMD_LAYOUT_DWINDLE, CMD_OPEN_CONFIG, CMD_OPEN_LOG, CMD_OPEN_PANEL,
+    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_RESTORE, CMD_RETILE, CMD_TOGGLE_PAUSE, TrayIcon, WM_TRAY_ICON,
+    allow_uipi_message, show_context_menu,
+};
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID {
+    data1: 0x6fe6_9556,
+    data2: 0x704a,
+    data3: 0x47a0,
+    data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+};
+
+const TIMER_TICK_ID: usize = 1;
+const NOTICE_TTL: Duration = Duration::from_secs(4);
+
+struct DaemonState {
+    hwnd: HWND,
+    engine: Engine,
+    preview: PreviewOverlay,
+    flyout: FlyoutWindow,
+    hud: ActionHud,
+    hotkeys: HotkeyRegistry,
+    hotkey_count: usize,
+    hotkey_conflicts: usize,
+    hotkey_warnings: Vec<String>,
+    config_error: Option<String>,
+    tray: Option<TrayIcon>,
+    ipc_rx: Receiver<IpcRequest>,
+    taskbar_created_msg: u32,
+    timer_armed: bool,
+    flyout_notice: Option<(String, Instant)>,
+}
+
+thread_local! {
+    static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Result<(), String> {
+    let _guard = SingleInstanceGuard::acquire()?;
+
+    let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let class_name: Vec<u16> = "SpaceWinDaemonHost\0".encode_utf16().collect();
+    let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(daemon_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinstance,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    // Hidden TOP-LEVEL window (NOT HWND_MESSAGE!) so WM_DISPLAYCHANGE, WM_DPICHANGED,
+    // WM_SETTINGCHANGE, WM_POWERBROADCAST, TaskbarCreated, and WM_ENDSESSION are delivered.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err("failed to create SpaceWin hidden top-level host window".into());
+    }
+
+    // Allow Medium-IL Explorer shell broadcasts through UIPI when \SpaceWin-Tray runs elevated.
+    allow_uipi_message(hwnd, taskbar_created_msg);
+    allow_uipi_message(hwnd, WM_TRAY_ICON);
+
+    let power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            hwnd,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    };
+
+    let _hooks = WinEventHooks::install(hwnd)?;
+    let preview = PreviewOverlay::new()?;
+    let flyout = FlyoutWindow::new(hwnd)?;
+    let hud = ActionHud::new()?;
+    let mut hotkeys = HotkeyRegistry::default();
+    let bindings = config.hotkeys.resolved_bindings();
+    let (reg_ok, reg_errs) = hotkeys.register_all(hwnd, &bindings);
+    let hotkey_conflicts = reg_errs.len();
+    sw_log!("registered {reg_ok} global hotkeys ({hotkey_conflicts} conflicts)");
+    for err in &reg_errs {
+        sw_log!("hotkey warning: {err}");
+    }
+
+    let layout = config.settings.layout;
+    let tray = enable_tray.then(|| TrayIcon::new(hwnd, start_paused, layout));
+    let ipc_rx = spawn_ipc_server(hwnd);
+    spawn_config_watcher(hwnd, config::config_path());
+    let engine = Engine::new(config, start_paused);
+
+    DAEMON.with(|slot| {
+        let mut state = DaemonState {
+            hwnd,
+            engine,
+            preview,
+            flyout,
+            hud,
+            hotkeys,
+            hotkey_count: reg_ok,
+            hotkey_conflicts,
+            hotkey_warnings: reg_errs,
+            config_error: None,
+            tray,
+            ipc_rx,
+            taskbar_created_msg,
+            timer_armed: false,
+            flyout_notice: None,
+        };
+        sync_timer_and_tray(&mut state);
+        *slot.borrow_mut() = Some(state);
+    });
+
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Clean teardown
+    DAEMON.with(|slot| {
+        if let Some(mut state) = slot.borrow_mut().take() {
+            state.flyout.hide();
+            state.hud.hide();
+            state.preview.hide();
+            state.hotkeys.unregister_all(state.hwnd);
+            drop(state.tray);
+            drop(state.flyout);
+            drop(state.hud);
+        }
+    });
+
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_TICK_ID);
+        if power_notify != 0 {
+            let _ = UnregisterPowerSettingNotification(power_notify);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+    sw_log!("SpaceWin daemon exited cleanly");
+    Ok(())
+}
+
+unsafe extern "system" fn daemon_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Handle right-click tray menu OUTSIDE the DAEMON RefCell borrow so the modal menu loop
+    // never blocks incoming WinEvents, timers, or IPC calls.
+    if msg == WM_TRAY_ICON {
+        let ev = (lparam & 0xFFFF) as u32;
+        if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+            let menu_args = DAEMON.with(|slot| {
+                let Ok(mut guard) = slot.try_borrow_mut() else {
+                    return None;
+                };
+                let state = guard.as_mut()?;
+                state.flyout.hide();
+                Some((
+                    state.hwnd,
+                    state.engine.paused,
+                    state.engine.config.settings.layout,
+                    state.engine.tiled_count(),
+                ))
+            });
+            if let Some((host_hwnd, paused, layout, tiled_count)) = menu_args {
+                let cmd_id = show_context_menu(host_hwnd, paused, layout, tiled_count);
+                if cmd_id != 0 {
+                    DAEMON.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut()
+                            && let Some(state) = guard.as_mut()
+                        {
+                            handle_tray_menu_command(state, cmd_id);
+                        }
+                    });
+                }
+            }
+            return 0;
+        }
+    }
+
+    let handled = DAEMON.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+
+        if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
+            if let Some(tray) = state.tray.as_mut() {
+                tray.add_or_restore(state.engine.paused, state.engine.config.settings.layout);
+            }
+            return true;
+        }
+
+        match msg {
+            WM_WINEVENT_WAKE => {
+                let events = drain_win_events();
+                state.engine.handle_win_events(events, &mut state.preview);
+                sync_timer_and_tray(state);
+                true
+            }
+            WM_TIMER if wparam == TIMER_TICK_ID => {
+                let events = drain_win_events();
+                state.engine.handle_win_events(events, &mut state.preview);
+                state.engine.tick(&mut state.preview);
+                state.hud.poll_expire();
+                if state.flyout.is_visible() {
+                    let expired = state
+                        .flyout_notice
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() >= NOTICE_TTL);
+                    if expired {
+                        state.flyout_notice = None;
+                        refresh_visible_flyout(state);
+                    }
+                }
+                sync_timer_and_tray(state);
+                true
+            }
+            WM_HOTKEY => {
+                let id = wparam as i32;
+                if let Some(cmd) = state.hotkeys.command_for(id).map(str::to_owned) {
+                    let reply = state.engine.execute_command(&cmd, &mut state.preview);
+                    handle_reply_side_effects(state, &reply, true);
+                }
+                true
+            }
+            WM_IPC_WAKE => {
+                while let Ok(req) = state.ipc_rx.try_recv() {
+                    let trimmed = req.command.trim();
+                    if trimmed.eq_ignore_ascii_case("hud-test") {
+                        let (wa, dpi, mon) = state.engine.active_display_for_hud();
+                        state.hud.show(
+                            wa,
+                            dpi,
+                            "SpaceWin v0.2.0",
+                            Some(&format!("Dwindle · {mon}")),
+                            HudTone::Sky,
+                            HudGlyph::Dwindle,
+                        );
+                        sync_timer_and_tray(state);
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "message": "hud shown",
+                            "data": { "hud_hwnd": state.hud.hwnd_u32() }
+                        })
+                        .to_string();
+                        let _ = req.reply.send(resp);
+                        continue;
+                    }
+
+                    let mut reply = state.engine.execute_command(trimmed, &mut state.preview);
+                    if trimmed.eq_ignore_ascii_case("status")
+                        && let Some(serde_json::Value::Object(ref mut map)) = reply.data
+                    {
+                        map.insert(
+                            "flyout_hwnd".into(),
+                            serde_json::json!(state.flyout.hwnd_u32()),
+                        );
+                        map.insert(
+                            "flyout_visible".into(),
+                            serde_json::json!(state.flyout.is_visible()),
+                        );
+                        map.insert("hud_hwnd".into(), serde_json::json!(state.hud.hwnd_u32()));
+                        map.insert(
+                            "hud_visible".into(),
+                            serde_json::json!(state.hud.is_visible()),
+                        );
+                        map.insert(
+                            "timer_idle".into(),
+                            serde_json::json!(!state.timer_armed),
+                        );
+                        map.insert(
+                            "hotkey_conflicts".into(),
+                            serde_json::json!(state.hotkey_conflicts),
+                        );
+                        let anchor = state.tray.as_ref().and_then(TrayIcon::try_anchor_point);
+                        map.insert("tray_anchor".into(), serde_json::json!(anchor));
+                    }
+                    let json = serde_json::to_string(&reply)
+                        .unwrap_or_else(|_| "{\"ok\":false,\"message\":\"serialize error\"}".into());
+                    let _ = req.reply.send(json);
+                    handle_reply_side_effects(state, &reply, true);
+                }
+                true
+            }
+            WM_CONFIG_CHANGED => {
+                sw_log!("config.toml modified externally; auto-reloading");
+                let reply = state.engine.execute_command("reload", &mut state.preview);
+                if reply.ok {
+                    state.config_error = None;
+                    set_flyout_notice(state, "Auto-reloaded config.toml");
+                } else {
+                    sw_log!("config.toml auto-reload failed (kept previous valid config): {}", reply.message);
+                    state.config_error = Some(reply.message.clone());
+                    set_flyout_notice(state, "Config error (kept last valid)");
+                }
+                handle_reply_side_effects(state, &reply, true);
+                true
+            }
+            WM_FLYOUT_ACTION => {
+                let actions = state.flyout.drain_actions();
+                for action in actions {
+                    handle_flyout_action(state, action);
+                }
+                sync_timer_and_tray(state);
+                true
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                state.engine.on_display_topology_change(&mut state.preview);
+                refresh_visible_flyout(state);
+                sync_timer_and_tray(state);
+                true
+            }
+            WM_POWERBROADCAST if wparam as u32 == PBT_POWERSETTINGCHANGE => {
+                if lparam != 0 {
+                    let pbs = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+                    if guid_eq(&pbs.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE)
+                        && pbs.DataLength >= 4
+                    {
+                        // SAFETY: Win32 guarantees `DataLength` bytes follow `POWERBROADCAST_SETTING.Data`.
+                        let val =
+                            unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr().cast::<u32>()) };
+                        if val == 0 {
+                            state.flyout.hide();
+                            state.hud.hide();
+                        }
+                        state
+                            .engine
+                            .on_display_sleep_state(val == 0, &mut state.preview);
+                        sync_timer_and_tray(state);
+                    }
+                }
+                true
+            }
+            WM_TRAY_ICON => {
+                let ev = (lparam & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP {
+                    let anchor = state.tray.as_ref().and_then(TrayIcon::try_anchor_point);
+                    let snap = make_flyout_snapshot(state);
+                    state.flyout.toggle(anchor, snap);
+                    sync_timer_and_tray(state);
+                }
+                true
+            }
+            WM_QUERYENDSESSION => {
+                state.flyout.hide();
+                state.hud.hide();
+                state.preview.hide();
+                true
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    state.flyout.hide();
+                    state.hud.hide();
+                    if state.engine.config.settings.restore_on_quit {
+                        let _ = state.engine.restore_original_frames();
+                    } else {
+                        state.engine.flush_session();
+                    }
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+                true
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                true
+            }
+            _ => false,
+        }
+    });
+
+    if msg == WM_QUERYENDSESSION {
+        return 1;
+    }
+    if handled {
+        0
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+fn make_flyout_snapshot(state: &mut DaemonState) -> FlyoutSnapshot {
+    let notice = state
+        .flyout_notice
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < NOTICE_TTL)
+        .map(|(msg, _)| msg.clone());
+    state.engine.flyout_snapshot(
+        state.hotkey_count,
+        state.hotkey_conflicts,
+        state.hotkey_warnings.clone(),
+        state.config_error.clone(),
+        notice,
+    )
+}
+
+fn set_flyout_notice(state: &mut DaemonState, msg: impl Into<String>) {
+    state.flyout_notice = Some((msg.into(), Instant::now()));
+}
+
+fn refresh_visible_flyout(state: &mut DaemonState) {
+    if state.flyout.is_visible() {
+        let snap = make_flyout_snapshot(state);
+        state.flyout.update_snapshot(snap);
+    }
+}
+
+fn show_hud_notice(state: &mut DaemonState, notice: &HudNotice) {
+    if !state.engine.config.settings.show_hud {
+        return;
+    }
+    let (wa, dpi, _) = state.engine.active_display_for_hud();
+    state.hud.show(
+        wa,
+        dpi,
+        &notice.title,
+        notice.subtitle.as_deref(),
+        notice.tone,
+        notice.glyph,
+    );
+}
+
+fn handle_flyout_action(state: &mut DaemonState, action: FlyoutAction) {
+    match action {
+        FlyoutAction::TogglePause => {
+            let reply = state
+                .engine
+                .execute_command("toggle-pause", &mut state.preview);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::SetLayout(mode) => {
+            let msg = state.engine.set_layout_and_persist(mode);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::AdjustInnerGap(delta) => {
+            let msg = state.engine.adjust_inner_gap(delta);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::AdjustOuterGap(delta) => {
+            let msg = state.engine.adjust_outer_gap(delta);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::SetSingleMaxWidth(width) => {
+            let msg = state.engine.set_single_window_max_width(width);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleAutoPauseFullscreen => {
+            let msg = state.engine.toggle_auto_pause_fullscreen();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleRestoreOnQuit => {
+            let msg = state.engine.toggle_restore_on_quit();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleFocusFollowsMouse => {
+            let msg = state.engine.toggle_focus_follows_mouse();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleShowHud => {
+            let msg = state.engine.toggle_show_hud();
+            if !state.engine.config.settings.show_hud {
+                state.hud.hide();
+            }
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::CycleMonitorLayout(match_key, cur) => {
+            let msg = state.engine.cycle_monitor_layout(&match_key, cur);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleMonitorIgnore(match_key, currently_ignored) => {
+            let msg = state
+                .engine
+                .toggle_monitor_ignore(&match_key, currently_ignored);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::RemoveUserRule(idx) => {
+            let msg = state.engine.remove_user_rule(idx);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::Retile => {
+            let reply = state.engine.execute_command("retile", &mut state.preview);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::Restore => {
+            let reply = state.engine.execute_command("restore", &mut state.preview);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::Balance => {
+            let reply = state.engine.execute_command("balance", &mut state.preview);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::FlipAxis => {
+            let reply = state
+                .engine
+                .execute_command("flip-axis", &mut state.preview);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::FocusWindow(hwnd) => {
+            let _ = state.engine.focus_specific_hwnd(hwnd);
+        }
+        FlyoutAction::ToggleFloatWindow(hwnd) => {
+            let reply = state.engine.toggle_float_hwnd(hwnd);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::FloatRememberWindow(hwnd) => {
+            let reply = state.engine.float_and_remember_hwnd(hwnd);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::Refresh => {
+            set_flyout_notice(state, "Refreshed");
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::OpenConfig => {
+            let p = config::config_path();
+            let _ = config::ensure_default_config(&p);
+            open_shell_path(&p.to_string_lossy());
+        }
+        FlyoutAction::ReloadConfig => {
+            let reply = state.engine.execute_command("reload", &mut state.preview);
+            if reply.ok {
+                state.config_error = None;
+                set_flyout_notice(state, "Reloaded config.toml");
+            } else {
+                state.config_error = Some(reply.message.clone());
+                set_flyout_notice(state, "Config error");
+            }
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::OpenLog => {
+            let p = config::log_path();
+            open_shell_path(&p.to_string_lossy());
+        }
+        FlyoutAction::Quit => {
+            let reply = state.engine.execute_command("quit", &mut state.preview);
+            handle_reply_side_effects(state, &reply, false);
+        }
+    }
+}
+
+fn handle_tray_menu_command(state: &mut DaemonState, cmd_id: u32) {
+    match cmd_id {
+        CMD_OPEN_PANEL => {
+            let anchor = state.tray.as_ref().and_then(TrayIcon::try_anchor_point);
+            let snap = make_flyout_snapshot(state);
+            state.flyout.show(anchor, snap);
+            sync_timer_and_tray(state);
+            return;
+        }
+        CMD_LAYOUT_DWINDLE => {
+            let msg = state
+                .engine
+                .set_layout_and_persist(crate::core::LayoutMode::Dwindle);
+            set_flyout_notice(state, msg);
+            sync_timer_and_tray(state);
+            return;
+        }
+        CMD_LAYOUT_COLUMNS => {
+            let msg = state
+                .engine
+                .set_layout_and_persist(crate::core::LayoutMode::Columns);
+            set_flyout_notice(state, msg);
+            sync_timer_and_tray(state);
+            return;
+        }
+        _ => {}
+    }
+
+    let cmd = match cmd_id {
+        CMD_TOGGLE_PAUSE => Some("toggle-pause"),
+        CMD_RETILE => Some("retile"),
+        CMD_RESTORE => Some("restore"),
+        CMD_RELOAD_CONFIG => Some("reload"),
+        CMD_QUIT => Some("quit"),
+        CMD_OPEN_CONFIG => {
+            let p = config::config_path();
+            let _ = config::ensure_default_config(&p);
+            open_shell_path(&p.to_string_lossy());
+            None
+        }
+        CMD_OPEN_LOG => {
+            let p = config::log_path();
+            open_shell_path(&p.to_string_lossy());
+            None
+        }
+        _ => None,
+    };
+    if let Some(c) = cmd {
+        let reply = state.engine.execute_command(c, &mut state.preview);
+        handle_reply_side_effects(state, &reply, true);
+    }
+}
+
+fn handle_reply_side_effects(state: &mut DaemonState, reply: &CommandReply, allow_hud: bool) {
+    if reply.reload_hotkeys {
+        let bindings = state.engine.config.hotkeys.resolved_bindings();
+        let (n, errs) = state.hotkeys.register_all(state.hwnd, &bindings);
+        state.hotkey_count = n;
+        state.hotkey_conflicts = errs.len();
+        state.hotkey_warnings = errs;
+        sw_log!("reloaded {n} hotkeys ({} conflicts)", state.hotkey_conflicts);
+    }
+
+    if allow_hud
+        && let Some(hud_notice) = reply.hud.as_ref()
+    {
+        show_hud_notice(state, hud_notice);
+    }
+
+    if let Some(ui_cmd) = reply.ui_command {
+        let anchor = state.tray.as_ref().and_then(TrayIcon::try_anchor_point);
+        match ui_cmd {
+            UiCommand::Toggle => {
+                let snap = make_flyout_snapshot(state);
+                state.flyout.toggle(anchor, snap);
+            }
+            UiCommand::Show(tab) => {
+                if let Some(t) = tab {
+                    state.flyout.set_tab(match t {
+                        1 => FlyoutTab::Windows,
+                        2 => FlyoutTab::Keys,
+                        _ => FlyoutTab::Control,
+                    });
+                }
+                let snap = make_flyout_snapshot(state);
+                state.flyout.show(anchor, snap);
+            }
+            UiCommand::Hide => {
+                state.flyout.hide();
+            }
+        }
+    } else {
+        refresh_visible_flyout(state);
+    }
+
+    sync_timer_and_tray(state);
+
+    if reply.request_quit {
+        state.flyout.hide();
+        state.hud.hide();
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
+}
+
+/// Pure event-driven timer scheduler: arms exact one-shot deadlines (or 16 ms during active drags),
+/// and kills the timer completely when idle for 0.0% idle CPU & 0 wakeups/sec.
+fn sync_timer_and_tray(state: &mut DaemonState) {
+    if let Some(tray) = state.tray.as_mut() {
+        tray.update(state.engine.paused, state.engine.config.settings.layout);
+    }
+
+    let mut earliest: Option<Instant> = state.engine.next_timer_deadline();
+    if let Some(hud_due) = state.hud.hide_deadline() {
+        earliest = Some(match earliest {
+            Some(prev) if prev <= hud_due => prev,
+            _ => hud_due,
+        });
+    }
+    if state.flyout.is_visible()
+        && let Some((_, set_at)) = state.flyout_notice.as_ref()
+    {
+        let notice_due = *set_at + NOTICE_TTL;
+        earliest = Some(match earliest {
+            Some(prev) if prev <= notice_due => prev,
+            _ => notice_due,
+        });
+    }
+
+    match earliest {
+        Some(deadline) => {
+            let now = Instant::now();
+            let wait_ms = if deadline <= now {
+                16
+            } else {
+                deadline
+                    .duration_since(now)
+                    .as_millis()
+                    .clamp(16, 60_000) as u32
+            };
+            unsafe {
+                SetTimer(state.hwnd, TIMER_TICK_ID, wait_ms, None);
+            }
+            state.timer_armed = true;
+        }
+        None => {
+            if state.timer_armed {
+                unsafe {
+                    let _ = KillTimer(state.hwnd, TIMER_TICK_ID);
+                }
+                state.timer_armed = false;
+            }
+        }
+    }
+}
+
+fn open_shell_path(path: &str) {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
