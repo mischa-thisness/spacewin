@@ -5,6 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
+use spacewin::agent_server;
 use spacewin::config;
 use spacewin::win32::displays::enumerate_displays;
 use spacewin::win32::dpi::enable_per_monitor_v2;
@@ -53,10 +54,17 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         "check-conflicts" => run_check_conflicts(),
         "config" => run_config_cmd(&args[1..]),
-        "status" | "pause" | "resume" | "toggle-pause" | "retile" | "restore" | "layout"
-        | "focus" | "move" | "resize" | "balance" | "promote" | "rotate" | "focus-monitor"
-        | "float" | "float-remember" | "fullscreen" | "flip-axis" | "reload" | "ui"
-        | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test" | "quit" => {
+        "--mcp" | "mcp" => agent_server::run_stdio_mcp(),
+        "--mcp-config" | "mcp-config" => {
+            let client = args.get(1).map(String::as_str).unwrap_or("http");
+            let json = agent_server::format_mcp_config(client)?;
+            println!("{json}");
+            Ok(())
+        }
+        "status" | "windows" | "displays" | "tree" | "pause" | "resume" | "toggle-pause"
+        | "retile" | "restore" | "layout" | "focus" | "move" | "resize" | "balance" | "promote"
+        | "rotate" | "focus-monitor" | "float" | "float-remember" | "fullscreen" | "flip-axis"
+        | "reload" | "ui" | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test" | "quit" => {
             let joined = args.join(" ");
             let reply = ipc::send_command(&joined)?;
             println!("{reply}");
@@ -249,13 +257,16 @@ fn print_help() {
         r#"SpaceWin v{} — Native Windows 11 Automatic Window Reframer
 
 USAGE:
-  spacewin [start|daemon] [--paused] [--no-tray]  Launch background tray daemon
+  spacewin [start|daemon] [--paused] [--no-tray]  Launch background tray daemon + MCP (:18439)
   spacewin inspect [--json]                       Read-only live display & window diagnostic
   spacewin check-conflicts                        Detect FancyZones / Snap Assist / other WMs
   spacewin config <path|init>                     Show or create config.toml
+  spacewin --mcp                                  Run native zero-Python stdio MCP server
+  spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
+                                                  Print ready-to-paste MCP client JSON
 
-LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1):
-  spacewin status                                 Show daemon state JSON
+LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:18439):
+  spacewin status | windows | displays | tree     Show live daemon/window/display/tree JSON
   spacewin pause | resume | toggle-pause          Pause or resume automatic reframing
   spacewin retile                                 Force exact retile across all monitors
   spacewin restore                                Restore pre-tiling window frames and pause

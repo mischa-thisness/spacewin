@@ -1,0 +1,36 @@
+---
+name: spacewin
+description: Inspect and control Windows 11 automatic window tiling, Dwindle/Columns split trees, multi-monitor layouts, window rules, and reframing via SpaceWin's embedded MCP (:18439/mcp), REST/SSE API, or CLI with zero cloud dependency.
+---
+
+# SpaceWin — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect, arrange, focus, swap, resize, float, route across monitors, pause/resume, or troubleshoot Windows 11 window tiling with SpaceWin.
+
+## Preferred Control Ladder
+
+1. **MCP First (Fastest & Richest):**
+   - Connect via embedded Streamable HTTP at `http://127.0.0.1:18439/mcp` (running inside `spacewin-daemon.exe`), OR stdio via `spacewin.exe --mcp` / `python mcp/spacewin_mcp.py`.
+   - Call `spacewin_status` and `spacewin_list_windows` (or read `spacewin://status` / `spacewin://windows`) first before mutating layouts.
+2. **Local REST API / SSE (Non-MCP Agents):**
+   - Inspect live OpenAPI 3.1 schema at `GET http://127.0.0.1:18439/openapi.json` and manifest at `GET http://127.0.0.1:18439/.well-known/agent.json`.
+   - Read state via `GET /api/v1/status`, `/api/v1/windows`, `/api/v1/displays`, `/api/v1/config`; stream updates via `GET /api/v1/events`; execute actions via `POST /api/v1/tool/<tool_name>`.
+3. **CLI Fallback:**
+   - `spacewin inspect --json`, `spacewin status`, `spacewin windows`, `spacewin displays`, `spacewin tree`, `spacewin layout dwindle|columns`, `spacewin pause|resume|retile|restore|promote|rotate|balance`.
+
+## High-Signal Tool Selection
+
+- **Read current workspace state:** `spacewin_status`, `spacewin_list_windows`, `spacewin_layout_tree`
+- **Focus, swap, or rotate tiles:** `spacewin_focus_or_swap` (`operation`: `focus` | `swap` | `move` | `rotate`, `direction`: `left` | `right` | `up` | `down` | `next` | `prev`, or target by `hwnd` / `app`)
+- **Per-window actions:** `spacewin_window_action` (`float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio`, `promote_master`, `toggle_fullscreen`, `close_excluded_check`)
+- **Layout & spacing adjustments:** `spacewin_layout_mode` (`mode`: `dwindle` | `columns` | `toggle`, optional `monitor`, `flip_axis`, `equalize`, `inner_gap`, `outer_gap`, `single_window_max_width`)
+- **Immediate retile or frame restore:** `spacewin_reframe` (`scope`: `all` | `active` | `monitor`, `restore_frames`)
+- **Pause/resume auto-reframing:** `spacewin_pause_resume` (`pause` | `resume` | `toggle` | `status`)
+- **Persistent window/monitor rules:** `spacewin_rules` (`list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule`)
+- **Config management:** `spacewin_config` (`get`, `set`, `reload`)
+
+## Safety Guardrails
+
+- **Non-Destructive by Default:** Never close user windows; `close_excluded_check` is strictly a read-only eligibility/rule diagnostic.
+- **Zero Cloud & Secret Hygiene:** Never print or log `agent_remote_token` or `SPACEWIN_MCP_TOKEN`; `spacewin://config` automatically redacts tokens.
+- **Reversible Workspace Edits:** When experimenting with a major rearrangement, remember that `spacewin_reframe(restore_frames=true)` restores original pre-tiling window frames cleanly.

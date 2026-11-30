@@ -188,7 +188,7 @@ fn read_pipe_line(pipe: HANDLE) -> String {
             break;
         }
         acc.extend_from_slice(&buf[..read as usize]);
-        if acc.contains(&b'\n') || acc.len() >= 4096 {
+        if acc.contains(&b'\n') || acc.len() >= 65_536 {
             break;
         }
     }

@@ -1688,6 +1688,33 @@ impl Engine {
 
         match verb.to_ascii_lowercase().as_str() {
             "status" => self.cmd_status(),
+            "windows" => CommandReply {
+                ok: true,
+                message: "windows".into(),
+                data: Some(self.agent_windows_json(None, None, None, false)),
+                request_quit: false,
+                reload_hotkeys: false,
+                ui_command: None,
+                hud: None,
+            },
+            "displays" => CommandReply {
+                ok: true,
+                message: "displays".into(),
+                data: Some(self.agent_displays_json()),
+                request_quit: false,
+                reload_hotkeys: false,
+                ui_command: None,
+                hud: None,
+            },
+            "tree" => CommandReply {
+                ok: true,
+                message: "layout tree".into(),
+                data: Some(self.agent_layout_tree_json(None)),
+                request_quit: false,
+                reload_hotkeys: false,
+                ui_command: None,
+                hud: None,
+            },
             "pause" => {
                 self.paused = true;
                 self.active_gesture = None;
@@ -1895,22 +1922,7 @@ impl Engine {
     }
 
     fn cmd_status(&self) -> CommandReply {
-        let data = serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "paused": self.paused,
-            "fullscreen_suppressed": self.fullscreen_suppressed,
-            "layout": self.config.settings.layout.as_str(),
-            "displays": self.displays.len(),
-            "tiled_windows": self.hwnd_to_slot.len(),
-            "manual_floats": self.manual_floats.len(),
-            "learned_minimums": self.minimum_sizes.len(),
-            "uipi_skipped": self.access_denied_hwnds.len(),
-            "proc_cache_entries": self.proc_cache.len(),
-            "show_hud": self.config.settings.show_hud,
-            "monitor_overrides": self.config.monitors.len(),
-            "config_path": config::config_path(),
-            "session_path": config::session_path(),
-        });
+        let data = self.agent_status_json();
         CommandReply {
             ok: true,
             message: if self.paused { "paused" } else { "active" }.into(),
@@ -2725,6 +2737,1915 @@ impl Engine {
             "Could not focus window".to_owned()
         }
     }
+
+    // -----------------------------------------------------------------------
+    // AI-Native MCP / REST Engine Surface (10 Full Read & Write Tools)
+    // -----------------------------------------------------------------------
+
+    #[must_use]
+    pub fn agent_status_json(&self) -> serde_json::Value {
+        let monitors: Vec<serde_json::Value> = self
+            .displays
+            .iter()
+            .map(|d| {
+                let mon = self.monitors.get(&d.id);
+                let tile_count = mon.map_or(0, |m| m.tree.slots().len());
+                let monocle_hwnd = mon.and_then(|m| m.monocle_hwnd);
+                let layout = self
+                    .config
+                    .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+                let ignored = self
+                    .config
+                    .ignores_monitor(&d.friendly_name, &d.id, d.is_builtin);
+                let spacing =
+                    self.config
+                        .spacing_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+                serde_json::json!({
+                    "id": d.id,
+                    "name": display_short_name(d),
+                    "friendly_name": d.friendly_name,
+                    "gdi_name": d.gdi_name,
+                    "is_primary": d.is_primary,
+                    "is_builtin": d.is_builtin,
+                    "is_virtual": d.is_virtual,
+                    "dpi": d.dpi,
+                    "scale": d.scale(),
+                    "bounds": d.bounds,
+                    "work_area": d.work_area,
+                    "layout": layout.as_str(),
+                    "ignored": ignored,
+                    "tile_count": tile_count,
+                    "monocle_hwnd": monocle_hwnd,
+                    "gaps": {
+                        "inner": spacing.inner,
+                        "top": spacing.top,
+                        "bottom": spacing.bottom,
+                        "left": spacing.left,
+                        "right": spacing.right,
+                    },
+                    "single_window_max_width": spacing.single_window_max_width,
+                    "single_window_max_height": spacing.single_window_max_height,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "daemon_running": true,
+            "paused": self.paused,
+            "fullscreen_suppressed": self.fullscreen_suppressed,
+            "displays_asleep": self.displays_asleep,
+            "layout": self.config.settings.layout.as_str(),
+            "displays": self.displays.len(),
+            "tiled_windows": self.hwnd_to_slot.len(),
+            "managed_windows": self.hwnd_to_slot.len() + self.manual_floats.len(),
+            "manual_floats": self.manual_floats.len(),
+            "learned_minimums": self.minimum_sizes.len(),
+            "uipi_skipped": self.access_denied_hwnds.len(),
+            "proc_cache_entries": self.proc_cache.len(),
+            "show_hud": self.config.settings.show_hud,
+            "auto_pause_fullscreen": self.config.settings.auto_pause_fullscreen,
+            "restore_on_quit": self.config.settings.restore_on_quit,
+            "focus_follows_mouse": self.config.settings.focus_follows_mouse,
+            "mouse_follows_focus": self.config.settings.mouse_follows_focus,
+            "single_window_max_width": self.config.settings.single_window_max_width,
+            "single_window_max_height": self.config.settings.single_window_max_height,
+            "gaps": self.config.settings.gaps,
+            "monitor_overrides": self.config.monitors.len(),
+            "user_rules": self.config.rules.len(),
+            "monitors": monitors,
+            "agent_guardrails": {
+                "mcp_enabled": self.config.settings.agent_mcp_enabled,
+                "port": self.config.settings.effective_mcp_port(),
+                "bind_host": self.config.settings.effective_bind_host(),
+                "token_required": !self.config.settings.effective_remote_token().is_empty(),
+                "origin_csrf_protected": true,
+            },
+            "config_path": config::config_path(),
+            "session_path": config::session_path(),
+            "pipe_name": crate::win32::ipc::PIPE_NAME,
+        })
+    }
+
+    pub fn agent_windows_json(
+        &mut self,
+        monitor_filter: Option<&str>,
+        exe_filter: Option<&str>,
+        state_filter: Option<&str>,
+        include_filtered: bool,
+    ) -> serde_json::Value {
+        let display_names: HashMap<String, String> = self
+            .displays
+            .iter()
+            .map(|d| (d.id.clone(), display_short_name(d).to_owned()))
+            .collect();
+        let focused_hwnd = self.target_hwnd();
+        let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+
+        let mon_q = monitor_filter.map(|s| s.trim().to_ascii_lowercase());
+        let exe_q = exe_filter.map(|s| s.trim().to_ascii_lowercase());
+        let state_q = state_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "all".to_owned());
+
+        let mut items = Vec::new();
+        for w in &live {
+            let slot_id = self.hwnd_to_slot.get(&w.hwnd).map(|s| s.0);
+            let tiled = slot_id.is_some();
+            let manual_float = self.manual_floats.contains(&w.hwnd);
+            let uipi_skipped = self.access_denied_hwnds.contains(&w.hwnd);
+            let mon_id = w
+                .monitor_id
+                .as_deref()
+                .or_else(|| self.hwnd_to_monitor.get(&w.hwnd).map(String::as_str));
+            let mon_name = mon_id
+                .and_then(|id| display_names.get(id))
+                .cloned()
+                .unwrap_or_else(|| "Unknown".to_owned());
+            let monocle = mon_id
+                .and_then(|id| self.monitors.get(id))
+                .is_some_and(|m| m.monocle_hwnd == Some(w.hwnd));
+
+            let state_label = if tiled {
+                "tiled"
+            } else if manual_float || w.eligibility == WindowEligibility::RuleFloat {
+                "floating"
+            } else if w.eligibility == WindowEligibility::RuleIgnore {
+                "ignored"
+            } else if w.eligibility == WindowEligibility::Fullscreen {
+                "fullscreen"
+            } else {
+                "unmanaged"
+            };
+
+            if !include_filtered
+                && !tiled
+                && !manual_float
+                && matches!(
+                    w.eligibility,
+                    WindowEligibility::StyleFiltered { .. } | WindowEligibility::RuleIgnore
+                )
+            {
+                continue;
+            }
+            if state_q != "all" && state_q != state_label {
+                continue;
+            }
+            if let Some(mq) = mon_q.as_deref()
+                && !mq.is_empty()
+                && !mon_name.to_ascii_lowercase().contains(mq)
+                && !mon_id.is_some_and(|id| id.to_ascii_lowercase().contains(mq))
+            {
+                continue;
+            }
+            if let Some(eq) = exe_q.as_deref()
+                && !eq.is_empty()
+                && !w.exe.to_ascii_lowercase().contains(eq)
+                && !w.title.to_ascii_lowercase().contains(eq)
+            {
+                continue;
+            }
+
+            let rule_match =
+                self.config
+                    .rule_for(&w.exe, &w.class, &w.title, w.aumid.as_deref());
+            items.push(serde_json::json!({
+                "hwnd": w.hwnd,
+                "hwnd_hex": format!("{:#010x}", w.hwnd),
+                "pid": w.pid,
+                "exe": w.exe,
+                "class": w.class,
+                "title": w.title,
+                "aumid": w.aumid,
+                "monitor_id": mon_id,
+                "monitor_name": mon_name,
+                "rect": w.visible_rect,
+                "outer_rect": w.outer_rect,
+                "slot_id": slot_id,
+                "state": state_label,
+                "tiled": tiled,
+                "floating": !tiled && (manual_float || w.eligibility == WindowEligibility::RuleFloat),
+                "manual_float": manual_float,
+                "monocle": monocle,
+                "uipi_skipped": uipi_skipped,
+                "focused": focused_hwnd == Some(w.hwnd),
+                "is_minimized": w.is_minimized,
+                "is_maximized": w.is_maximized,
+                "is_topmost": w.is_topmost,
+                "is_resizable": w.is_resizable,
+                "eligibility": w.eligibility,
+                "matched_rule": rule_match,
+            }));
+        }
+
+        serde_json::json!({
+            "ok": true,
+            "count": items.len(),
+            "focused_hwnd": focused_hwnd,
+            "windows": items,
+        })
+    }
+
+    pub fn agent_layout_tree_json(&mut self, monitor_filter: Option<&str>) -> serde_json::Value {
+        let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+        let by_hwnd: HashMap<u32, &WindowInfo> = live.iter().map(|w| (w.hwnd, w)).collect();
+        let focused_hwnd = self.target_hwnd();
+        let mon_q = monitor_filter.map(|s| s.trim().to_ascii_lowercase());
+
+        let mut trees = Vec::new();
+        for d in &self.displays {
+            let short = display_short_name(d).to_owned();
+            if let Some(mq) = mon_q.as_deref()
+                && !mq.is_empty()
+                && !short.to_ascii_lowercase().contains(mq)
+                && !d.friendly_name.to_ascii_lowercase().contains(mq)
+                && !d.id.to_ascii_lowercase().contains(mq)
+                && !d.gdi_name.to_ascii_lowercase().contains(mq)
+            {
+                continue;
+            }
+            let layout_mode = self
+                .config
+                .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+            let ignored = self
+                .config
+                .ignores_monitor(&d.friendly_name, &d.id, d.is_builtin);
+            let spacing = self
+                .config
+                .spacing_for_monitor(&d.friendly_name, &d.id, d.is_builtin)
+                .scaled(d.scale());
+            let usable = spacing.usable(d.work_area);
+            let canvas = spacing.canvas(usable);
+
+            let resolver = |slot: SlotId| -> serde_json::Value {
+                if let Some(&hwnd) = self.slot_to_hwnd.get(&slot) {
+                    if let Some(w) = by_hwnd.get(&hwnd) {
+                        serde_json::json!({
+                            "hwnd": hwnd,
+                            "hwnd_hex": format!("{:#010x}", hwnd),
+                            "exe": w.exe,
+                            "title": w.title,
+                            "focused": focused_hwnd == Some(hwnd),
+                            "rect": w.visible_rect,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "hwnd": hwnd,
+                            "hwnd_hex": format!("{:#010x}", hwnd),
+                            "focused": focused_hwnd == Some(hwnd),
+                        })
+                    }
+                } else {
+                    serde_json::Value::Null
+                }
+            };
+
+            let (tree_json, shown_json, monocle_hwnd, tile_count) =
+                if let Some(mon) = self.monitors.get(&d.id) {
+                    let main_tree = mon.tree.describe_json(canvas, &resolver);
+                    let shown = mon
+                        .shown_tree
+                        .as_ref()
+                        .map(|st| st.describe_json(canvas, &resolver));
+                    (
+                        main_tree,
+                        shown,
+                        mon.monocle_hwnd,
+                        mon.tree.slots().len(),
+                    )
+                } else {
+                    (serde_json::Value::Null, None, None, 0)
+                };
+
+            trees.push(serde_json::json!({
+                "monitor_id": d.id,
+                "monitor_name": short,
+                "gdi_name": d.gdi_name,
+                "is_primary": d.is_primary,
+                "is_builtin": d.is_builtin,
+                "dpi": d.dpi,
+                "scale": d.scale(),
+                "layout_mode": layout_mode.as_str(),
+                "ignored": ignored,
+                "tile_count": tile_count,
+                "monocle_hwnd": monocle_hwnd,
+                "work_area": d.work_area,
+                "usable": usable,
+                "canvas": canvas,
+                "tree": tree_json,
+                "shown_tree": shown_json,
+            }));
+        }
+
+        serde_json::json!({
+            "ok": true,
+            "default_layout": self.config.settings.layout.as_str(),
+            "paused": self.paused,
+            "monitors": trees,
+        })
+    }
+
+    pub fn agent_displays_json(&mut self) -> serde_json::Value {
+        let tree_data = self.agent_layout_tree_json(None);
+        serde_json::json!({
+            "ok": true,
+            "count": self.displays.len(),
+            "displays": self.displays,
+            "monitor_overrides": self.config.monitors,
+            "layout_trees": tree_data["monitors"],
+        })
+    }
+
+    fn resolve_agent_target_hwnd(&mut self, args: &serde_json::Value) -> Option<u32> {
+        if let Some(h) = parse_hwnd_arg(args.get("hwnd")) {
+            return Some(h);
+        }
+        let app_q = args
+            .get("app")
+            .or_else(|| args.get("exe"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let title_q = args
+            .get("title_contains")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if app_q.is_some() || title_q.is_some() {
+            let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+            for w in &live {
+                let exe_ok = app_q.as_deref().is_none_or(|q| {
+                    w.exe.to_ascii_lowercase().contains(q)
+                        || w.exe
+                            .strip_suffix(".exe")
+                            .is_some_and(|stem| stem.to_ascii_lowercase().contains(q))
+                });
+                let title_ok = title_q
+                    .as_deref()
+                    .is_none_or(|q| w.title.to_ascii_lowercase().contains(q));
+                if exe_ok && title_ok {
+                    return Some(w.hwnd);
+                }
+            }
+            return None;
+        }
+        self.target_hwnd()
+    }
+
+    fn resolve_monitor_id(&self, query: Option<&str>) -> Option<String> {
+        if let Some(q) = query
+            && !q.trim().is_empty()
+        {
+            return find_display_by_query(&self.displays, q).map(|d| d.id.clone());
+        }
+        self.target_hwnd()
+            .and_then(|h| self.hwnd_to_monitor.get(&h).cloned())
+            .or_else(|| {
+                cursor_pos()
+                    .and_then(|(x, y)| display_at_point(&self.displays, x, y))
+                    .map(|d| d.id.clone())
+            })
+            .or_else(|| self.displays.first().map(|d| d.id.clone()))
+    }
+
+    /// Execute any of the 10 AI-native MCP tools directly against the live SpaceWin engine.
+    /// Returns `(ok, structured_json_payload, reload_hotkeys)`.
+    pub fn execute_agent_tool(
+        &mut self,
+        tool: &str,
+        args: &serde_json::Value,
+        preview: &mut PreviewOverlay,
+    ) -> (bool, serde_json::Value, bool) {
+        match tool {
+            "spacewin_status" => (true, self.agent_status_json(), false),
+
+            "spacewin_list_windows" => {
+                let monitor = args.get("monitor").and_then(serde_json::Value::as_str);
+                let exe = args
+                    .get("exe")
+                    .or_else(|| args.get("app"))
+                    .and_then(serde_json::Value::as_str);
+                let state = args.get("state").and_then(serde_json::Value::as_str);
+                let include_filtered = args
+                    .get("include_filtered")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    true,
+                    self.agent_windows_json(monitor, exe, state, include_filtered),
+                    false,
+                )
+            }
+
+            "spacewin_layout_tree" => {
+                let monitor = args.get("monitor").and_then(serde_json::Value::as_str);
+                (true, self.agent_layout_tree_json(monitor), false)
+            }
+
+            "spacewin_focus_or_swap" => self.tool_focus_or_swap(args),
+
+            "spacewin_window_action" => self.tool_window_action(args),
+
+            "spacewin_layout_mode" => self.tool_layout_mode(args),
+
+            "spacewin_reframe" => self.tool_reframe(args, preview),
+
+            "spacewin_pause_resume" => self.tool_pause_resume(args, preview),
+
+            "spacewin_rules" => self.tool_rules(args),
+
+            "spacewin_config" => self.tool_config(args),
+
+            other => (
+                false,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "unknown_tool",
+                    "tool": other,
+                }),
+                false,
+            ),
+        }
+    }
+
+    fn tool_focus_or_swap(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let op = args
+            .get("operation")
+            .or_else(|| args.get("action"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("focus")
+            .trim()
+            .to_ascii_lowercase();
+        let dir_raw = args
+            .get("direction")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+
+        if op == "rotate" {
+            let reply = self.cmd_rotate();
+            return (
+                reply.ok,
+                serde_json::json!({ "ok": reply.ok, "operation": "rotate", "message": reply.message }),
+                false,
+            );
+        }
+
+        let explicit_hwnd = parse_hwnd_arg(args.get("hwnd"));
+        let target_hwnd_arg = parse_hwnd_arg(args.get("target_hwnd"));
+        let has_app_query = args
+            .get("app")
+            .or_else(|| args.get("exe"))
+            .or_else(|| args.get("title_contains"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if op == "focus" {
+            if explicit_hwnd.is_some() || has_app_query {
+                let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
+                        false,
+                    );
+                };
+                let msg = self.focus_specific_hwnd(hwnd);
+                let ok = msg.starts_with("Focused");
+                return (
+                    ok,
+                    serde_json::json!({
+                        "ok": ok,
+                        "operation": "focus",
+                        "hwnd": hwnd,
+                        "hwnd_hex": format!("{:#010x}", hwnd),
+                        "message": msg,
+                    }),
+                    false,
+                );
+            }
+            if let Some(dir_s) = dir_raw.as_deref() {
+                if dir_s == "next" || dir_s == "prev" || dir_s == "previous" {
+                    let prev = dir_s != "next";
+                    if args.get("monitor").is_some()
+                        || args
+                            .get("scope")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("monitor"))
+                    {
+                        let reply = self.cmd_focus_monitor(prev);
+                        return (
+                            reply.ok,
+                            serde_json::json!({ "ok": reply.ok, "operation": "focus_monitor", "direction": dir_s, "message": reply.message }),
+                            false,
+                        );
+                    }
+                    return self.cycle_focus_in_monitor(prev);
+                }
+                match Direction::from_str(dir_s) {
+                    Ok(dir) => {
+                        let reply = self.cmd_focus(dir);
+                        return (
+                            reply.ok,
+                            serde_json::json!({
+                                "ok": reply.ok,
+                                "operation": "focus",
+                                "direction": dir.as_str(),
+                                "message": reply.message,
+                                "focused_hwnd": self.target_hwnd(),
+                            }),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            false,
+                            serde_json::json!({ "ok": false, "error": "invalid_direction", "detail": e }),
+                            false,
+                        );
+                    }
+                }
+            }
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "missing_target", "hint": "Provide direction (left/right/up/down/next/prev), hwnd, or app." }),
+                false,
+            );
+        }
+
+        if op == "swap" || op == "move" {
+            // Direct two-window swap when both hwnd/app and target_hwnd are specified.
+            if let Some(second_hwnd) = target_hwnd_arg {
+                let Some(first_hwnd) = self.resolve_agent_target_hwnd(args) else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
+                        false,
+                    );
+                };
+                return self.swap_two_hwnds(first_hwnd, second_hwnd);
+            }
+
+            if explicit_hwnd.is_some() || has_app_query {
+                let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
+                        false,
+                    );
+                };
+                if dir_raw.is_none() {
+                    // Swap currently focused window with the resolved app/hwnd!
+                    if let Some(fg) = self.target_hwnd()
+                        && fg != hwnd
+                    {
+                        return self.swap_two_hwnds(fg, hwnd);
+                    }
+                }
+                let _ = self.focus_specific_hwnd(hwnd);
+            }
+
+            let Some(dir_s) = dir_raw.as_deref() else {
+                return (
+                    false,
+                    serde_json::json!({ "ok": false, "error": "missing_direction", "hint": "Provide direction (left/right/up/down/next/prev) or target_hwnd." }),
+                    false,
+                );
+            };
+            if dir_s == "next" || dir_s == "prev" || dir_s == "previous" {
+                return self.swap_adjacent_in_tree(dir_s != "next");
+            }
+            match Direction::from_str(dir_s) {
+                Ok(dir) => {
+                    let reply = self.cmd_move(dir);
+                    return (
+                        reply.ok,
+                        serde_json::json!({
+                            "ok": reply.ok,
+                            "operation": op,
+                            "direction": dir.as_str(),
+                            "message": reply.message,
+                        }),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "invalid_direction", "detail": e }),
+                        false,
+                    );
+                }
+            }
+        }
+
+        (
+            false,
+            serde_json::json!({ "ok": false, "error": "invalid_operation", "operation": op, "expected": ["focus", "swap", "move", "rotate"] }),
+            false,
+        )
+    }
+
+    fn cycle_focus_in_monitor(&mut self, previous: bool) -> (bool, serde_json::Value, bool) {
+        let Some(mon_id) = self.resolve_monitor_id(None) else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "no_active_monitor" }),
+                false,
+            );
+        };
+        let slots = self
+            .monitors
+            .get(&mon_id)
+            .map(|m| m.tree.slots())
+            .unwrap_or_default();
+        if slots.is_empty() {
+            return (
+                true,
+                serde_json::json!({ "ok": true, "message": "no tiled windows on active monitor" }),
+                false,
+            );
+        }
+        let cur_slot = self
+            .target_hwnd()
+            .and_then(|h| self.hwnd_to_slot.get(&h).copied());
+        let idx = cur_slot
+            .and_then(|s| slots.iter().position(|&cand| cand == s))
+            .unwrap_or(0);
+        let next_idx = if previous {
+            (idx + slots.len() - 1) % slots.len()
+        } else {
+            (idx + 1) % slots.len()
+        };
+        if let Some(&hwnd) = self.slot_to_hwnd.get(&slots[next_idx]) {
+            let msg = self.focus_specific_hwnd(hwnd);
+            return (
+                true,
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "focus",
+                    "direction": if previous { "prev" } else { "next" },
+                    "hwnd": hwnd,
+                    "hwnd_hex": format!("{:#010x}", hwnd),
+                    "message": msg,
+                }),
+                false,
+            );
+        }
+        (
+            false,
+            serde_json::json!({ "ok": false, "error": "slot_hwnd_missing" }),
+            false,
+        )
+    }
+
+    fn swap_adjacent_in_tree(&mut self, previous: bool) -> (bool, serde_json::Value, bool) {
+        let Some(fg) = self.target_hwnd() else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "no_focused_window" }),
+                false,
+            );
+        };
+        let (Some(&slot), Some(mon_id)) = (
+            self.hwnd_to_slot.get(&fg),
+            self.hwnd_to_monitor.get(&fg).cloned(),
+        ) else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "window_not_tiled" }),
+                false,
+            );
+        };
+        let slots = self
+            .monitors
+            .get(&mon_id)
+            .map(|m| m.tree.slots())
+            .unwrap_or_default();
+        if slots.len() < 2 {
+            return (
+                true,
+                serde_json::json!({ "ok": true, "message": "need at least 2 tiled windows to swap" }),
+                false,
+            );
+        }
+        let idx = slots.iter().position(|&s| s == slot).unwrap_or(0);
+        let target_idx = if previous {
+            (idx + slots.len() - 1) % slots.len()
+        } else {
+            (idx + 1) % slots.len()
+        };
+        let target_slot = slots[target_idx];
+        if let Some(mon) = self.monitors.get_mut(&mon_id) {
+            mon.monocle_hwnd = None;
+            mon.tree.swap(slot, target_slot);
+            mon.shown_tree = None;
+            mon.exact_next_apply = true;
+        }
+        self.mark_session_dirty();
+        self.reconcile_all(true);
+        let _ = focus_window(fg);
+        (
+            true,
+            serde_json::json!({
+                "ok": true,
+                "operation": "swap",
+                "direction": if previous { "prev" } else { "next" },
+                "hwnd": fg,
+                "message": "swapped slot in tree order",
+            }),
+            false,
+        )
+    }
+
+    fn swap_two_hwnds(&mut self, first: u32, second: u32) -> (bool, serde_json::Value, bool) {
+        let (Some(&slot_a), Some(mon_a)) = (
+            self.hwnd_to_slot.get(&first),
+            self.hwnd_to_monitor.get(&first).cloned(),
+        ) else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "first_window_not_tiled", "hwnd": first }),
+                false,
+            );
+        };
+        let (Some(&slot_b), Some(mon_b)) = (
+            self.hwnd_to_slot.get(&second),
+            self.hwnd_to_monitor.get(&second).cloned(),
+        ) else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "target_window_not_tiled", "target_hwnd": second }),
+                false,
+            );
+        };
+        if mon_a == mon_b {
+            if let Some(mon) = self.monitors.get_mut(&mon_a) {
+                mon.monocle_hwnd = None;
+                mon.tree.swap(slot_a, slot_b);
+                mon.shown_tree = None;
+                mon.exact_next_apply = true;
+            }
+            self.mark_session_dirty();
+            self.reconcile_all(true);
+            return (
+                true,
+                serde_json::json!({
+                    "ok": true,
+                    "operation": "swap",
+                    "hwnd": first,
+                    "target_hwnd": second,
+                    "message": "swapped two tiled windows",
+                }),
+                false,
+            );
+        }
+        // Cross-monitor swap: exchange monitors cleanly.
+        self.move_hwnd_to_monitor(first, &mon_b);
+        self.move_hwnd_to_monitor(second, &mon_a);
+        (
+            true,
+            serde_json::json!({
+                "ok": true,
+                "operation": "swap",
+                "hwnd": first,
+                "target_hwnd": second,
+                "message": "swapped windows across monitors",
+            }),
+            false,
+        )
+    }
+
+    fn tool_window_action(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "window_not_found" }),
+                false,
+            );
+        };
+
+        match action.as_str() {
+            "float" => {
+                let remember = args
+                    .get("remember")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if remember {
+                    let reply = self.float_and_remember_hwnd(hwnd);
+                    return (
+                        reply.ok,
+                        serde_json::json!({ "ok": reply.ok, "action": "float", "remembered": true, "hwnd": hwnd, "message": reply.message }),
+                        false,
+                    );
+                }
+                if self.manual_floats.contains(&hwnd) {
+                    return (
+                        true,
+                        serde_json::json!({ "ok": true, "action": "float", "hwnd": hwnd, "message": "already floating" }),
+                        false,
+                    );
+                }
+                let reply = self.toggle_float_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "float", "hwnd": hwnd, "message": reply.message }),
+                    false,
+                )
+            }
+            "unfloat" => {
+                if !self.manual_floats.contains(&hwnd) {
+                    return (
+                        true,
+                        serde_json::json!({ "ok": true, "action": "unfloat", "hwnd": hwnd, "message": "window is already tiled/unfloated" }),
+                        false,
+                    );
+                }
+                let reply = self.toggle_float_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "unfloat", "hwnd": hwnd, "message": reply.message }),
+                    false,
+                )
+            }
+            "toggle_float" => {
+                let reply = self.toggle_float_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({
+                        "ok": reply.ok,
+                        "action": "toggle_float",
+                        "hwnd": hwnd,
+                        "floating": self.manual_floats.contains(&hwnd),
+                        "message": reply.message,
+                    }),
+                    false,
+                )
+            }
+            "move_to_monitor" => {
+                let Some(mon_q) = args.get("monitor").and_then(serde_json::Value::as_str) else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "missing_monitor", "hint": "Provide target monitor name, GDI name, CCD id, or 'Built-in'." }),
+                        false,
+                    );
+                };
+                let Some(dest) = find_display_by_query(&self.displays, mon_q).cloned() else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "monitor_not_found", "monitor": mon_q }),
+                        false,
+                    );
+                };
+                self.move_hwnd_to_monitor(hwnd, &dest.id);
+                let _ = focus_window(hwnd);
+                (
+                    true,
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "move_to_monitor",
+                        "hwnd": hwnd,
+                        "monitor_id": dest.id,
+                        "monitor_name": display_short_name(&dest),
+                        "message": format!("moved window to {}", display_short_name(&dest)),
+                    }),
+                    false,
+                )
+            }
+            "resize_ratio" => {
+                let (Some(&slot), Some(mon_id)) = (
+                    self.hwnd_to_slot.get(&hwnd),
+                    self.hwnd_to_monitor.get(&hwnd).cloned(),
+                ) else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "window_not_tiled", "hwnd": hwnd }),
+                        false,
+                    );
+                };
+                let Some(display) = self.displays.iter().find(|d| d.id == mon_id).cloned() else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "monitor_unavailable" }),
+                        false,
+                    );
+                };
+                let spacing = self
+                    .config
+                    .spacing_for_monitor(&display.friendly_name, &display.id, display.is_builtin)
+                    .scaled(display.scale());
+                let usable = spacing.usable(display.work_area);
+                let canvas = spacing.canvas(usable);
+                let slot_mins = self.slot_minimums_for_monitor(&mon_id, spacing);
+                let mins = Minimums {
+                    known: Some(&slot_mins),
+                    floor: (MIN_TILE_EXTENT as f32 * display.scale()).round() as i32,
+                };
+
+                let axis_override = args.get("axis").and_then(serde_json::Value::as_str).and_then(
+                    |a| match a.trim().to_ascii_lowercase().as_str() {
+                        "horizontal" | "h" | "width" => Some(Axis::Horizontal),
+                        "vertical" | "v" | "height" => Some(Axis::Vertical),
+                        _ => None,
+                    },
+                );
+
+                let changed = if let Some(ratio) =
+                    args.get("ratio").and_then(serde_json::Value::as_f64)
+                {
+                    self.monitors.get_mut(&mon_id).is_some_and(|m| {
+                        m.tree
+                            .resize_ratio_within(slot, ratio, axis_override, canvas, mins)
+                    })
+                } else if let Some(w_dips) =
+                    args.get("width_dips").and_then(serde_json::Value::as_i64)
+                {
+                    let px = ((w_dips.clamp(50, 16_384) as f32) * display.scale()).round() as i32;
+                    self.monitors.get_mut(&mon_id).is_some_and(|m| {
+                        m.tree
+                            .resize_to_within(slot, Axis::Horizontal, px, canvas, mins)
+                    })
+                } else if let Some(h_dips) =
+                    args.get("height_dips").and_then(serde_json::Value::as_i64)
+                {
+                    let px = ((h_dips.clamp(50, 16_384) as f32) * display.scale()).round() as i32;
+                    self.monitors.get_mut(&mon_id).is_some_and(|m| {
+                        m.tree
+                            .resize_to_within(slot, Axis::Vertical, px, canvas, mins)
+                    })
+                } else if let Some(dir_s) =
+                    args.get("direction").and_then(serde_json::Value::as_str)
+                {
+                    let Ok(dir) = ResizeDirection::from_str(dir_s) else {
+                        return (
+                            false,
+                            serde_json::json!({ "ok": false, "error": "invalid_resize_direction", "direction": dir_s }),
+                            false,
+                        );
+                    };
+                    let step =
+                        ((self.config.settings.resize_step.max(10) as f32) * display.scale())
+                            .round() as i32;
+                    self.monitors
+                        .get_mut(&mon_id)
+                        .is_some_and(|m| m.tree.resize_by_within(slot, dir, step, canvas, mins))
+                } else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "missing_resize_param", "hint": "Provide ratio (0.15..0.85), width_dips, height_dips, or direction (grow/shrink)." }),
+                        false,
+                    );
+                };
+
+                if changed {
+                    if let Some(mon) = self.monitors.get_mut(&mon_id) {
+                        mon.shown_tree = None;
+                        mon.exact_next_apply = true;
+                    }
+                    if self.apply_monitor(&mon_id, &display, spacing, usable, canvas, true) {
+                        self.schedule_async_settle();
+                    }
+                    self.mark_session_dirty();
+                }
+                (
+                    true,
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "resize_ratio",
+                        "hwnd": hwnd,
+                        "changed": changed,
+                        "message": if changed { "resized window split" } else { "split size unchanged (min-size or boundary limit)" },
+                    }),
+                    false,
+                )
+            }
+            "promote_master" => {
+                let _ = self.focus_specific_hwnd(hwnd);
+                let reply = self.cmd_promote();
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "promote_master", "hwnd": hwnd, "message": reply.message }),
+                    false,
+                )
+            }
+            "toggle_fullscreen" => {
+                let _ = self.focus_specific_hwnd(hwnd);
+                let reply = self.cmd_toggle_fullscreen();
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "toggle_fullscreen", "hwnd": hwnd, "message": reply.message }),
+                    false,
+                )
+            }
+            "close_excluded_check" => {
+                let info = inspect_single_window(hwnd, &self.config, &self.displays);
+                let Some(w) = info else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "window_inspection_failed", "hwnd": hwnd }),
+                        false,
+                    );
+                };
+                let user_rule = self
+                    .config
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .find(|(_, r)| r.matches(&w.exe, &w.class, &w.title, w.aumid.as_deref()))
+                    .map(|(idx, r)| {
+                        serde_json::json!({
+                            "index": idx,
+                            "summary": r.display_summary(),
+                            "rule": r,
+                        })
+                    });
+                let builtin_rule = crate::defaults::default_rule_for(
+                    &w.exe,
+                    &w.class,
+                    &w.title,
+                    w.aumid.as_deref(),
+                );
+                let is_tiled = self.hwnd_to_slot.contains_key(&hwnd);
+                let is_manual_float = self.manual_floats.contains(&hwnd);
+                let is_uipi_skipped = self.access_denied_hwnds.contains(&hwnd);
+                let excluded = !is_tiled
+                    || is_manual_float
+                    || is_uipi_skipped
+                    || w.eligibility != WindowEligibility::Tileable;
+                (
+                    true,
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "close_excluded_check",
+                        "non_destructive": true,
+                        "hwnd": w.hwnd,
+                        "hwnd_hex": format!("{:#010x}", w.hwnd),
+                        "exe": w.exe,
+                        "class": w.class,
+                        "title": w.title,
+                        "aumid": w.aumid,
+                        "eligibility": w.eligibility,
+                        "is_tiled": is_tiled,
+                        "is_manual_float": is_manual_float,
+                        "is_uipi_skipped": is_uipi_skipped,
+                        "excluded_from_tiling": excluded,
+                        "matched_user_rule": user_rule,
+                        "matched_builtin_rule": builtin_rule,
+                        "monitor_id": w.monitor_id,
+                    }),
+                    false,
+                )
+            }
+            other => (
+                false,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_action",
+                    "action": other,
+                    "expected": [
+                        "float",
+                        "unfloat",
+                        "toggle_float",
+                        "move_to_monitor",
+                        "resize_ratio",
+                        "promote_master",
+                        "toggle_fullscreen",
+                        "close_excluded_check"
+                    ]
+                }),
+                false,
+            ),
+        }
+    }
+
+    fn tool_layout_mode(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let mut actions_taken: Vec<String> = Vec::new();
+        let monitor_q = args
+            .get("monitor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(mode_raw) = args.get("mode").and_then(serde_json::Value::as_str) {
+            let trimmed = mode_raw.trim();
+            if let Some(mq) = monitor_q {
+                let target_display = find_display_by_query(&self.displays, mq).cloned();
+                let match_key = target_display.as_ref().map_or_else(
+                    || mq.to_owned(),
+                    |d| {
+                        if d.is_builtin {
+                            "Built-in".to_owned()
+                        } else {
+                            display_short_name(d).to_owned()
+                        }
+                    },
+                );
+                let current_mode = target_display.as_ref().map_or(self.config.settings.layout, |d| {
+                    self.config
+                        .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin)
+                });
+                let next_mode = if trimmed.eq_ignore_ascii_case("toggle") {
+                    current_mode.toggle()
+                } else {
+                    match LayoutMode::from_str(trimmed) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return (
+                                false,
+                                serde_json::json!({ "ok": false, "error": "invalid_layout_mode", "detail": e }),
+                                false,
+                            );
+                        }
+                    }
+                };
+                let path = config::config_path();
+                if let Err(e) =
+                    config::upsert_monitor_override(&path, &match_key, Some(next_mode), None)
+                {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+                        false,
+                    );
+                }
+                if let Ok(reloaded) = config::load_config(&path) {
+                    self.config = reloaded;
+                }
+                actions_taken.push(format!("monitor {match_key} layout={}", next_mode.as_str()));
+            } else {
+                let next_mode = if trimmed.eq_ignore_ascii_case("toggle") {
+                    self.config.settings.layout.toggle()
+                } else {
+                    match LayoutMode::from_str(trimmed) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return (
+                                false,
+                                serde_json::json!({ "ok": false, "error": "invalid_layout_mode", "detail": e }),
+                                false,
+                            );
+                        }
+                    }
+                };
+                self.config.settings.layout = next_mode;
+                actions_taken.push(format!("layout={}", next_mode.as_str()));
+            }
+            for mon in self.monitors.values_mut() {
+                mon.monocle_hwnd = None;
+                mon.shown_tree = None;
+            }
+        }
+
+        let mut settings_dirty = !actions_taken.is_empty() && monitor_q.is_none();
+        if let Some(inner) = args.get("inner_gap").and_then(serde_json::Value::as_i64) {
+            self.config.settings.gaps.inner = (inner as i32).clamp(0, crate::core::spacing::INNER_MAX);
+            settings_dirty = true;
+            actions_taken.push(format!("inner_gap={}", self.config.settings.gaps.inner));
+        }
+        if let Some(outer) = args.get("outer_gap").and_then(serde_json::Value::as_i64) {
+            self.config.settings.gaps.outer = (outer as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+            settings_dirty = true;
+            actions_taken.push(format!("outer_gap={}", self.config.settings.gaps.outer));
+        }
+        for (key, slot) in [
+            ("top_gap", &mut self.config.settings.gaps.top),
+            ("bottom_gap", &mut self.config.settings.gaps.bottom),
+            ("left_gap", &mut self.config.settings.gaps.left),
+            ("right_gap", &mut self.config.settings.gaps.right),
+        ] {
+            if let Some(val) = args.get(key) {
+                if val.is_null() {
+                    *slot = None;
+                    settings_dirty = true;
+                    actions_taken.push(format!("{key}=inherit"));
+                } else if let Some(n) = val.as_i64() {
+                    let clamped = (n as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+                    *slot = Some(clamped);
+                    settings_dirty = true;
+                    actions_taken.push(format!("{key}={clamped}"));
+                }
+            }
+        }
+        if let Some(max_w) = args
+            .get("single_window_max_width")
+            .and_then(serde_json::Value::as_i64)
+        {
+            self.config.settings.single_window_max_width = (max_w as i32).clamp(0, 3840);
+            settings_dirty = true;
+            actions_taken.push(format!(
+                "single_window_max_width={}",
+                self.config.settings.single_window_max_width
+            ));
+        }
+        if let Some(max_h) = args
+            .get("single_window_max_height")
+            .and_then(serde_json::Value::as_i64)
+        {
+            self.config.settings.single_window_max_height = (max_h as i32).clamp(0, 2160);
+            settings_dirty = true;
+            actions_taken.push(format!(
+                "single_window_max_height={}",
+                self.config.settings.single_window_max_height
+            ));
+        }
+
+        if args
+            .get("flip_axis")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            && let Some(mon_id) = self.resolve_monitor_id(monitor_q)
+            && let Some(mon) = self.monitors.get_mut(&mon_id)
+        {
+            mon.monocle_hwnd = None;
+            mon.tree.toggle_root_axis();
+            mon.shown_tree = None;
+            mon.exact_next_apply = true;
+            self.mark_session_dirty();
+            actions_taken.push("flipped_root_axis".to_owned());
+        }
+
+        if args
+            .get("equalize")
+            .or_else(|| args.get("balance"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            && let Some(mon_id) = self.resolve_monitor_id(monitor_q)
+            && let Some(mon) = self.monitors.get_mut(&mon_id)
+        {
+            mon.tree.equalize_all();
+            mon.shown_tree = None;
+            mon.exact_next_apply = true;
+            self.mark_session_dirty();
+            actions_taken.push("equalized_splits".to_owned());
+        }
+
+        if settings_dirty
+            && let Err(e) = config::save_settings(&config::config_path(), &self.config.settings)
+        {
+            return (
+                false,
+                serde_json::json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+                false,
+            );
+        }
+
+        if !self.paused && !actions_taken.is_empty() {
+            self.reconcile_all(true);
+        }
+
+        (
+            true,
+            serde_json::json!({
+                "ok": true,
+                "layout": self.config.settings.layout.as_str(),
+                "gaps": self.config.settings.gaps,
+                "single_window_max_width": self.config.settings.single_window_max_width,
+                "single_window_max_height": self.config.settings.single_window_max_height,
+                "changes": actions_taken,
+            }),
+            false,
+        )
+    }
+
+    fn tool_reframe(
+        &mut self,
+        args: &serde_json::Value,
+        preview: &mut PreviewOverlay,
+    ) -> (bool, serde_json::Value, bool) {
+        if args
+            .get("restore_frames")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let reply = self.execute_command("restore", preview);
+            return (
+                reply.ok,
+                serde_json::json!({
+                    "ok": reply.ok,
+                    "scope": "restore_frames",
+                    "paused": self.paused,
+                    "message": reply.message,
+                }),
+                false,
+            );
+        }
+
+        let scope = args
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("all")
+            .trim()
+            .to_ascii_lowercase();
+        let clear_minimums = args
+            .get("clear_minimums")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if clear_minimums {
+            self.minimum_sizes.clear();
+        }
+        self.paused = false;
+        self.displays = enumerate_displays();
+
+        if scope == "active" || scope == "monitor" {
+            let mon_q = args.get("monitor").and_then(serde_json::Value::as_str);
+            let Some(mon_id) = self.resolve_monitor_id(mon_q) else {
+                return (
+                    false,
+                    serde_json::json!({ "ok": false, "error": "monitor_not_found" }),
+                    false,
+                );
+            };
+            let Some(display) = self.displays.iter().find(|d| d.id == mon_id).cloned() else {
+                return (
+                    false,
+                    serde_json::json!({ "ok": false, "error": "monitor_unavailable" }),
+                    false,
+                );
+            };
+            let spacing = self
+                .config
+                .spacing_for_monitor(&display.friendly_name, &display.id, display.is_builtin)
+                .scaled(display.scale());
+            let usable = spacing.usable(display.work_area);
+            let canvas = spacing.canvas(usable);
+            if self.apply_monitor(&mon_id, &display, spacing, usable, canvas, true) {
+                self.schedule_async_settle();
+            }
+            return (
+                true,
+                serde_json::json!({
+                    "ok": true,
+                    "scope": scope,
+                    "monitor_id": display.id,
+                    "monitor_name": display_short_name(&display),
+                    "tiled_windows": self.tiled_count(),
+                    "message": format!("reframed monitor {}", display_short_name(&display)),
+                }),
+                false,
+            );
+        }
+
+        self.reconcile_all(true);
+        (
+            true,
+            serde_json::json!({
+                "ok": true,
+                "scope": "all",
+                "displays": self.displays.len(),
+                "tiled_windows": self.tiled_count(),
+                "message": format!("reframed {} tiled window(s) across {} display(s)", self.tiled_count(), self.displays.len()),
+            }),
+            false,
+        )
+    }
+
+    fn tool_pause_resume(
+        &mut self,
+        args: &serde_json::Value,
+        preview: &mut PreviewOverlay,
+    ) -> (bool, serde_json::Value, bool) {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("toggle")
+            .trim()
+            .to_ascii_lowercase();
+        let cmd = match action.as_str() {
+            "pause" => "pause",
+            "resume" => "resume",
+            "toggle" => "toggle-pause",
+            "status" => {
+                return (
+                    true,
+                    serde_json::json!({
+                        "ok": true,
+                        "paused": self.paused,
+                        "fullscreen_suppressed": self.fullscreen_suppressed,
+                    }),
+                    false,
+                );
+            }
+            other => {
+                return (
+                    false,
+                    serde_json::json!({ "ok": false, "error": "invalid_action", "action": other, "expected": ["pause", "resume", "toggle", "status"] }),
+                    false,
+                );
+            }
+        };
+        let reply = self.execute_command(cmd, preview);
+        (
+            reply.ok,
+            serde_json::json!({
+                "ok": reply.ok,
+                "paused": self.paused,
+                "tiled_windows": self.tiled_count(),
+                "message": reply.message,
+            }),
+            false,
+        )
+    }
+
+    fn tool_rules(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        let path = config::config_path();
+
+        match action.as_str() {
+            "list" => (
+                true,
+                serde_json::json!({
+                    "ok": true,
+                    "use_default_rules": self.config.settings.use_default_rules,
+                    "ignore_monitors": self.config.settings.ignore_monitors,
+                    "monitor_overrides": self.config.monitors,
+                    "rules": self.config.rules.iter().enumerate().map(|(i, r)| {
+                        serde_json::json!({
+                            "index": i,
+                            "summary": r.display_summary(),
+                            "rule": r,
+                        })
+                    }).collect::<Vec<_>>(),
+                    "builtin_counts": {
+                        "ignored_classes": crate::defaults::IGNORED_CLASSES.len(),
+                        "ignored_exes": crate::defaults::IGNORED_EXES.len(),
+                        "floating_exes": crate::defaults::FLOATING_EXES.len(),
+                        "floating_classes": crate::defaults::FLOATING_CLASSES.len(),
+                    }
+                }),
+                false,
+            ),
+            "add_ignore" => {
+                let exe = opt_trimmed_str(args, "exe").or_else(|| opt_trimmed_str(args, "app"));
+                let class = opt_trimmed_str(args, "class");
+                let title_contains = opt_trimmed_str(args, "title_contains");
+                let aumid = opt_trimmed_str(args, "aumid");
+                let monitor = opt_trimmed_str(args, "monitor");
+
+                if exe.is_none()
+                    && class.is_none()
+                    && title_contains.is_none()
+                    && aumid.is_none()
+                {
+                    if let Some(mon) = monitor {
+                        if let Err(e) =
+                            config::upsert_monitor_override(&path, &mon, None, Some(true))
+                        {
+                            return (
+                                false,
+                                serde_json::json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+                                false,
+                            );
+                        }
+                        if let Ok(reloaded) = config::load_config(&path) {
+                            self.config = reloaded;
+                        }
+                        if !self.paused {
+                            self.reconcile_all(true);
+                        }
+                        return (
+                            true,
+                            serde_json::json!({ "ok": true, "action": "add_ignore", "monitor": mon, "message": format!("ignored monitor {mon}") }),
+                            false,
+                        );
+                    }
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "missing_matcher", "hint": "Provide exe, class, title_contains, aumid, or monitor." }),
+                        false,
+                    );
+                }
+
+                let rule = config::WindowRule {
+                    exe,
+                    class,
+                    title_contains,
+                    aumid,
+                    action: Some(config::RuleAction::Ignore),
+                    monitor: None,
+                };
+                match config::upsert_window_rule(&path, &rule) {
+                    Ok(added) => {
+                        if let Ok(reloaded) = config::load_config(&path) {
+                            self.config = reloaded;
+                        }
+                        if !self.paused {
+                            self.reconcile_all(true);
+                        }
+                        (
+                            true,
+                            serde_json::json!({
+                                "ok": true,
+                                "action": "add_ignore",
+                                "added": added,
+                                "rule": rule,
+                                "total_rules": self.config.rules.len(),
+                            }),
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "rule_save_failed", "detail": e }),
+                        false,
+                    ),
+                }
+            }
+            "remove_ignore" | "remove_rule" => {
+                let exe = opt_trimmed_str(args, "exe").or_else(|| opt_trimmed_str(args, "app"));
+                let class = opt_trimmed_str(args, "class");
+                let title_contains = opt_trimmed_str(args, "title_contains");
+                let monitor = opt_trimmed_str(args, "monitor");
+                let index = args
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as usize);
+
+                if index.is_none()
+                    && exe.is_none()
+                    && class.is_none()
+                    && title_contains.is_none()
+                    && let Some(mon) = monitor
+                {
+                    if let Err(e) = config::upsert_monitor_override(&path, &mon, None, Some(false))
+                    {
+                        return (
+                            false,
+                            serde_json::json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+                            false,
+                        );
+                    }
+                    self.config
+                        .settings
+                        .ignore_monitors
+                        .retain(|m| !m.eq_ignore_ascii_case(&mon));
+                    let _ = config::save_settings(&path, &self.config.settings);
+                    if let Ok(reloaded) = config::load_config(&path) {
+                        self.config = reloaded;
+                    }
+                    if !self.paused {
+                        self.reconcile_all(true);
+                    }
+                    return (
+                        true,
+                        serde_json::json!({ "ok": true, "action": action, "monitor": mon, "message": format!("re-enabled tiling on monitor {mon}") }),
+                        false,
+                    );
+                }
+
+                let action_filter = if action == "remove_ignore" {
+                    Some(config::RuleAction::Ignore)
+                } else {
+                    None
+                };
+                match config::remove_window_rules(
+                    &path,
+                    exe.as_deref(),
+                    class.as_deref(),
+                    title_contains.as_deref(),
+                    action_filter,
+                    index,
+                ) {
+                    Ok(removed) => {
+                        if let Ok(reloaded) = config::load_config(&path) {
+                            self.config = reloaded;
+                        }
+                        if !self.paused {
+                            self.reconcile_all(true);
+                        }
+                        (
+                            true,
+                            serde_json::json!({
+                                "ok": true,
+                                "action": action,
+                                "removed": removed,
+                                "total_rules": self.config.rules.len(),
+                            }),
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "rule_remove_failed", "detail": e }),
+                        false,
+                    ),
+                }
+            }
+            "set_float_rule" | "add_rule" => {
+                let exe = opt_trimmed_str(args, "exe").or_else(|| opt_trimmed_str(args, "app"));
+                let class = opt_trimmed_str(args, "class");
+                let title_contains = opt_trimmed_str(args, "title_contains");
+                let aumid = opt_trimmed_str(args, "aumid");
+                let monitor = opt_trimmed_str(args, "monitor");
+                let rule_action = match args
+                    .get("rule_action")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("float") => Some(config::RuleAction::Float),
+                    Some("tile") => Some(config::RuleAction::Tile),
+                    Some("ignore") => Some(config::RuleAction::Ignore),
+                    Some(other) => {
+                        return (
+                            false,
+                            serde_json::json!({ "ok": false, "error": "invalid_rule_action", "rule_action": other }),
+                            false,
+                        );
+                    }
+                    None if action == "set_float_rule" => Some(config::RuleAction::Float),
+                    None => None,
+                };
+                let rule = config::WindowRule {
+                    exe,
+                    class,
+                    title_contains,
+                    aumid,
+                    action: rule_action,
+                    monitor,
+                };
+                match config::upsert_window_rule(&path, &rule) {
+                    Ok(added) => {
+                        if let Ok(reloaded) = config::load_config(&path) {
+                            self.config = reloaded;
+                        }
+                        if !self.paused {
+                            self.reconcile_all(true);
+                        }
+                        (
+                            true,
+                            serde_json::json!({
+                                "ok": true,
+                                "action": action,
+                                "added": added,
+                                "rule": rule,
+                                "total_rules": self.config.rules.len(),
+                            }),
+                            false,
+                        )
+                    }
+                    Err(e) => (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "rule_save_failed", "detail": e }),
+                        false,
+                    ),
+                }
+            }
+            other => (
+                false,
+                serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_action",
+                    "action": other,
+                    "expected": ["list", "add_ignore", "remove_ignore", "set_float_rule", "add_rule", "remove_rule"]
+                }),
+                false,
+            ),
+        }
+    }
+
+    fn tool_config(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("get")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "get" => (
+                true,
+                serde_json::json!({
+                    "ok": true,
+                    "config": self.config.redacted_json(),
+                }),
+                false,
+            ),
+            "reload" => {
+                let reply = self.cmd_reload();
+                (
+                    reply.ok,
+                    serde_json::json!({
+                        "ok": reply.ok,
+                        "message": reply.message,
+                        "config": self.config.redacted_json(),
+                    }),
+                    reply.reload_hotkeys,
+                )
+            }
+            "set" => {
+                let src = args.get("settings").unwrap_or(args);
+                let mut updated = Vec::new();
+                if let Some(layout_s) = src.get("layout").and_then(serde_json::Value::as_str) {
+                    match LayoutMode::from_str(layout_s) {
+                        Ok(m) => {
+                            self.config.settings.layout = m;
+                            updated.push("layout");
+                        }
+                        Err(e) => {
+                            return (
+                                false,
+                                serde_json::json!({ "ok": false, "error": "invalid_layout", "detail": e }),
+                                false,
+                            );
+                        }
+                    }
+                }
+                if let Some(v) = src
+                    .get("single_window_max_width")
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    self.config.settings.single_window_max_width = (v as i32).clamp(0, 3840);
+                    updated.push("single_window_max_width");
+                }
+                if let Some(v) = src
+                    .get("single_window_max_height")
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    self.config.settings.single_window_max_height = (v as i32).clamp(0, 2160);
+                    updated.push("single_window_max_height");
+                }
+                if let Some(v) = src.get("resize_step").and_then(serde_json::Value::as_i64) {
+                    self.config.settings.resize_step = (v as i32).clamp(10, 500);
+                    updated.push("resize_step");
+                }
+                if let Some(v) = src
+                    .get("inner_gap")
+                    .or_else(|| src.get("gaps").and_then(|g| g.get("inner")))
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    self.config.settings.gaps.inner =
+                        (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
+                    updated.push("gaps.inner");
+                }
+                if let Some(v) = src
+                    .get("outer_gap")
+                    .or_else(|| src.get("gaps").and_then(|g| g.get("outer")))
+                    .and_then(serde_json::Value::as_i64)
+                {
+                    self.config.settings.gaps.outer =
+                        (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+                    updated.push("gaps.outer");
+                }
+                if let Some(v) = src
+                    .get("focus_follows_mouse")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.focus_follows_mouse = v;
+                    updated.push("focus_follows_mouse");
+                }
+                if let Some(v) = src
+                    .get("mouse_follows_focus")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.mouse_follows_focus = v;
+                    updated.push("mouse_follows_focus");
+                }
+                if let Some(v) = src
+                    .get("auto_pause_fullscreen")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.auto_pause_fullscreen = v;
+                    if !v {
+                        self.fullscreen_suppressed = false;
+                    }
+                    updated.push("auto_pause_fullscreen");
+                }
+                if let Some(v) = src
+                    .get("restore_on_quit")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.restore_on_quit = v;
+                    updated.push("restore_on_quit");
+                }
+                if let Some(v) = src
+                    .get("use_default_rules")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.use_default_rules = v;
+                    updated.push("use_default_rules");
+                }
+                if let Some(v) = src.get("show_hud").and_then(serde_json::Value::as_bool) {
+                    self.config.settings.show_hud = v;
+                    updated.push("show_hud");
+                }
+                if let Some(v) = src
+                    .get("preview_opacity")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    self.config.settings.preview_opacity = v.min(255) as u8;
+                    updated.push("preview_opacity");
+                }
+                if let Some(v) = src
+                    .get("preview_color")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.config.settings.preview_color = v.trim().to_owned();
+                    updated.push("preview_color");
+                }
+                if let Some(v) = src
+                    .get("agent_mcp_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.agent_mcp_enabled = v;
+                    updated.push("agent_mcp_enabled");
+                }
+                if let Some(v) = src
+                    .get("agent_mcp_port")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    if (1024..=65535).contains(&v) {
+                        self.config.settings.agent_mcp_port = v as u16;
+                        updated.push("agent_mcp_port");
+                    } else {
+                        return (
+                            false,
+                            serde_json::json!({ "ok": false, "error": "invalid_port", "hint": "agent_mcp_port must be 1024..=65535" }),
+                            false,
+                        );
+                    }
+                }
+                if let Some(v) = src
+                    .get("agent_bind_host")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    self.config.settings.agent_bind_host = v.trim().to_owned();
+                    updated.push("agent_bind_host");
+                }
+
+                if updated.is_empty() {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "no_recognized_settings" }),
+                        false,
+                    );
+                }
+
+                if let Err(e) =
+                    config::save_settings(&config::config_path(), &self.config.settings)
+                {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+                        false,
+                    );
+                }
+                if !self.paused {
+                    self.reconcile_all(true);
+                }
+                (
+                    true,
+                    serde_json::json!({
+                        "ok": true,
+                        "updated": updated,
+                        "config": self.config.redacted_json(),
+                    }),
+                    false,
+                )
+            }
+            other => (
+                false,
+                serde_json::json!({ "ok": false, "error": "invalid_action", "action": other, "expected": ["get", "set", "reload"] }),
+                false,
+            ),
+        }
+    }
+}
+
+fn opt_trimmed_str(val: &serde_json::Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_hwnd_arg(val: Option<&serde_json::Value>) -> Option<u32> {
+    let v = val?;
+    if let Some(n) = v.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        return trimmed.parse::<u32>().ok();
+    }
+    None
 }
 
 fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {

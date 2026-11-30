@@ -1,0 +1,155 @@
+# MCP & AI Agent Integration (`spacewin` v0.3.0)
+
+SpaceWin ships as a **first-class, AI-agent-native Windows 11 window reframer** with zero cloud dependencies. Whenever `spacewin-daemon.exe` is running, it exposes:
+
+- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18439/mcp` (built natively in Rust — zero Python/Node runtime required)
+- **Native Zero-Python Stdio MCP:** `spacewin.exe --mcp` (Windows native proxy + Named Pipe + standalone fallback)
+- **Universal Python Stdio & HTTP MCP:** `python mcp/spacewin_mcp.py` (Python 3.9+ stdlib only, zero `pip` installs, `--http` standalone server, `--self-test`)
+- **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18439/openapi.json` & `/api/v1/*`
+- **Real-Time Server-Sent Events (SSE):** `GET http://127.0.0.1:18439/api/v1/events`
+- **Agent Discovery Manifest:** `GET http://127.0.0.1:18439/.well-known/agent.json`
+
+---
+
+## 1-Step Client Setup
+
+### Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies)
+
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+```json
+{
+  "mcpServers": {
+    "spacewin": {
+      "url": "http://127.0.0.1:18439/mcp"
+    }
+  }
+}
+```
+
+**VS Code (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "spacewin": {
+      "type": "http",
+      "url": "http://127.0.0.1:18439/mcp"
+    }
+  }
+}
+```
+
+### Option B — Stdio MCP (Claude Desktop / Offline Config Fallback)
+
+**Windows native (zero Python required):**
+```json
+{
+  "mcpServers": {
+    "spacewin": {
+      "command": "C:\\path\\to\\spacewin.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+**Cross-platform Python 3.9+ stdlib (zero pip packages):**
+```json
+{
+  "mcpServers": {
+    "spacewin": {
+      "command": "python",
+      "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"]
+    }
+  }
+}
+```
+
+**Config Generators:**
+```powershell
+spacewin.exe --mcp-config http          # http | stdio | claude | cursor | antigravity | codex | vscode
+python mcp/spacewin_mcp.py --print-config vscode
+```
+
+---
+
+## MCP Capabilities
+
+Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-01-26`, with tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `structuredContent`, `ping`, and `notifications/initialized`.
+
+### 10 Intent-Shaped Tools
+
+| Tool | Read-Only | What It Controls |
+|---|---|---|
+| `spacewin_status` | Yes | Live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP security guardrails |
+| `spacewin_list_windows` | Yes | All managed, floating, and visible windows with HWND, hex HWND, executable, title, monitor, geometry, tiled/floating state, focus state, and matched rule |
+| `spacewin_layout_tree` | Yes | Live Dwindle/Columns binary/n-ary split tree, weights, split ratios, fitted minimum-size overrides, and per-leaf window bindings per monitor |
+| `spacewin_focus_or_swap` | No | Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`), focus/swap by HWND or app name, focus monitors, or rotate tiles |
+| `spacewin_window_action` | No | `float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio` (ratio/DIPs/step), `promote_master`, `toggle_fullscreen`, or non-destructive `close_excluded_check` |
+| `spacewin_layout_mode` | No | Switch `dwindle`/`columns`/`toggle` globally or per monitor, `flip_axis`, `equalize` splits, adjust inner/outer/edge gaps and `single_window_max_width` |
+| `spacewin_reframe` | No | Force immediate exact re-tile on `all`, `active`, or a specific `monitor` (or restore original pre-tiling frames) |
+| `spacewin_pause_resume` | No | `pause`, `resume`, `toggle`, or query automatic window reframing |
+| `spacewin_rules` | No | `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml` |
+| `spacewin_config` | No | `get` (secret tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `auto_pause_fullscreen`, `agent_mcp_enabled`, etc.), or `reload` |
+
+### 4 Live Resources (`resources/read`)
+
+- `spacewin://status` — Live daemon, monitor, layout, gap, and guardrail telemetry JSON
+- `spacewin://windows` — All managed, floating, and visible windows JSON
+- `spacewin://displays` — Active CCD displays, per-monitor overrides, and live split trees JSON
+- `spacewin://config` — Active `~/.config/spacewin/config.toml` JSON *(secret tokens automatically redacted)*
+
+### 3 Built-In Prompts (`prompts/get`)
+
+- `organize-coding-workspace` (`primary_app`, `secondary_app`, `layout`)
+- `focus-single-window` (`app`, `max_width`)
+- `diagnose-window-rules` (`app`)
+
+---
+
+## Local REST API v1 & Real-Time SSE
+
+All read endpoints and tool actions are also accessible over standard HTTP on `http://127.0.0.1:18439`:
+
+```bash
+# Discovery & OpenAPI 3.1
+curl -s http://127.0.0.1:18439/.well-known/agent.json
+curl -s http://127.0.0.1:18439/openapi.json
+
+# Read live status, windows, displays, and redacted config
+curl -s http://127.0.0.1:18439/api/v1/status
+curl -s "http://127.0.0.1:18439/api/v1/windows?state=tiled"
+curl -s http://127.0.0.1:18439/api/v1/displays
+curl -s http://127.0.0.1:18439/api/v1/config
+
+# Invoke any MCP tool over REST
+curl -s -X POST http://127.0.0.1:18439/api/v1/tool/spacewin_layout_mode \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"columns","inner_gap":8,"outer_gap":8}'
+
+# Subscribe to real-time SSE state updates (or add ?once=1 for a single frame)
+curl -N http://127.0.0.1:18439/api/v1/events
+```
+
+---
+
+## Security Guardrails & Environment Variables
+
+| Setting / Env Var | Default | Description |
+|---|---|---|
+| `agent_mcp_enabled` | `true` | Master kill switch — setting `false` immediately disables `/mcp` and `/api/v1/*` (`503`) |
+| `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port |
+| `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` is set |
+| `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Optional constant-time `Authorization: Bearer <token>` secret |
+
+- **Browser CSRF / DNS-Rebinding Protection:** Any request carrying a browser `Origin:` header is rejected with `403 browser_origin_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
+
+---
+
+## Isolated Self-Test
+
+Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, Bearer `401`/`200`, and kill switch `503` without touching your real `config.toml` or live desktop:
+
+```powershell
+python mcp/spacewin_mcp.py --self-test
+```

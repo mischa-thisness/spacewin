@@ -8,7 +8,7 @@ on:
 
 jobs:
   check-windows:
-    name: Windows (test, clippy, release build)
+    name: Windows (test, clippy, release build, MCP self-test, hygiene)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,6 +17,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Cache Cargo registry & target
         uses: actions/cache@v4
@@ -31,7 +36,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run unit tests
+      - name: Run Rust unit tests
         run: cargo test --locked
 
       - name: Run Clippy
@@ -39,3 +44,41 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --locked
+
+      - name: Verify Python MCP syntax & isolated self-test
+        run: |
+          python -m py_compile mcp/spacewin_mcp.py
+          python mcp/spacewin_mcp.py --self-test
+
+      - name: Zero-PII & secret hygiene check
+        shell: python
+        run: |
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          patterns = [
+              r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\",
+              r"/Users/[A-Za-z0-9._-]+/",
+              r"\.ts\.net\b",
+              r"ghp_[A-Za-z0-9]{20,}",
+              r"sk-[A-Za-z0-9]{20,}",
+              r"BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY",
+          ]
+          rx = re.compile("|".join(patterns))
+          skip_dirs = {".git", "target", "publish", "__pycache__"}
+          skip_exts = {".png", ".jpg", ".ico", ".exe", ".dll", ".pdb"}
+          hits = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix.lower() in skip_exts or p.name == "ci.yml":
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for lineno, line in enumerate(txt.splitlines(), 1):
+                  if rx.search(line):
+                      hits.append(f"{p}:{lineno}: {line.strip()}")
+          if hits:
+              print("PII/secret hygiene check FAILED:\n" + "\n".join(hits))
+              sys.exit(1)
+          print("Zero-PII & secret hygiene check PASSED.")

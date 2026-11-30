@@ -21,6 +21,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
+use crate::agent_server::{
+    AgentDaemonOp, DaemonAgentHandle, WM_AGENT_WAKE, spawn_daemon_agent_server,
+};
 use crate::config::{self, Config};
 use crate::engine::{CommandReply, Engine, FlyoutSnapshot, HudNotice, UiCommand};
 use crate::sw_log;
@@ -64,6 +67,7 @@ struct DaemonState {
     config_error: Option<String>,
     tray: Option<TrayIcon>,
     ipc_rx: Receiver<IpcRequest>,
+    agent: DaemonAgentHandle,
     taskbar_created_msg: u32,
     timer_armed: bool,
     flyout_notice: Option<(String, Instant)>,
@@ -149,6 +153,7 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
     let layout = config.settings.layout;
     let tray = enable_tray.then(|| TrayIcon::new(hwnd, start_paused, layout));
     let ipc_rx = spawn_ipc_server(hwnd);
+    let agent = spawn_daemon_agent_server(hwnd, &config);
     spawn_config_watcher(hwnd, config::config_path());
     let engine = Engine::new(config, start_paused);
 
@@ -166,6 +171,7 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
             config_error: None,
             tray,
             ipc_rx,
+            agent,
             taskbar_created_msg,
             timer_armed: false,
             flyout_notice: None,
@@ -185,6 +191,7 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
     // Clean teardown
     DAEMON.with(|slot| {
         if let Some(mut state) = slot.borrow_mut().take() {
+            state.agent.shutdown();
             state.flyout.hide();
             state.hud.hide();
             state.preview.hide();
@@ -265,6 +272,7 @@ unsafe extern "system" fn daemon_wnd_proc(
             WM_WINEVENT_WAKE => {
                 let events = drain_win_events();
                 state.engine.handle_win_events(events, &mut state.preview);
+                state.agent.bump_state();
                 sync_timer_and_tray(state);
                 true
             }
@@ -302,7 +310,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                         state.hud.show(
                             wa,
                             dpi,
-                            "SpaceWin v0.2.0",
+                            concat!("SpaceWin v", env!("CARGO_PKG_VERSION")),
                             Some(&format!("Dwindle · {mon}")),
                             HudTone::Sky,
                             HudGlyph::Dwindle,
@@ -343,6 +351,10 @@ unsafe extern "system" fn daemon_wnd_proc(
                             "hotkey_conflicts".into(),
                             serde_json::json!(state.hotkey_conflicts),
                         );
+                        map.insert(
+                            "mcp_addr".into(),
+                            serde_json::json!(state.agent.bound_addr().map(|a| a.to_string())),
+                        );
                         let anchor = state.tray.as_ref().and_then(TrayIcon::try_anchor_point);
                         map.insert("tray_anchor".into(), serde_json::json!(anchor));
                     }
@@ -353,11 +365,64 @@ unsafe extern "system" fn daemon_wnd_proc(
                 }
                 true
             }
+            WM_AGENT_WAKE => {
+                while let Ok(req) = state.agent.rx.try_recv() {
+                    let (ok, payload, reload_hotkeys) = match req.op {
+                        AgentDaemonOp::Tool { name, args } => {
+                            let (ok, val, reload_hk) =
+                                state.engine.execute_agent_tool(&name, &args, &mut state.preview);
+                            if matches!(
+                                name.as_str(),
+                                "spacewin_config" | "spacewin_rules" | "spacewin_layout_mode"
+                            ) {
+                                state.agent.update_guardrails(&state.engine.config);
+                            } else {
+                                state.agent.bump_state();
+                            }
+                            (ok, val, reload_hk)
+                        }
+                        AgentDaemonOp::Resource { uri } => match uri.as_str() {
+                            "spacewin://status" => (true, state.engine.agent_status_json(), false),
+                            "spacewin://windows" => (
+                                true,
+                                state.engine.agent_windows_json(None, None, None, false),
+                                false,
+                            ),
+                            "spacewin://displays" => {
+                                (true, state.engine.agent_displays_json(), false)
+                            }
+                            "spacewin://config" => {
+                                (true, state.engine.config.redacted_json(), false)
+                            }
+                            other => (
+                                false,
+                                serde_json::json!({ "ok": false, "error": format!("unknown resource {other:?}") }),
+                                false,
+                            ),
+                        },
+                        AgentDaemonOp::StatusSnapshot => {
+                            (true, state.engine.agent_status_json(), false)
+                        }
+                    };
+                    let _ = req.reply.send((ok, payload));
+                    if reload_hotkeys {
+                        let bindings = state.engine.config.hotkeys.resolved_bindings();
+                        let (n, errs) = state.hotkeys.register_all(state.hwnd, &bindings);
+                        state.hotkey_count = n;
+                        state.hotkey_conflicts = errs.len();
+                        state.hotkey_warnings = errs;
+                    }
+                    refresh_visible_flyout(state);
+                    sync_timer_and_tray(state);
+                }
+                true
+            }
             WM_CONFIG_CHANGED => {
                 sw_log!("config.toml modified externally; auto-reloading");
                 let reply = state.engine.execute_command("reload", &mut state.preview);
                 if reply.ok {
                     state.config_error = None;
+                    state.agent.update_guardrails(&state.engine.config);
                     set_flyout_notice(state, "Auto-reloaded config.toml");
                 } else {
                     sw_log!("config.toml auto-reload failed (kept previous valid config): {}", reply.message);
@@ -689,7 +754,10 @@ fn handle_reply_side_effects(state: &mut DaemonState, reply: &CommandReply, allo
         state.hotkey_count = n;
         state.hotkey_conflicts = errs.len();
         state.hotkey_warnings = errs;
+        state.agent.update_guardrails(&state.engine.config);
         sw_log!("reloaded {n} hotkeys ({} conflicts)", state.hotkey_conflicts);
+    } else {
+        state.agent.bump_state();
     }
 
     if allow_hud

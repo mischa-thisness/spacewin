@@ -1,0 +1,1908 @@
+#!/usr/bin/env python3
+"""
+spacewin_mcp.py — Universal Zero-Dependency Stdio & HTTP MCP Server for SpaceWin (v0.3.0).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
+  1. Fast Path (Live Daemon HTTP): Proxies MCP JSON-RPC 2.0 to SpaceWin's embedded Streamable
+     HTTP MCP endpoint at http://127.0.0.1:18439/mcp (override via SPACEWIN_MCP_URL /
+     SPACEWIN_MCP_PORT and optional SPACEWIN_MCP_TOKEN).
+  2. Named Pipe Bridge (Windows): Bridges directly to \\\\.\\pipe\\SpaceWin_v1 if daemon is
+     running without HTTP or on another port.
+  3. Standalone Fallback (Offline / Headless): Reads & writes ~/.config/spacewin/config.toml
+     (or SPACEWIN_CONFIG) directly with full rule/config/layout management and secret redaction.
+
+Usage:
+  python mcp/spacewin_mcp.py                           # Start MCP stdio server
+  python mcp/spacewin_mcp.py --http --port 18439       # Start standalone/proxy HTTP + REST + SSE server
+  python mcp/spacewin_mcp.py --print-config http       # Print ready-to-paste client MCP config
+  python mcp/spacewin_mcp.py --self-test               # Isolated end-to-end verification (zero side effects)
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.9/3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+SERVER_NAME = "spacewin"
+SERVER_VERSION = "0.3.0"
+DEFAULT_PORT = 18439
+DEFAULT_BIND_HOST = "127.0.0.1"
+PIPE_NAME = r"\\.\pipe\SpaceWin_v1"
+SUPPORTED_PROTOCOLS = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-01-26",
+)
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    "layout": "dwindle",
+    "single_window_max_width": 0,
+    "single_window_max_height": 0,
+    "resize_step": 50,
+    "focus_follows_mouse": False,
+    "mouse_follows_focus": False,
+    "auto_pause_fullscreen": True,
+    "restore_on_quit": True,
+    "use_default_rules": True,
+    "show_hud": True,
+    "preview_opacity": 76,
+    "preview_color": "#3B82F6",
+    "ignore_monitors": [],
+    "agent_mcp_enabled": True,
+    "agent_mcp_port": DEFAULT_PORT,
+    "agent_bind_host": DEFAULT_BIND_HOST,
+    "agent_remote_token": "",
+    "gaps": {
+        "inner": 0,
+        "outer": 0,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Config Path & Pure-Stdlib TOML Reader / Writer (Python 3.9+ Compatible)
+# ---------------------------------------------------------------------------
+
+
+def config_path() -> Path:
+    explicit = os.environ.get("SPACEWIN_CONFIG", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".config" / "spacewin" / "config.toml"
+
+
+def _parse_toml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    # Strip trailing inline comment outside quotes
+    in_quote: Optional[str] = None
+    escaped = False
+    clean_chars: List[str] = []
+    for ch in val:
+        if escaped:
+            clean_chars.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            clean_chars.append(ch)
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            clean_chars.append(ch)
+            continue
+        if ch == "#" and in_quote is None:
+            break
+        clean_chars.append(ch)
+    val = "".join(clean_chars).strip()
+    if not val:
+        return ""
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        if val.startswith('"'):
+            try:
+                return json.loads(val)
+            except Exception:
+                return val[1:-1]
+        return val[1:-1]
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_scalar(part) for part in inner.split(",") if part.strip()]
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        return val
+
+
+def _fallback_parse_toml(text: str) -> Dict[str, Any]:
+    """Minimal stdlib TOML parser for SpaceWin's config.toml schema on Python 3.9/3.10."""
+    root: Dict[str, Any] = {}
+    current: Dict[str, Any] = root
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            key = line[2:-2].strip()
+            arr = root.setdefault(key, [])
+            if isinstance(arr, list):
+                tbl: Dict[str, Any] = {}
+                arr.append(tbl)
+                current = tbl
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            target = root
+            for part in section.split("."):
+                part = part.strip()
+                nxt = target.setdefault(part, {})
+                if isinstance(nxt, dict):
+                    target = nxt
+            current = target
+            continue
+        if "=" in line:
+            k_raw, v_raw = line.split("=", 1)
+            key = k_raw.strip().strip('"').strip("'")
+            current[key] = _parse_toml_scalar(v_raw)
+    return root
+
+
+def parse_toml(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return _fallback_parse_toml(text)
+
+
+def _toml_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_val(item) for item in val) + "]"
+    return json.dumps(str(val))
+
+
+def dump_config_toml(cfg: Dict[str, Any]) -> str:
+    settings = dict(DEFAULT_SETTINGS)
+    settings.update(cfg.get("settings") or {})
+    gaps = dict(DEFAULT_SETTINGS["gaps"])
+    gaps.update(settings.get("gaps") or {})
+    hotkeys = cfg.get("hotkeys") or {"enabled": True, "defaults": True, "bindings": {}}
+    bindings = hotkeys.get("bindings") or {}
+    monitors = cfg.get("monitors") or []
+    rules = cfg.get("rules") or []
+
+    lines = [
+        "# SpaceWin Configuration (schema version 1)",
+        f"version = {int(cfg.get('version', 1))}",
+        "",
+        "[settings]",
+    ]
+    ordered_keys = (
+        "layout",
+        "single_window_max_width",
+        "single_window_max_height",
+        "resize_step",
+        "focus_follows_mouse",
+        "mouse_follows_focus",
+        "auto_pause_fullscreen",
+        "restore_on_quit",
+        "use_default_rules",
+        "show_hud",
+        "preview_opacity",
+        "preview_color",
+        "ignore_monitors",
+        "agent_mcp_enabled",
+        "agent_mcp_port",
+        "agent_bind_host",
+    )
+    for key in ordered_keys:
+        if key in settings:
+            lines.append(f"{key} = {_toml_val(settings[key])}")
+    if settings.get("agent_remote_token"):
+        lines.append(f"agent_remote_token = {_toml_val(settings['agent_remote_token'])}")
+
+    lines.extend(["", "[settings.gaps]"])
+    for gk in ("inner", "outer", "top", "bottom", "left", "right"):
+        if gk in gaps and gaps[gk] is not None:
+            lines.append(f"{gk} = {int(gaps[gk])}")
+
+    lines.extend(
+        [
+            "",
+            "[hotkeys]",
+            f"enabled = {_toml_val(bool(hotkeys.get('enabled', True)))}",
+            f"defaults = {_toml_val(bool(hotkeys.get('defaults', True)))}",
+        ]
+    )
+    if bindings:
+        lines.extend(["", "[hotkeys.bindings]"])
+        for chord, cmd in sorted(bindings.items()):
+            lines.append(f"{json.dumps(str(chord))} = {json.dumps(str(cmd))}")
+
+    for mon in monitors:
+        lines.extend(["", "[[monitors]]"])
+        for mk in (
+            "match",
+            "layout",
+            "inner_gap",
+            "outer_gap",
+            "single_window_max_width",
+            "single_window_max_height",
+            "ignore",
+        ):
+            if mk in mon and mon[mk] is not None:
+                lines.append(f"{mk} = {_toml_val(mon[mk])}")
+
+    for rule in rules:
+        lines.extend(["", "[[rules]]"])
+        for rk in ("exe", "class", "title_contains", "aumid", "action", "monitor"):
+            if rk in rule and rule[rk] is not None and str(rule[rk]).strip():
+                lines.append(f"{rk} = {_toml_val(rule[rk])}")
+
+    return "\n".join(lines) + "\n"
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or config_path()
+    base: Dict[str, Any] = {
+        "version": 1,
+        "settings": {**DEFAULT_SETTINGS, "gaps": dict(DEFAULT_SETTINGS["gaps"])},
+        "hotkeys": {"enabled": True, "defaults": True, "bindings": {}},
+        "monitors": [],
+        "rules": [],
+    }
+    if p.exists():
+        try:
+            parsed = parse_toml(p.read_text(encoding="utf-8"))
+            base["version"] = int(parsed.get("version", 1))
+            if isinstance(parsed.get("settings"), dict):
+                raw_s = dict(parsed["settings"])
+                raw_gaps = raw_s.pop("gaps", None)
+                base["settings"].update(raw_s)
+                if isinstance(raw_gaps, dict):
+                    base["settings"]["gaps"].update(raw_gaps)
+            if isinstance(parsed.get("hotkeys"), dict):
+                base["hotkeys"].update(parsed["hotkeys"])
+            if isinstance(parsed.get("monitors"), list):
+                base["monitors"] = list(parsed["monitors"])
+            if isinstance(parsed.get("rules"), list):
+                base["rules"] = list(parsed["rules"])
+        except Exception:
+            pass
+    return base
+
+
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    p = path or config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".toml.tmp")
+    content = dump_config_toml(cfg)
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def effective_port(cfg: Optional[Dict[str, Any]] = None) -> int:
+    env_port = os.environ.get("SPACEWIN_MCP_PORT", "").strip()
+    if env_port.isdigit():
+        p = int(env_port)
+        if 1 <= p <= 65535:
+            return p
+    c = cfg if cfg is not None else load_config()
+    try:
+        p = int((c.get("settings") or {}).get("agent_mcp_port", DEFAULT_PORT))
+        return p if 1 <= p <= 65535 else DEFAULT_PORT
+    except Exception:
+        return DEFAULT_PORT
+
+
+def effective_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env_tok = os.environ.get("SPACEWIN_MCP_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    c = cfg if cfg is not None else load_config()
+    return str((c.get("settings") or {}).get("agent_remote_token", "") or "").strip()
+
+
+def effective_bind_host(cfg: Optional[Dict[str, Any]] = None) -> str:
+    env_host = os.environ.get("SPACEWIN_MCP_HOST", "").strip()
+    if env_host:
+        return env_host
+    c = cfg if cfg is not None else load_config()
+    host = str((c.get("settings") or {}).get("agent_bind_host", DEFAULT_BIND_HOST) or "").strip()
+    return host or DEFAULT_BIND_HOST
+
+
+def redacted_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    c = json.loads(json.dumps(cfg if cfg is not None else load_config()))
+    tok = effective_token(c)
+    settings = c.setdefault("settings", {})
+    if str(settings.get("agent_remote_token", "") or "").strip():
+        settings["agent_remote_token"] = "***REDACTED***"
+    c["agent_remote_token_configured"] = bool(tok)
+    c["effective_mcp_port"] = effective_port(c)
+    c["effective_bind_host"] = effective_bind_host(c)
+    c["config_path"] = str(config_path())
+    return c
+
+
+# ---------------------------------------------------------------------------
+# Live Daemon Proxy (Embedded HTTP :18439 + Windows Named Pipe Fallback)
+# ---------------------------------------------------------------------------
+
+
+def proxy_to_daemon_http(
+    raw_line: str,
+    *,
+    disable_proxy: bool = False,
+    port_override: Optional[int] = None,
+) -> Optional[Tuple[int, str]]:
+    if disable_proxy or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in ("1", "true", "yes"):
+        return None
+    base_url = os.environ.get("SPACEWIN_MCP_URL", "").strip().rstrip("/")
+    if not base_url:
+        p = port_override or effective_port()
+        base_url = f"http://127.0.0.1:{p}"
+    token = effective_token()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{base_url}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        if e.code in (400, 401, 403, 503):
+            return e.code, body
+        return None
+    except Exception:
+        return None
+
+
+def send_named_pipe(command: str, *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    if disable_proxy or os.name != "nt" or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in ("1", "true", "yes"):
+        return None
+    try:
+        with open(PIPE_NAME, "r+b", buffering=0) as pipe:
+            pipe.write((command.strip() + "\n").encode("utf-8"))
+            pipe.flush()
+            chunks: List[bytes] = []
+            while True:
+                data = pipe.read(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return json.loads(text) if text else None
+    except Exception:
+        return None
+
+
+def find_spacewin_cli() -> Optional[str]:
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        repo_root / "publish" / "spacewin.exe",
+        repo_root / "target" / "release" / "spacewin.exe",
+        repo_root / "target" / "debug" / "spacewin.exe",
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return shutil.which("spacewin")
+
+
+def run_cli_inspect(*, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    if disable_proxy or os.name != "nt":
+        return None
+    cli = find_spacewin_cli()
+    if not cli:
+        return None
+    try:
+        proc = subprocess.run(
+            [cli, "inspect", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# MCP Schema Definitions (10 Tools, 4 Resources, 3 Prompts)
+# ---------------------------------------------------------------------------
+
+
+def _tool(
+    name: str,
+    title: str,
+    desc: str,
+    props: Dict[str, Any],
+    required: Optional[List[str]] = None,
+    read_only: bool = False,
+    idempotent: bool = True,
+) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {"type": "object", "properties": props}
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": desc,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": False,
+            "idempotentHint": idempotent,
+            "openWorldHint": False,
+        },
+    }
+
+
+TOOLS_SPEC: List[Dict[str, Any]] = [
+    _tool(
+        "spacewin_status",
+        "Get SpaceWin Status",
+        "Inspect live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP security guardrails.",
+        {},
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_list_windows",
+        "List Managed & Floating Windows",
+        "List visible windows with HWND, hex HWND, executable, title, monitor, geometry, tiled/floating state, focus state, and matched rule.",
+        {
+            "monitor": {"type": "string", "description": "Optional monitor name/ID substring filter"},
+            "exe": {"type": "string", "description": "Optional executable or title substring filter"},
+            "state": {
+                "type": "string",
+                "enum": ["all", "tiled", "floating", "ignored", "fullscreen", "unmanaged"],
+            },
+            "include_filtered": {"type": "boolean"},
+        },
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_layout_tree",
+        "Inspect Live Split Tree",
+        "Inspect the live Dwindle/Columns binary/n-ary split tree, child weights, split ratios, fitted minimum-size overrides, and per-leaf window bindings per monitor.",
+        {"monitor": {"type": "string", "description": "Optional monitor name/ID substring filter"}},
+        read_only=True,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_focus_or_swap",
+        "Focus, Swap, or Rotate Windows",
+        "Focus or swap tiled windows directionally (left/right/up/down/next/prev), focus/swap by HWND or app name, focus next/prev monitor, or rotate tiles.",
+        {
+            "operation": {"type": "string", "enum": ["focus", "swap", "move", "rotate"]},
+            "direction": {"type": "string", "enum": ["left", "right", "up", "down", "next", "prev"]},
+            "hwnd": {"type": ["integer", "string"]},
+            "target_hwnd": {"type": ["integer", "string"]},
+            "app": {"type": "string"},
+            "title_contains": {"type": "string"},
+            "scope": {"type": "string", "enum": ["window", "monitor"]},
+        },
+        read_only=False,
+        idempotent=False,
+    ),
+    _tool(
+        "spacewin_window_action",
+        "Perform Window Tiling Action",
+        "Float, unfloat, toggle float, move a window to another monitor, resize its split ratio/DIPs, promote it to primary master slot, toggle monocle fullscreen, or run a non-destructive exclusion/eligibility audit.",
+        {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "float",
+                    "unfloat",
+                    "toggle_float",
+                    "move_to_monitor",
+                    "resize_ratio",
+                    "promote_master",
+                    "toggle_fullscreen",
+                    "close_excluded_check",
+                ],
+            },
+            "hwnd": {"type": ["integer", "string"]},
+            "app": {"type": "string"},
+            "title_contains": {"type": "string"},
+            "monitor": {"type": "string"},
+            "ratio": {"type": "number", "minimum": 0.15, "maximum": 0.85},
+            "axis": {"type": "string", "enum": ["horizontal", "vertical"]},
+            "width_dips": {"type": "integer"},
+            "height_dips": {"type": "integer"},
+            "direction": {"type": "string", "enum": ["grow", "shrink"]},
+            "remember": {"type": "boolean"},
+        },
+        required=["action"],
+        read_only=False,
+        idempotent=False,
+    ),
+    _tool(
+        "spacewin_layout_mode",
+        "Configure Layout Mode, Axis & Gaps",
+        "Switch layout mode (dwindle/columns/toggle) globally or per monitor, flip root split orientation, equalize all split ratios, or adjust inner/outer/edge gaps and lone-window centering.",
+        {
+            "mode": {"type": "string", "enum": ["dwindle", "columns", "toggle"]},
+            "monitor": {"type": "string"},
+            "flip_axis": {"type": "boolean"},
+            "equalize": {"type": "boolean"},
+            "inner_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+            "outer_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+            "top_gap": {"type": ["integer", "null"]},
+            "bottom_gap": {"type": ["integer", "null"]},
+            "left_gap": {"type": ["integer", "null"]},
+            "right_gap": {"type": ["integer", "null"]},
+            "single_window_max_width": {"type": "integer", "minimum": 0, "maximum": 3840},
+            "single_window_max_height": {"type": "integer", "minimum": 0, "maximum": 2160},
+        },
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_reframe",
+        "Force Reframe / Retile",
+        "Force immediate exact window re-tiling on all monitors, the active monitor, or a named monitor (or restore pre-tiling window frames).",
+        {
+            "scope": {"type": "string", "enum": ["all", "active", "monitor"]},
+            "monitor": {"type": "string"},
+            "clear_minimums": {"type": "boolean"},
+            "restore_frames": {"type": "boolean"},
+        },
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_pause_resume",
+        "Pause or Resume Auto-Reframing",
+        "Pause, resume, toggle, or query SpaceWin's automatic window reframing state.",
+        {"action": {"type": "string", "enum": ["pause", "resume", "toggle", "status"]}},
+        required=["action"],
+        read_only=False,
+        idempotent=False,
+    ),
+    _tool(
+        "spacewin_rules",
+        "Manage Window & Monitor Rules",
+        "List, add, update, or remove [[rules]] float/tile/ignore/monitor-routing rules and monitor ignore overrides in ~/.config/spacewin/config.toml.",
+        {
+            "action": {
+                "type": "string",
+                "enum": ["list", "add_ignore", "remove_ignore", "set_float_rule", "add_rule", "remove_rule"],
+            },
+            "exe": {"type": "string"},
+            "class": {"type": "string"},
+            "title_contains": {"type": "string"},
+            "aumid": {"type": "string"},
+            "rule_action": {"type": "string", "enum": ["float", "tile", "ignore"]},
+            "monitor": {"type": "string"},
+            "index": {"type": "integer", "minimum": 0},
+        },
+        required=["action"],
+        read_only=False,
+        idempotent=True,
+    ),
+    _tool(
+        "spacewin_config",
+        "Read, Update, or Reload Configuration",
+        "Read ~/.config/spacewin/config.toml (secret tokens automatically redacted), update settings (gaps, single_window_max_width, show_hud, auto_pause_fullscreen, agent_mcp_enabled, etc.), or hot-reload from disk.",
+        {
+            "action": {"type": "string", "enum": ["get", "set", "reload"]},
+            "settings": {"type": "object"},
+        },
+        required=["action"],
+        read_only=False,
+        idempotent=True,
+    ),
+]
+
+RESOURCES_SPEC: List[Dict[str, Any]] = [
+    {
+        "uri": "spacewin://status",
+        "name": "SpaceWin Live Status",
+        "description": "Daemon state, active monitors, layout mode per display, paused state, gaps, and MCP security guardrails.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "spacewin://windows",
+        "name": "Managed & Floating Windows",
+        "description": "All live managed, floating, and visible windows with HWND, executable, title, monitor, geometry, and rule classification.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "spacewin://displays",
+        "name": "Active Displays & Split Trees",
+        "description": "Active CCD monitors with DPI scale, bounds, work areas, per-monitor overrides, and live Dwindle/Columns trees.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "spacewin://config",
+        "name": "SpaceWin Configuration (Redacted)",
+        "description": "Current ~/.config/spacewin/config.toml configuration with agent_remote_token automatically redacted.",
+        "mimeType": "application/json",
+    },
+]
+
+PROMPTS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "organize-coding-workspace",
+        "description": "Arrange editor, terminal, and browser/docs cleanly across monitors using Dwindle or Columns, promoting the primary editor and balancing split ratios.",
+        "arguments": [
+            {"name": "primary_app", "description": "Primary editor executable or title", "required": False},
+            {"name": "secondary_app", "description": "Secondary app(s)", "required": False},
+            {"name": "layout", "description": "dwindle or columns", "required": False},
+        ],
+    },
+    {
+        "name": "focus-single-window",
+        "description": "Bring a single app window into ergonomic focus using monocle fullscreen or comfortable 4K/ultrawide single_window_max_width centering.",
+        "arguments": [
+            {"name": "app", "description": "Target executable or title substring", "required": False},
+            {"name": "max_width", "description": "Optional lone-window max width in DIPs", "required": False},
+        ],
+    },
+    {
+        "name": "diagnose-window-rules",
+        "description": "Audit why a window is floating, ignored, or misplaced, inspect eligibility & built-in rules, and apply a clean [[rules]] override in config.toml.",
+        "arguments": [
+            {"name": "app", "description": "Target executable or title substring", "required": False},
+        ],
+    },
+]
+
+
+def render_prompt(name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if name == "organize-coding-workspace":
+        primary = str(args.get("primary_app") or "primary IDE/editor")
+        secondary = str(args.get("secondary_app") or "terminal and browser")
+        layout = str(args.get("layout") or "dwindle")
+        return {
+            "description": "Organize a clean multi-window coding workspace in SpaceWin",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Organize my Windows 11 coding workspace with SpaceWin:\n"
+                            f"1. Call `spacewin_status` and `spacewin_list_windows` to inspect displays and visible windows.\n"
+                            f"2. Resume SpaceWin if paused and set layout `{layout}` via `spacewin_layout_mode`.\n"
+                            f"3. Promote `{primary}` to master (`spacewin_window_action(action='promote_master')`) at ratio 0.60.\n"
+                            f"4. Tile `{secondary}` cleanly alongside or on the secondary monitor and report `spacewin_layout_tree`."
+                        ),
+                    },
+                }
+            ],
+        }
+    if name == "focus-single-window":
+        app = str(args.get("app") or "the active window")
+        max_w = str(args.get("max_width") or "2400")
+        return {
+            "description": "Focus a single window cleanly with monocle or centered lone-window framing",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Set up distraction-free focus for `{app}` in SpaceWin:\n"
+                            f"1. Locate `{app}` with `spacewin_list_windows` and focus it via `spacewin_focus_or_swap`.\n"
+                            f"2. Toggle monocle (`spacewin_window_action(action='toggle_fullscreen')`) if sharing a monitor, "
+                            f"or set `single_window_max_width={max_w}` via `spacewin_layout_mode` if alone on a wide display."
+                        ),
+                    },
+                }
+            ],
+        }
+    if name == "diagnose-window-rules":
+        app = str(args.get("app") or "the misbehaving window")
+        return {
+            "description": "Diagnose window eligibility, built-in defaults, and config.toml rules",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Diagnose SpaceWin tiling behavior for `{app}`:\n"
+                            f"1. Call `spacewin_list_windows(include_filtered=true)` and `spacewin_rules(action='list')`.\n"
+                            f"2. Run `spacewin_window_action(action='close_excluded_check', app='{app}')`.\n"
+                            f"3. Apply the minimal `spacewin_rules` update (`set_float_rule`, `add_ignore`, or `add_rule`) and reframe."
+                        ),
+                    },
+                }
+            ],
+        }
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Standalone / Named-Pipe Tool Execution Engine
+# ---------------------------------------------------------------------------
+
+
+def _opt_str(args: Dict[str, Any], key: str) -> Optional[str]:
+    v = args.get(key)
+    if v is None:
+        return None
+    s = str(v).strip()
+    return s if s else None
+
+
+def _rule_summary(rule: Dict[str, Any]) -> str:
+    parts = []
+    if rule.get("exe"):
+        parts.append(str(rule["exe"]))
+    if rule.get("class"):
+        parts.append(f"class:{rule['class']}")
+    if rule.get("title_contains"):
+        parts.append(f"title~{rule['title_contains']}")
+    if rule.get("aumid"):
+        parts.append(f"aumid~{rule['aumid']}")
+    target = " & ".join(parts)
+    act = rule.get("action")
+    mon = rule.get("monitor")
+    if act and mon:
+        return f"{target} ({act} -> {mon})"
+    if mon:
+        return f"{target} -> {mon}"
+    if act:
+        return f"{target} ({act})"
+    return target
+
+
+def execute_standalone_tool(
+    name: str,
+    args: Dict[str, Any],
+    *,
+    disable_proxy: bool = False,
+) -> Tuple[bool, Dict[str, Any]]:
+    cfg = load_config()
+    settings = cfg["settings"]
+
+    if name == "spacewin_status":
+        pipe = send_named_pipe("status", disable_proxy=disable_proxy)
+        if pipe and pipe.get("ok") and isinstance(pipe.get("data"), dict):
+            return True, pipe["data"]
+        insp = run_cli_inspect(disable_proxy=disable_proxy)
+        displays = insp.get("displays", []) if insp else []
+        windows = insp.get("windows", []) if insp else []
+        return True, {
+            "ok": True,
+            "version": SERVER_VERSION,
+            "daemon_running": False,
+            "mode": "standalone_fallback",
+            "paused": False,
+            "layout": settings.get("layout", "dwindle"),
+            "displays": len(displays),
+            "monitors": displays,
+            "visible_windows": len(windows),
+            "gaps": settings.get("gaps", {"inner": 0, "outer": 0}),
+            "single_window_max_width": settings.get("single_window_max_width", 0),
+            "show_hud": settings.get("show_hud", True),
+            "agent_guardrails": {
+                "mcp_enabled": bool(settings.get("agent_mcp_enabled", True)),
+                "port": effective_port(cfg),
+                "bind_host": effective_bind_host(cfg),
+                "token_required": bool(effective_token(cfg)),
+                "origin_csrf_protected": True,
+            },
+            "config_path": str(config_path()),
+            "pipe_name": PIPE_NAME,
+            "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE.",
+        }
+
+    if name == "spacewin_list_windows":
+        pipe = send_named_pipe("windows", disable_proxy=disable_proxy)
+        if pipe and pipe.get("ok") and isinstance(pipe.get("data"), dict):
+            return True, pipe["data"]
+        insp = run_cli_inspect(disable_proxy=disable_proxy)
+        windows = insp.get("windows", []) if insp else []
+        exe_q = (_opt_str(args, "exe") or _opt_str(args, "app") or "").lower()
+        mon_q = (_opt_str(args, "monitor") or "").lower()
+        filtered = []
+        for w in windows:
+            if exe_q and exe_q not in str(w.get("exe", "")).lower() and exe_q not in str(w.get("title", "")).lower():
+                continue
+            if mon_q and mon_q not in str(w.get("monitor_id", "")).lower():
+                continue
+            filtered.append(w)
+        return True, {
+            "ok": True,
+            "mode": "standalone_inspect" if insp else "offline_config_only",
+            "count": len(filtered),
+            "windows": filtered,
+        }
+
+    if name == "spacewin_layout_tree":
+        pipe = send_named_pipe("tree", disable_proxy=disable_proxy)
+        if pipe and pipe.get("ok") and isinstance(pipe.get("data"), dict):
+            return True, pipe["data"]
+        insp = run_cli_inspect(disable_proxy=disable_proxy)
+        return True, {
+            "ok": True,
+            "daemon_running": False,
+            "default_layout": settings.get("layout", "dwindle"),
+            "monitors": insp.get("displays", []) if insp else [],
+            "hint": "Start `spacewin` daemon to inspect live Dwindle/Columns split trees.",
+        }
+
+    if name == "spacewin_pause_resume":
+        action = str(args.get("action") or "toggle").strip().lower()
+        cmd_map = {"pause": "pause", "resume": "resume", "toggle": "toggle-pause", "status": "status"}
+        if action not in cmd_map:
+            return False, {"ok": False, "error": "invalid_action", "action": action}
+        pipe = send_named_pipe(cmd_map[action], disable_proxy=disable_proxy)
+        if pipe is not None:
+            return bool(pipe.get("ok")), pipe
+        return False, {
+            "ok": False,
+            "error": "daemon_not_running",
+            "hint": "Launch `spacewin` daemon to pause or resume live window reframing.",
+        }
+
+    if name == "spacewin_reframe":
+        cmd = "restore" if args.get("restore_frames") else "retile"
+        pipe = send_named_pipe(cmd, disable_proxy=disable_proxy)
+        if pipe is not None:
+            return bool(pipe.get("ok")), pipe
+        return False, {"ok": False, "error": "daemon_not_running"}
+
+    if name == "spacewin_focus_or_swap":
+        op = str(args.get("operation") or args.get("action") or "focus").strip().lower()
+        direction = str(args.get("direction") or "").strip().lower()
+        pipe_cmd = ""
+        if op == "rotate":
+            pipe_cmd = "rotate"
+        elif op in ("swap", "move") and direction in ("left", "right", "up", "down"):
+            pipe_cmd = f"move {direction}"
+        elif op == "focus" and direction in ("left", "right", "up", "down"):
+            pipe_cmd = f"focus {direction}"
+        elif op == "focus" and direction in ("next", "prev") and args.get("scope") == "monitor":
+            pipe_cmd = f"focus-monitor {direction}"
+        if pipe_cmd:
+            pipe = send_named_pipe(pipe_cmd, disable_proxy=disable_proxy)
+            if pipe is not None:
+                return bool(pipe.get("ok")), pipe
+        return False, {
+            "ok": False,
+            "error": "daemon_not_running",
+            "hint": "Start `spacewin` daemon for live focus/swap control.",
+        }
+
+    if name == "spacewin_window_action":
+        action = str(args.get("action") or "").strip().lower()
+        if action == "close_excluded_check":
+            exe_q = (_opt_str(args, "app") or _opt_str(args, "exe") or "").lower()
+            matched_rules = [
+                {"index": i, "summary": _rule_summary(r), "rule": r}
+                for i, r in enumerate(cfg.get("rules") or [])
+                if not exe_q or exe_q in str(r.get("exe", "")).lower()
+            ]
+            return True, {
+                "ok": True,
+                "action": "close_excluded_check",
+                "non_destructive": True,
+                "mode": "standalone_rule_check",
+                "matched_user_rules": matched_rules,
+            }
+        pipe_map = {
+            "float": "float-remember" if args.get("remember") else "float",
+            "unfloat": "float",
+            "toggle_float": "float",
+            "promote_master": "promote",
+            "toggle_fullscreen": "fullscreen",
+        }
+        if action in pipe_map:
+            pipe = send_named_pipe(pipe_map[action], disable_proxy=disable_proxy)
+            if pipe is not None:
+                return bool(pipe.get("ok")), pipe
+        return False, {
+            "ok": False,
+            "error": "daemon_not_running",
+            "action": action,
+            "hint": "Start `spacewin` daemon for live window actions.",
+        }
+
+    if name == "spacewin_layout_mode":
+        changes: List[str] = []
+        mode = _opt_str(args, "mode")
+        monitor = _opt_str(args, "monitor")
+        if mode:
+            ml = mode.lower()
+            if ml == "toggle":
+                next_mode = "columns" if settings.get("layout", "dwindle") == "dwindle" else "dwindle"
+            elif ml in ("dwindle", "columns"):
+                next_mode = ml
+            else:
+                return False, {"ok": False, "error": "invalid_layout_mode", "mode": mode}
+            if monitor:
+                monitors = cfg.setdefault("monitors", [])
+                found = False
+                for m in monitors:
+                    if str(m.get("match", "")).strip().lower() == monitor.lower():
+                        m["layout"] = next_mode
+                        found = True
+                        break
+                if not found:
+                    monitors.append({"match": monitor, "layout": next_mode})
+                changes.append(f"monitor {monitor} layout={next_mode}")
+            else:
+                settings["layout"] = next_mode
+                changes.append(f"layout={next_mode}")
+
+        gaps = settings.setdefault("gaps", {"inner": 0, "outer": 0})
+        if "inner_gap" in args and args["inner_gap"] is not None:
+            gaps["inner"] = max(0, min(64, int(args["inner_gap"])))
+            changes.append(f"inner_gap={gaps['inner']}")
+        if "outer_gap" in args and args["outer_gap"] is not None:
+            gaps["outer"] = max(0, min(64, int(args["outer_gap"])))
+            changes.append(f"outer_gap={gaps['outer']}")
+        for edge in ("top", "bottom", "left", "right"):
+            k = f"{edge}_gap"
+            if k in args:
+                if args[k] is None:
+                    gaps.pop(edge, None)
+                    changes.append(f"{k}=inherit")
+                else:
+                    gaps[edge] = max(0, min(64, int(args[k])))
+                    changes.append(f"{k}={gaps[edge]}")
+        if "single_window_max_width" in args and args["single_window_max_width"] is not None:
+            settings["single_window_max_width"] = max(0, min(3840, int(args["single_window_max_width"])))
+            changes.append(f"single_window_max_width={settings['single_window_max_width']}")
+        if "single_window_max_height" in args and args["single_window_max_height"] is not None:
+            settings["single_window_max_height"] = max(0, min(2160, int(args["single_window_max_height"])))
+            changes.append(f"single_window_max_height={settings['single_window_max_height']}")
+
+        if changes:
+            save_config(cfg)
+            send_named_pipe("reload", disable_proxy=disable_proxy)
+        if args.get("flip_axis"):
+            send_named_pipe("flip-axis", disable_proxy=disable_proxy)
+            changes.append("flip_axis")
+        if args.get("equalize") or args.get("balance"):
+            send_named_pipe("balance", disable_proxy=disable_proxy)
+            changes.append("equalize")
+
+        return True, {
+            "ok": True,
+            "layout": settings.get("layout", "dwindle"),
+            "gaps": gaps,
+            "single_window_max_width": settings.get("single_window_max_width", 0),
+            "changes": changes,
+        }
+
+    if name == "spacewin_rules":
+        action = str(args.get("action") or "list").strip().lower()
+        rules: List[Dict[str, Any]] = cfg.setdefault("rules", [])
+        if action == "list":
+            return True, {
+                "ok": True,
+                "use_default_rules": bool(settings.get("use_default_rules", True)),
+                "ignore_monitors": list(settings.get("ignore_monitors") or []),
+                "monitor_overrides": list(cfg.get("monitors") or []),
+                "rules": [
+                    {"index": i, "summary": _rule_summary(r), "rule": r}
+                    for i, r in enumerate(rules)
+                ],
+            }
+        if action in ("add_ignore", "set_float_rule", "add_rule"):
+            exe = _opt_str(args, "exe") or _opt_str(args, "app")
+            cls = _opt_str(args, "class")
+            title_c = _opt_str(args, "title_contains")
+            aumid = _opt_str(args, "aumid")
+            monitor = _opt_str(args, "monitor")
+            if action == "add_ignore" and not any((exe, cls, title_c, aumid)):
+                if monitor:
+                    mons = cfg.setdefault("monitors", [])
+                    found = False
+                    for m in mons:
+                        if str(m.get("match", "")).strip().lower() == monitor.lower():
+                            m["ignore"] = True
+                            found = True
+                            break
+                    if not found:
+                        mons.append({"match": monitor, "ignore": True})
+                    save_config(cfg)
+                    send_named_pipe("reload", disable_proxy=disable_proxy)
+                    return True, {"ok": True, "action": "add_ignore", "monitor": monitor}
+                return False, {"ok": False, "error": "missing_matcher"}
+
+            if not any((exe, cls, title_c, aumid)):
+                return False, {"ok": False, "error": "missing_matcher"}
+            rule_act = (
+                "ignore"
+                if action == "add_ignore"
+                else (_opt_str(args, "rule_action") or ("float" if action == "set_float_rule" else None))
+            )
+            if rule_act and rule_act not in ("float", "tile", "ignore"):
+                return False, {"ok": False, "error": "invalid_rule_action", "rule_action": rule_act}
+            new_rule: Dict[str, Any] = {}
+            if exe:
+                new_rule["exe"] = exe.lower()
+            if cls:
+                new_rule["class"] = cls
+            if title_c:
+                new_rule["title_contains"] = title_c
+            if aumid:
+                new_rule["aumid"] = aumid
+            if rule_act:
+                new_rule["action"] = rule_act
+            if monitor and action != "add_ignore":
+                new_rule["monitor"] = monitor
+
+            def _same_matcher(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+                return (
+                    str(a.get("exe", "")).lower() == str(b.get("exe", "")).lower()
+                    and str(a.get("class", "")) == str(b.get("class", ""))
+                    and str(a.get("title_contains", "")).lower() == str(b.get("title_contains", "")).lower()
+                    and str(a.get("aumid", "")).lower() == str(b.get("aumid", "")).lower()
+                )
+
+            added = True
+            for i, existing in enumerate(rules):
+                if _same_matcher(existing, new_rule):
+                    rules[i] = new_rule
+                    added = False
+                    break
+            if added:
+                rules.append(new_rule)
+            save_config(cfg)
+            send_named_pipe("reload", disable_proxy=disable_proxy)
+            return True, {"ok": True, "action": action, "added": added, "rule": new_rule, "total_rules": len(rules)}
+
+        if action in ("remove_ignore", "remove_rule"):
+            idx = args.get("index")
+            if idx is not None:
+                i = int(idx)
+                if 0 <= i < len(rules):
+                    rules.pop(i)
+                    save_config(cfg)
+                    send_named_pipe("reload", disable_proxy=disable_proxy)
+                    return True, {"ok": True, "action": action, "removed": 1, "total_rules": len(rules)}
+                return True, {"ok": True, "action": action, "removed": 0, "total_rules": len(rules)}
+
+            exe = (_opt_str(args, "exe") or _opt_str(args, "app") or "").lower()
+            cls = _opt_str(args, "class") or ""
+            title_c = (_opt_str(args, "title_contains") or "").lower()
+            monitor = _opt_str(args, "monitor")
+            if not any((exe, cls, title_c)) and monitor:
+                for m in cfg.get("monitors") or []:
+                    if str(m.get("match", "")).strip().lower() == monitor.lower():
+                        m["ignore"] = False
+                settings["ignore_monitors"] = [
+                    m for m in (settings.get("ignore_monitors") or []) if str(m).lower() != monitor.lower()
+                ]
+                save_config(cfg)
+                send_named_pipe("reload", disable_proxy=disable_proxy)
+                return True, {"ok": True, "action": action, "monitor": monitor}
+
+            if not any((exe, cls, title_c)):
+                return False, {"ok": False, "error": "missing_matcher_or_index"}
+
+            kept = []
+            removed = 0
+            for r in rules:
+                match = True
+                if exe and str(r.get("exe", "")).lower() != exe:
+                    match = False
+                if cls and str(r.get("class", "")) != cls:
+                    match = False
+                if title_c and str(r.get("title_contains", "")).lower() != title_c:
+                    match = False
+                if action == "remove_ignore" and str(r.get("action", "")).lower() != "ignore":
+                    match = False
+                if match:
+                    removed += 1
+                else:
+                    kept.append(r)
+            cfg["rules"] = kept
+            if removed:
+                save_config(cfg)
+                send_named_pipe("reload", disable_proxy=disable_proxy)
+            return True, {"ok": True, "action": action, "removed": removed, "total_rules": len(kept)}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    if name == "spacewin_config":
+        action = str(args.get("action") or "get").strip().lower()
+        if action == "get":
+            return True, {"ok": True, "config": redacted_config(cfg)}
+        if action == "reload":
+            send_named_pipe("reload", disable_proxy=disable_proxy)
+            return True, {"ok": True, "config": redacted_config(load_config())}
+        if action == "set":
+            src = args.get("settings") if isinstance(args.get("settings"), dict) else args
+            updated: List[str] = []
+            gaps = settings.setdefault("gaps", {"inner": 0, "outer": 0})
+            if "layout" in src:
+                val = str(src["layout"]).strip().lower()
+                if val not in ("dwindle", "columns"):
+                    return False, {"ok": False, "error": "invalid_layout"}
+                settings["layout"] = val
+                updated.append("layout")
+            for int_key, lo, hi in (
+                ("single_window_max_width", 0, 3840),
+                ("single_window_max_height", 0, 2160),
+                ("resize_step", 10, 500),
+                ("preview_opacity", 0, 255),
+                ("agent_mcp_port", 1024, 65535),
+            ):
+                if int_key in src and src[int_key] is not None:
+                    settings[int_key] = max(lo, min(hi, int(src[int_key])))
+                    updated.append(int_key)
+            for bool_key in (
+                "show_hud",
+                "auto_pause_fullscreen",
+                "restore_on_quit",
+                "focus_follows_mouse",
+                "mouse_follows_focus",
+                "use_default_rules",
+                "agent_mcp_enabled",
+            ):
+                if bool_key in src and isinstance(src[bool_key], bool):
+                    settings[bool_key] = src[bool_key]
+                    updated.append(bool_key)
+            for str_key in ("preview_color", "agent_bind_host"):
+                if str_key in src and isinstance(src[str_key], str):
+                    settings[str_key] = src[str_key].strip()
+                    updated.append(str_key)
+            if "inner_gap" in src and src["inner_gap"] is not None:
+                gaps["inner"] = max(0, min(64, int(src["inner_gap"])))
+                updated.append("gaps.inner")
+            if "outer_gap" in src and src["outer_gap"] is not None:
+                gaps["outer"] = max(0, min(64, int(src["outer_gap"])))
+                updated.append("gaps.outer")
+            if isinstance(src.get("gaps"), dict):
+                if "inner" in src["gaps"]:
+                    gaps["inner"] = max(0, min(64, int(src["gaps"]["inner"])))
+                    updated.append("gaps.inner")
+                if "outer" in src["gaps"]:
+                    gaps["outer"] = max(0, min(64, int(src["gaps"]["outer"])))
+                    updated.append("gaps.outer")
+            if not updated:
+                return False, {"ok": False, "error": "no_recognized_settings"}
+            save_config(cfg)
+            send_named_pipe("reload", disable_proxy=disable_proxy)
+            return True, {"ok": True, "updated": updated, "config": redacted_config(cfg)}
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    return False, {"ok": False, "error": "unknown_tool", "tool": name}
+
+
+def read_standalone_resource(uri: str, *, disable_proxy: bool = False) -> Tuple[bool, Any]:
+    if uri == "spacewin://status":
+        return execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
+    if uri == "spacewin://windows":
+        return execute_standalone_tool("spacewin_list_windows", {}, disable_proxy=disable_proxy)
+    if uri == "spacewin://displays":
+        pipe = send_named_pipe("displays", disable_proxy=disable_proxy)
+        if pipe and pipe.get("ok") and isinstance(pipe.get("data"), dict):
+            return True, pipe["data"]
+        cfg = load_config()
+        insp = run_cli_inspect(disable_proxy=disable_proxy)
+        return True, {
+            "ok": True,
+            "displays": insp.get("displays", []) if insp else [],
+            "monitor_overrides": cfg.get("monitors") or [],
+        }
+    if uri == "spacewin://config":
+        return True, redacted_config()
+    return False, {"ok": False, "error": f"unknown resource URI: {uri}"}
+
+
+def handle_rpc(req: Dict[str, Any], *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    method = str(req.get("method", ""))
+    if "id" not in req or method.startswith("notifications/"):
+        return None
+    rid = req["id"]
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        ver = str(params.get("protocolVersion", "2025-11-25"))
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else "2025-11-25",
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                "instructions": "SpaceWin native Windows 11 automatic window reframer. Call spacewin_status or spacewin_list_windows first before rearranging tiles.",
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+    if method == "resources/read":
+        uri = str(params.get("uri", ""))
+        ok, data = read_standalone_resource(uri, disable_proxy=disable_proxy)
+        if not ok:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": str(data.get("error", "resource_error"))}}
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(data, indent=2),
+                    }
+                ]
+            },
+        }
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
+    if method == "prompts/get":
+        pname = str(params.get("name", ""))
+        rendered = render_prompt(pname, params.get("arguments") or {})
+        if rendered is None:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
+        return {"jsonrpc": "2.0", "id": rid, "result": rendered}
+    if method == "tools/call":
+        tname = str(params.get("name", ""))
+        targs = params.get("arguments") or {}
+        if not tname:
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Missing tool name"}}
+        ok, payload = execute_standalone_tool(tname, targs, disable_proxy=disable_proxy)
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "structuredContent": payload,
+                "isError": not ok,
+            },
+        }
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI 3.1.0 & /.well-known/agent.json Manifest
+# ---------------------------------------------------------------------------
+
+
+def build_agent_manifest(port: int, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    base = f"http://127.0.0.1:{port}"
+    return {
+        "schema_version": "1.0",
+        "name": SERVER_NAME,
+        "display_name": "SpaceWin",
+        "version": SERVER_VERSION,
+        "description": "Lean native Windows 11 automatic window reframer powered by Spaceman's MIT Dwindle/Columns layout core with embedded Streamable HTTP MCP, REST API v1, OpenAPI 3.1, and real-time SSE.",
+        "homepage": "https://github.com/mischa-thisness/spacewin",
+        "license": "MIT",
+        "mcp_enabled": bool((cfg.get("settings") or {}).get("agent_mcp_enabled", True)),
+        "endpoints": {
+            "mcp_http": f"{base}/mcp",
+            "openapi": f"{base}/openapi.json",
+            "status": f"{base}/api/v1/status",
+            "windows": f"{base}/api/v1/windows",
+            "displays": f"{base}/api/v1/displays",
+            "config": f"{base}/api/v1/config",
+            "events_sse": f"{base}/api/v1/events",
+            "tool_dispatch": f"{base}/api/v1/tool/{{tool_name}}",
+        },
+        "transports": ["streamable-http", "stdio-native", "stdio-python", "rest-v1", "sse"],
+        "mcp_protocols": list(SUPPORTED_PROTOCOLS),
+        "security": {
+            "loopback_only_default": True,
+            "browser_origin_rejected": True,
+            "cache_control_no_store": True,
+            "bearer_token_required": bool(effective_token(cfg)),
+            "secret_redaction": True,
+            "zero_cloud": True,
+        },
+        "capabilities": {
+            "tools": [t["name"] for t in TOOLS_SPEC],
+            "resources": [r["uri"] for r in RESOURCES_SPEC],
+            "prompts": [p["name"] for p in PROMPTS_SPEC],
+        },
+    }
+
+
+def build_openapi_schema(port: int) -> Dict[str, Any]:
+    paths: Dict[str, Any] = {
+        "/mcp": {
+            "post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint", "responses": {"200": {"description": "JSON-RPC response"}, "202": {"description": "Notification accepted"}}},
+            "get": {"summary": "MCP endpoint metadata", "responses": {"200": {"description": "Metadata JSON"}}},
+            "delete": {"summary": "Close MCP session", "responses": {"204": {"description": "Closed"}}},
+        },
+        "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest", "responses": {"200": {"description": "Manifest JSON"}}}},
+        "/openapi.json": {"get": {"summary": "OpenAPI 3.1.0 schema", "responses": {"200": {"description": "OpenAPI JSON"}}}},
+        "/api/v1/status": {"get": {"summary": "Live SpaceWin status", "responses": {"200": {"description": "Status JSON"}}}},
+        "/api/v1/windows": {"get": {"summary": "List managed & floating windows", "responses": {"200": {"description": "Windows JSON"}}}},
+        "/api/v1/displays": {"get": {"summary": "List active displays & split trees", "responses": {"200": {"description": "Displays JSON"}}}},
+        "/api/v1/config": {"get": {"summary": "Sanitized SpaceWin config.toml", "responses": {"200": {"description": "Redacted config JSON"}}}},
+        "/api/v1/events": {"get": {"summary": "Real-time SSE state stream", "responses": {"200": {"description": "text/event-stream"}}}},
+    }
+    for t in TOOLS_SPEC:
+        paths[f"/api/v1/tool/{t['name']}"] = {
+            "post": {
+                "summary": t["description"],
+                "operationId": t["name"],
+                "requestBody": {"required": False, "content": {"application/json": {"schema": t["inputSchema"]}}},
+                "responses": {"200": {"description": "Tool result JSON"}, "400": {"description": "Error"}},
+            }
+        }
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "SpaceWin Local AI Agent & MCP API",
+            "version": SERVER_VERSION,
+            "license": {"name": "MIT"},
+        },
+        "servers": [{"url": f"http://127.0.0.1:{port}", "description": "Local SpaceWin server"}],
+        "paths": paths,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Standalone / Proxy Streamable HTTP MCP + REST + SSE Server (--http)
+# ---------------------------------------------------------------------------
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip_str).is_loopback
+    except ValueError:
+        return ip_str in ("127.0.0.1", "::1", "localhost")
+
+
+def _extract_bearer(header_val: Optional[str]) -> Optional[str]:
+    if not header_val:
+        return None
+    parts = header_val.strip().split()
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1]
+    return None
+
+
+def make_http_server(
+    host: str,
+    port: int,
+    *,
+    disable_proxy: bool = False,
+) -> ThreadingHTTPServer:
+    session_id = f"spacewin-py-{secrets.token_hex(6)}"
+
+    class SpaceWinHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            extra: Optional[Dict[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            if extra:
+                for k, v in extra.items():
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_json(
+            self,
+            status: int,
+            payload: Any,
+            extra: Optional[Dict[str, str]] = None,
+        ) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self._send_bytes(status, "application/json; charset=utf-8", raw, extra)
+
+        def _check_security(self, route: str) -> Tuple[bool, Dict[str, Any]]:
+            # 1. Browser Origin CSRF / DNS-rebinding rejection
+            if self.headers.get("Origin") is not None:
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "browser_origin_forbidden",
+                        "detail": "Requests carrying a browser Origin header are rejected.",
+                    },
+                )
+                return False, {}
+
+            cfg = load_config()
+            token = effective_token(cfg)
+            is_loopback = _is_loopback_ip(self.client_address[0])
+            is_discovery = route in (".well-known/agent.json", "openapi.json")
+
+            # 2. Loopback + constant-time Bearer token enforcement
+            if not token:
+                if not is_loopback:
+                    self._send_json(403, {"ok": False, "error": "remote_access_forbidden"})
+                    return False, cfg
+            elif not (is_discovery and is_loopback):
+                provided = _extract_bearer(self.headers.get("Authorization"))
+                if not provided or not hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8")):
+                    self._send_json(
+                        401,
+                        {"ok": False, "error": "unauthorized", "detail": "Valid Authorization: Bearer <token> required."},
+                        extra={"WWW-Authenticate": 'Bearer realm="spacewin"'},
+                    )
+                    return False, cfg
+
+            # 3. Master kill switch (discovery routes stay readable on loopback)
+            if not is_discovery and not bool((cfg.get("settings") or {}).get("agent_mcp_enabled", True)):
+                self._send_json(
+                    503,
+                    {
+                        "ok": False,
+                        "error": "agent_mcp_disabled",
+                        "hint": "Set agent_mcp_enabled = true in ~/.config/spacewin/config.toml.",
+                    },
+                )
+                return False, cfg
+            return True, cfg
+
+        def _read_body(self) -> Optional[bytes]:
+            cl = int(self.headers.get("Content-Length", "0") or "0")
+            if cl > 1024 * 1024:
+                self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                return None
+            return self.rfile.read(cl) if cl > 0 else b""
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path.strip("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+            ok, cfg = self._check_security(route)
+            if not ok:
+                return
+            actual_port = self.server.server_address[1]
+
+            if route == ".well-known/agent.json":
+                self._send_json(200, build_agent_manifest(actual_port, cfg))
+                return
+            if route == "openapi.json":
+                self._send_json(200, build_openapi_schema(actual_port))
+                return
+            if route == "mcp":
+                self._send_json(
+                    200,
+                    {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                        "transport": "streamable-http",
+                        "protocolVersions": list(SUPPORTED_PROTOCOLS),
+                        "endpoint": f"http://127.0.0.1:{actual_port}/mcp",
+                    },
+                    extra={"Mcp-Session-Id": session_id},
+                )
+                return
+            if route == "api/v1/status":
+                _, data = execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
+                self._send_json(200, data)
+                return
+            if route == "api/v1/windows":
+                args = {k: qs[k][0] for k in ("monitor", "exe", "state") if k in qs and qs[k]}
+                if "include_filtered" in qs:
+                    args["include_filtered"] = qs["include_filtered"][0].lower() in ("1", "true")
+                _, data = execute_standalone_tool("spacewin_list_windows", args, disable_proxy=disable_proxy)
+                self._send_json(200, data)
+                return
+            if route == "api/v1/displays":
+                _, data = read_standalone_resource("spacewin://displays", disable_proxy=disable_proxy)
+                self._send_json(200, data)
+                return
+            if route == "api/v1/config":
+                self._send_json(200, redacted_config(cfg))
+                return
+            if route == "api/v1/events":
+                once = any(v.lower() in ("1", "true") for v in qs.get("once", []))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close" if once else "keep-alive")
+                self.end_headers()
+                _, snap = execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
+                try:
+                    self.wfile.write(f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    if not once:
+                        for _ in range(4):
+                            time.sleep(15)
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                except Exception:
+                    pass
+                return
+            self._send_json(404, {"ok": False, "error": "not_found", "path": parsed.path})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            route = urllib.parse.urlsplit(self.path).path.strip("/")
+            ok, _ = self._check_security(route)
+            if not ok:
+                return
+            if route == "mcp":
+                self._send_bytes(204, "", b"", extra={"Mcp-Session-Id": session_id})
+                return
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            route = urllib.parse.urlsplit(self.path).path.strip("/")
+            ok, _ = self._check_security(route)
+            if not ok:
+                return
+            body = self._read_body()
+            if body is None:
+                return
+
+            if route == "mcp":
+                extra = {"Mcp-Session-Id": session_id}
+                if not body.strip():
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Empty body"}}, extra)
+                    return
+                proxied = proxy_to_daemon_http(body.decode("utf-8", errors="replace"), disable_proxy=disable_proxy)
+                if proxied is not None:
+                    st, resp_txt = proxied
+                    if st == 202 or not resp_txt.strip():
+                        self._send_bytes(202, "", b"", extra)
+                    else:
+                        self._send_bytes(st, "application/json; charset=utf-8", resp_txt.encode("utf-8"), extra)
+                    return
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}, extra)
+                    return
+                if isinstance(parsed, list):
+                    replies = [r for item in parsed if (r := handle_rpc(item, disable_proxy=disable_proxy)) is not None]
+                    if not replies:
+                        self._send_bytes(202, "", b"", extra)
+                    else:
+                        self._send_json(200, replies, extra)
+                    return
+                resp = handle_rpc(parsed, disable_proxy=disable_proxy)
+                if resp is None:
+                    self._send_bytes(202, "", b"", extra)
+                else:
+                    self._send_json(200, resp, extra)
+                return
+
+            if route.startswith("api/v1/tool/"):
+                tool_name = route[len("api/v1/tool/"):]
+                try:
+                    args = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(e)})
+                    return
+                if not isinstance(args, dict):
+                    self._send_json(400, {"ok": False, "error": "arguments_must_be_object"})
+                    return
+                t_ok, payload = execute_standalone_tool(tool_name, args, disable_proxy=disable_proxy)
+                status = 200 if t_ok else (404 if payload.get("error") == "unknown_tool" else 400)
+                self._send_json(status, payload)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found"})
+
+    return ThreadingHTTPServer((host, port), SpaceWinHandler)
+
+
+# ---------------------------------------------------------------------------
+# Client Config Generator, Stdio Loop & Isolated Self-Test
+# ---------------------------------------------------------------------------
+
+
+def print_client_config(client: str) -> None:
+    script_path = str(Path(__file__).resolve())
+    port = effective_port()
+    url = f"http://127.0.0.1:{port}/mcp"
+    c = client.lower()
+    if c == "vscode":
+        out: Dict[str, Any] = {"servers": {"spacewin": {"type": "http", "url": url}}}
+    elif c in ("claude", "stdio"):
+        out = {"mcpServers": {"spacewin": {"command": "python3", "args": [script_path]}}}
+    else:
+        out = {"mcpServers": {"spacewin": {"url": url}}}
+    print(json.dumps(out, indent=2))
+
+
+def serve_stdio() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        proxied = proxy_to_daemon_http(line)
+        if proxied is not None:
+            status, body = proxied
+            if status == 202 or not body.strip():
+                continue
+            sys.stdout.write(body.strip() + "\n")
+            sys.stdout.flush()
+            continue
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = handle_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def _http_call(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+) -> Tuple[int, Dict[str, str], str]:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=body,
+        headers=headers or {},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        hdrs = {k.lower(): v for k, v in e.headers.items()}
+        return e.code, hdrs, e.read().decode("utf-8", errors="replace")
+
+
+def run_self_test() -> int:
+    """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
+    orig_cfg = os.environ.get("SPACEWIN_CONFIG")
+    orig_tok = os.environ.get("SPACEWIN_MCP_TOKEN")
+    orig_dis = os.environ.get("SPACEWIN_DISABLE_PROXY")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="spacewin-mcp-selftest-") as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.toml"
+            os.environ["SPACEWIN_CONFIG"] = str(tmp_cfg)
+            os.environ["SPACEWIN_DISABLE_PROXY"] = "1"
+            os.environ.pop("SPACEWIN_MCP_TOKEN", None)
+
+            # Seed isolated config with a test secret to verify redaction
+            seed = load_config(tmp_cfg)
+            seed["settings"]["agent_remote_token"] = "isolated-selftest-secret"
+            save_config(seed, tmp_cfg)
+
+            # 1. Direct JSON-RPC MCP checks
+            for ver in SUPPORTED_PROTOCOLS:
+                r = handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ver}}, disable_proxy=True)
+                assert r and r["result"]["protocolVersion"] == ver, f"protocol negotiation failed for {ver}"
+            assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
+            assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
+
+            tools_res = handle_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, disable_proxy=True)
+            assert tools_res and len(tools_res["result"]["tools"]) == 10
+            assert tools_res["result"]["tools"][0]["annotations"]["readOnlyHint"] is True
+
+            res_list = handle_rpc({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, disable_proxy=True)
+            assert res_list and len(res_list["result"]["resources"]) == 4
+            cfg_res = handle_rpc(
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "spacewin://config"}},
+                disable_proxy=True,
+            )
+            assert cfg_res and "***REDACTED***" in cfg_res["result"]["contents"][0]["text"]
+            assert "isolated-selftest-secret" not in cfg_res["result"]["contents"][0]["text"]
+
+            prompts_res = handle_rpc({"jsonrpc": "2.0", "id": 6, "method": "prompts/list"}, disable_proxy=True)
+            assert prompts_res and len(prompts_res["result"]["prompts"]) == 3
+            p_get = handle_rpc(
+                {"jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": {"name": "organize-coding-workspace", "arguments": {"layout": "columns"}}},
+                disable_proxy=True,
+            )
+            assert p_get and "columns" in p_get["result"]["messages"][0]["content"]["text"]
+
+            # 2. Config & Rules read/write against isolated temp config
+            call_cfg = handle_rpc(
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "spacewin_config", "arguments": {"action": "set", "settings": {"single_window_max_width": 2560, "inner_gap": 8}}}},
+                disable_proxy=True,
+            )
+            assert call_cfg and not call_cfg["result"]["isError"]
+            assert call_cfg["result"]["structuredContent"]["config"]["settings"]["single_window_max_width"] == 2560
+
+            call_rule_add = handle_rpc(
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "spacewin_rules", "arguments": {"action": "add_ignore", "exe": "demo-app.exe"}}},
+                disable_proxy=True,
+            )
+            assert call_rule_add and not call_rule_add["result"]["isError"] and call_rule_add["result"]["structuredContent"]["total_rules"] == 1
+            call_rule_rm = handle_rpc(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "spacewin_rules", "arguments": {"action": "remove_ignore", "exe": "demo-app.exe"}}},
+                disable_proxy=True,
+            )
+            assert call_rule_rm and call_rule_rm["result"]["structuredContent"]["removed"] == 1
+            print("[PASS] MCP JSON-RPC (initialize, ping, 10 tools, 4 resources, 3 prompts, isolated config/rules)")
+
+            # 3. Live ephemeral HTTP server verification (Origin CSRF 403, Bearer 401/200, Kill Switch 503, OpenAPI, SSE)
+            server = make_http_server("127.0.0.1", 0, disable_proxy=True)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                # CSRF Origin rejection
+                st, hdrs, body = _http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    headers={"Origin": "https://evil.example", "Authorization": "Bearer isolated-selftest-secret"},
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                )
+                assert st == 403 and hdrs.get("cache-control") == "no-store" and "browser_origin_forbidden" in body
+
+                # Missing / wrong Bearer -> 401
+                assert _http_call(port, "GET", "/api/v1/status")[0] == 401
+                assert _http_call(port, "GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})[0] == 401
+
+                # Valid Bearer -> 200 across REST, MCP, OpenAPI, Manifest, SSE
+                auth = {"Authorization": "Bearer isolated-selftest-secret"}
+                st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
+                assert st == 200 and json.loads(body)["ok"] is True
+
+                st, _, body = _http_call(port, "GET", "/api/v1/config", headers=auth)
+                assert st == 200 and "***REDACTED***" in body and "isolated-selftest-secret" not in body
+
+                st, _, body = _http_call(port, "GET", "/openapi.json")
+                assert st == 200 and json.loads(body)["openapi"] == "3.1.0"
+
+                st, _, body = _http_call(port, "GET", "/.well-known/agent.json")
+                assert st == 200 and json.loads(body)["name"] == "spacewin"
+
+                st, hdrs, body = _http_call(port, "GET", "/api/v1/events?once=1", headers=auth)
+                assert st == 200 and hdrs.get("content-type", "").startswith("text/event-stream") and "event: status" in body
+
+                st, hdrs, body = _http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    headers={**auth, "Content-Type": "application/json"},
+                    body=b'{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"spacewin_status","arguments":{}}}',
+                )
+                assert st == 200 and "mcp-session-id" in hdrs and json.loads(body)["result"]["structuredContent"]["ok"] is True
+
+                # Master kill switch -> 503
+                seed_off = load_config(tmp_cfg)
+                seed_off["settings"]["agent_mcp_enabled"] = False
+                save_config(seed_off, tmp_cfg)
+                st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
+                assert st == 503 and "agent_mcp_disabled" in body
+                assert _http_call(port, "GET", "/.well-known/agent.json")[0] == 200
+                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Bearer 401/200 + Kill Switch 503")
+            finally:
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=2)
+    finally:
+        if orig_cfg is None:
+            os.environ.pop("SPACEWIN_CONFIG", None)
+        else:
+            os.environ["SPACEWIN_CONFIG"] = orig_cfg
+        if orig_tok is None:
+            os.environ.pop("SPACEWIN_MCP_TOKEN", None)
+        else:
+            os.environ["SPACEWIN_MCP_TOKEN"] = orig_tok
+        if orig_dis is None:
+            os.environ.pop("SPACEWIN_DISABLE_PROXY", None)
+        else:
+            os.environ["SPACEWIN_DISABLE_PROXY"] = orig_dis
+
+    print("ALL SPACEWIN MCP SELF-TESTS PASSED.")
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SpaceWin Universal Stdio & HTTP MCP Server (v0.3.0)")
+    parser.add_argument(
+        "--print-config",
+        choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],
+        help="Print ready-to-paste MCP client configuration JSON",
+    )
+    parser.add_argument("--http", action="store_true", help="Run Streamable HTTP MCP + REST API v1 + SSE server")
+    parser.add_argument("--host", default=None, help="Bind host for --http mode (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="TCP port for --http mode (default 18439)")
+    parser.add_argument("--self-test", action="store_true", help="Run isolated end-to-end self-test suite")
+    args = parser.parse_args()
+
+    if args.print_config:
+        print_client_config(args.print_config)
+        return
+    if args.self_test:
+        sys.exit(run_self_test())
+    if args.http:
+        cfg = load_config()
+        host = args.host or effective_bind_host(cfg)
+        port = args.port or effective_port(cfg)
+        if not _is_loopback_ip(host) and not effective_token(cfg):
+            sys.stderr.write("Refusing non-loopback bind without agent_remote_token/SPACEWIN_MCP_TOKEN; using 127.0.0.1\n")
+            host = DEFAULT_BIND_HOST
+        server = make_http_server(host, port)
+        sys.stderr.write(f"SpaceWin MCP HTTP server listening on http://{host}:{port}/mcp\n")
+        sys.stderr.flush()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return
+
+    sys.exit(serve_stdio())
+
+
+if __name__ == "__main__":
+    main()

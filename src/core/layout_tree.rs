@@ -176,6 +176,16 @@ impl LayoutTree {
         placements
     }
 
+    /// Describe the live split tree, child ratios, and resolved leaf metadata as JSON.
+    #[must_use]
+    pub fn describe_json(
+        &self,
+        output: Rect,
+        resolve_slot: &dyn Fn(SlotId) -> serde_json::Value,
+    ) -> serde_json::Value {
+        describe_node_json(&self.root, output, resolve_slot)
+    }
+
     pub fn swap(&mut self, first: SlotId, second: SlotId) -> bool {
         if first == second || !self.root.contains(first) || !self.root.contains(second) {
             return false;
@@ -416,6 +426,54 @@ fn insert_sibling(node: &mut Node, anchor: SlotId, slot: SlotId) -> bool {
     children
         .iter_mut()
         .any(|child| insert_sibling(&mut child.node, anchor, slot))
+}
+
+fn describe_node_json(
+    node: &Node,
+    frame: Rect,
+    resolve_slot: &dyn Fn(SlotId) -> serde_json::Value,
+) -> serde_json::Value {
+    match node {
+        Node::Leaf(slot) => serde_json::json!({
+            "kind": "leaf",
+            "slot_id": slot.0,
+            "rect": frame,
+            "window": resolve_slot(*slot),
+        }),
+        Node::Split {
+            axis,
+            auto_axis,
+            children,
+        } => {
+            let frames = partition_children(frame, *axis, children);
+            let total_weight: u64 = children.iter().map(|c| u64::from(c.weight)).sum();
+            let child_json: Vec<serde_json::Value> = children
+                .iter()
+                .zip(frames)
+                .map(|(child, child_frame)| {
+                    let ratio = if total_weight > 0 {
+                        ((f64::from(child.weight) / total_weight as f64) * 10_000.0).round()
+                            / 10_000.0
+                    } else {
+                        0.0
+                    };
+                    serde_json::json!({
+                        "weight": child.weight,
+                        "ratio": ratio,
+                        "node": describe_node_json(&child.node, child_frame, resolve_slot),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "kind": "split",
+                "axis": axis,
+                "auto_axis": *auto_axis,
+                "rect": frame,
+                "total_weight": total_weight,
+                "children": child_json,
+            })
+        }
+    }
 }
 
 fn validate_node(node: &Node, root: bool, leaves: &mut HashSet<SlotId>) -> Result<(), String> {
@@ -763,5 +821,33 @@ mod tests {
         let p_after = tree.placements(output);
         assert_eq!(p_after[0], (antigravity, Rect::new(0, 32, 2940, 2128)));
         assert_eq!(p_after[1], (chrome, Rect::new(2940, 32, 900, 2128)));
+    }
+
+    #[test]
+    fn describe_json_and_resize_ratio_and_equalize_work() {
+        let output = Rect::new(0, 0, 2000, 1000);
+        let (s1, s2) = (SlotId(1), SlotId(2));
+        let mut tree = LayoutTree::default();
+        tree.sync_near(
+            Axis::Horizontal,
+            &[s1, s2],
+            Some(s1),
+            LayoutMode::Dwindle,
+            output,
+        );
+        assert!(tree.resize_ratio_within(s1, 0.70, None, output, Minimums::FLOOR));
+        let p = tree.placements(output);
+        assert_eq!(p[0].1.width, 1400);
+        assert_eq!(p[1].1.width, 600);
+
+        let desc = tree.describe_json(output, &|slot| serde_json::json!({ "id": slot.0 }));
+        assert_eq!(desc["kind"], "split");
+        assert_eq!(desc["children"].as_array().unwrap().len(), 2);
+        assert!((desc["children"][0]["ratio"].as_f64().unwrap() - 0.70).abs() < 0.01);
+
+        assert!(tree.equalize_all());
+        let p_eq = tree.placements(output);
+        assert_eq!(p_eq[0].1.width, 1000);
+        assert_eq!(p_eq[1].1.width, 1000);
     }
 }

@@ -1,5 +1,6 @@
 //! SpaceWin library crate shared by `spacewin.exe` (CLI) and `spacewin-daemon.exe` (tray daemon).
 
+pub mod agent_server;
 pub mod config;
 pub mod core;
 pub mod daemon;

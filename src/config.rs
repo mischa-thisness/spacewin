@@ -13,6 +13,9 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 use crate::core::{LayoutMode, Spacing};
 use crate::defaults;
 
+pub const DEFAULT_AGENT_MCP_PORT: u16 = 18439;
+pub const DEFAULT_AGENT_BIND_HOST: &str = "127.0.0.1";
+
 static LAST_SELF_WRITE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_epoch_ms() -> u64 {
@@ -200,6 +203,14 @@ pub struct SettingsConfig {
     pub preview_color: String,
     /// Optional monitor name or device-path substrings to leave untiled (e.g. ["SudoMaker"]).
     pub ignore_monitors: Vec<String>,
+    /// Master kill switch for embedded Streamable HTTP MCP & REST API v1 (default true).
+    pub agent_mcp_enabled: bool,
+    /// Loopback TCP port for embedded Streamable HTTP MCP / REST / OpenAPI / SSE (default 18439).
+    pub agent_mcp_port: u16,
+    /// Bind host for embedded MCP server (default "127.0.0.1"; non-loopback requires agent_remote_token).
+    pub agent_bind_host: String,
+    /// Optional Bearer token for MCP / REST authentication (override via SPACEWIN_MCP_TOKEN).
+    pub agent_remote_token: String,
 }
 
 impl Default for SettingsConfig {
@@ -219,11 +230,57 @@ impl Default for SettingsConfig {
             preview_opacity: 76,
             preview_color: "#3B82F6".to_owned(),
             ignore_monitors: Vec::new(),
+            agent_mcp_enabled: true,
+            agent_mcp_port: DEFAULT_AGENT_MCP_PORT,
+            agent_bind_host: DEFAULT_AGENT_BIND_HOST.to_owned(),
+            agent_remote_token: String::new(),
         }
     }
 }
 
 impl SettingsConfig {
+    #[must_use]
+    pub fn effective_mcp_port(&self) -> u16 {
+        if let Ok(raw) = std::env::var("SPACEWIN_MCP_PORT")
+            && let Ok(port) = raw.trim().parse::<u16>()
+            && port > 0
+        {
+            return port;
+        }
+        if self.agent_mcp_port > 0 {
+            self.agent_mcp_port
+        } else {
+            DEFAULT_AGENT_MCP_PORT
+        }
+    }
+
+    #[must_use]
+    pub fn effective_remote_token(&self) -> String {
+        if let Ok(raw) = std::env::var("SPACEWIN_MCP_TOKEN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        self.agent_remote_token.trim().to_owned()
+    }
+
+    #[must_use]
+    pub fn effective_bind_host(&self) -> String {
+        if let Ok(raw) = std::env::var("SPACEWIN_MCP_HOST") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        let host = self.agent_bind_host.trim();
+        if host.is_empty() {
+            DEFAULT_AGENT_BIND_HOST.to_owned()
+        } else {
+            host.to_owned()
+        }
+    }
+
     #[must_use]
     pub fn spacing(&self) -> Spacing {
         build_spacing(
@@ -479,6 +536,36 @@ impl Config {
         }
         self.settings.ignores_monitor(friendly_name, device_path)
     }
+
+    /// Serialize config to JSON with all secret tokens automatically redacted.
+    #[must_use]
+    pub fn redacted_json(&self) -> serde_json::Value {
+        let token_configured = !self.settings.effective_remote_token().is_empty();
+        let mut sanitized = self.clone();
+        if !sanitized.settings.agent_remote_token.trim().is_empty() {
+            sanitized.settings.agent_remote_token = "***REDACTED***".to_owned();
+        }
+        let mut val = serde_json::to_value(&sanitized).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "agent_remote_token_configured".to_owned(),
+                serde_json::json!(token_configured),
+            );
+            obj.insert(
+                "effective_mcp_port".to_owned(),
+                serde_json::json!(self.settings.effective_mcp_port()),
+            );
+            obj.insert(
+                "effective_bind_host".to_owned(),
+                serde_json::json!(self.settings.effective_bind_host()),
+            );
+            obj.insert(
+                "config_path".to_owned(),
+                serde_json::json!(config_path().to_string_lossy().to_string()),
+            );
+        }
+        val
+    }
 }
 
 #[must_use]
@@ -620,6 +707,193 @@ pub fn remove_rule_at(path: &Path, index: usize) -> Result<bool, String> {
     Ok(removed)
 }
 
+/// Upsert a `[[rules]]` entry matched by `(exe, class, title_contains, aumid)` cleanly without
+/// disturbing comments. Returns `Ok(true)` if added, `Ok(false)` if an existing rule was updated.
+pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String> {
+    if rule.exe.is_none()
+        && rule.class.is_none()
+        && rule.title_contains.is_none()
+        && rule.aumid.is_none()
+    {
+        return Err("rule must specify at least one matcher (exe, class, title_contains, or aumid)".into());
+    }
+    if rule.action.is_none() && rule.monitor.is_none() {
+        return Err("rule must specify action (float|tile|ignore) and/or monitor".into());
+    }
+
+    let _ = ensure_default_config(path)?;
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+
+    let opt_eq_ci = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.trim().eq_ignore_ascii_case(y.trim()),
+        _ => false,
+    };
+    let opt_eq_exact = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.trim() == y.trim(),
+        _ => false,
+    };
+
+    let arr = match doc.get_mut("rules") {
+        Some(Item::ArrayOfTables(arr)) => arr,
+        _ => {
+            doc.insert("rules", Item::ArrayOfTables(ArrayOfTables::new()));
+            doc["rules"]
+                .as_array_of_tables_mut()
+                .ok_or_else(|| "rules is not an array of tables".to_owned())?
+        }
+    };
+
+    let existing_idx = arr.iter().position(|tbl| {
+        opt_eq_ci(tbl.get("exe").and_then(Item::as_str), rule.exe.as_deref())
+            && opt_eq_exact(
+                tbl.get("class").and_then(Item::as_str),
+                rule.class.as_deref(),
+            )
+            && opt_eq_ci(
+                tbl.get("title_contains").and_then(Item::as_str),
+                rule.title_contains.as_deref(),
+            )
+            && opt_eq_ci(
+                tbl.get("aumid").and_then(Item::as_str),
+                rule.aumid.as_deref(),
+            )
+    });
+
+    let action_str = |a: RuleAction| match a {
+        RuleAction::Float => "float",
+        RuleAction::Tile => "tile",
+        RuleAction::Ignore => "ignore",
+    };
+
+    let added = if let Some(idx) = existing_idx {
+        if let Some(tbl) = arr.get_mut(idx) {
+            if let Some(act) = rule.action {
+                tbl["action"] = value(action_str(act));
+            }
+            if let Some(mon) = &rule.monitor {
+                if mon.trim().is_empty() {
+                    tbl.remove("monitor");
+                } else {
+                    tbl["monitor"] = value(mon.trim());
+                }
+            }
+        }
+        false
+    } else {
+        let mut tbl = Table::new();
+        if let Some(exe) = &rule.exe {
+            tbl.insert("exe", value(exe.trim().to_ascii_lowercase()));
+        }
+        if let Some(cls) = &rule.class {
+            tbl.insert("class", value(cls.trim()));
+        }
+        if let Some(title) = &rule.title_contains {
+            tbl.insert("title_contains", value(title.trim()));
+        }
+        if let Some(aumid) = &rule.aumid {
+            tbl.insert("aumid", value(aumid.trim()));
+        }
+        if let Some(act) = rule.action {
+            tbl.insert("action", value(action_str(act)));
+        }
+        if let Some(mon) = &rule.monitor
+            && !mon.trim().is_empty()
+        {
+            tbl.insert("monitor", value(mon.trim()));
+        }
+        arr.push(tbl);
+        true
+    };
+
+    write_atomic(path, doc.to_string().as_bytes())?;
+    Ok(added)
+}
+
+/// Remove matching user `[[rules]]` entries by index or matcher fields, returning count removed.
+pub fn remove_window_rules(
+    path: &Path,
+    exe: Option<&str>,
+    class: Option<&str>,
+    title_contains: Option<&str>,
+    action: Option<RuleAction>,
+    index: Option<usize>,
+) -> Result<usize, String> {
+    if let Some(idx) = index {
+        return Ok(usize::from(remove_rule_at(path, idx)?));
+    }
+    if exe.is_none() && class.is_none() && title_contains.is_none() {
+        return Err("specify index or at least one matcher (exe, class, title_contains)".into());
+    }
+
+    let _ = ensure_default_config(path)?;
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+
+    let target_action = action.map(|a| match a {
+        RuleAction::Float => "float",
+        RuleAction::Tile => "tile",
+        RuleAction::Ignore => "ignore",
+    });
+
+    let mut removed = 0usize;
+    if let Some(Item::ArrayOfTables(arr)) = doc.get_mut("rules") {
+        let mut to_remove = Vec::new();
+        for (i, tbl) in arr.iter().enumerate() {
+            if let Some(want_exe) = exe
+                && !tbl
+                    .get("exe")
+                    .and_then(Item::as_str)
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case(want_exe.trim()))
+            {
+                continue;
+            }
+            if let Some(want_cls) = class
+                && !tbl
+                    .get("class")
+                    .and_then(Item::as_str)
+                    .is_some_and(|c| c.trim() == want_cls.trim())
+            {
+                continue;
+            }
+            if let Some(want_title) = title_contains
+                && !tbl
+                    .get("title_contains")
+                    .and_then(Item::as_str)
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case(want_title.trim()))
+            {
+                continue;
+            }
+            if let Some(want_act) = target_action
+                && !tbl
+                    .get("action")
+                    .and_then(Item::as_str)
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case(want_act))
+            {
+                continue;
+            }
+            to_remove.push(i);
+        }
+        for i in to_remove.into_iter().rev() {
+            arr.remove(i);
+            removed += 1;
+        }
+    }
+
+    if removed > 0 {
+        write_atomic(path, doc.to_string().as_bytes())?;
+    }
+    Ok(removed)
+}
+
 /// Upsert a `[[monitors]]` override entry matched by `match_name` without disturbing comments.
 pub fn upsert_monitor_override(
     path: &Path,
@@ -693,10 +967,28 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
         .ok_or_else(|| "settings section is not a TOML table".to_owned())?;
     st["layout"] = value(settings.layout.as_str());
     st["single_window_max_width"] = value(i64::from(settings.single_window_max_width));
+    st["single_window_max_height"] = value(i64::from(settings.single_window_max_height));
+    st["resize_step"] = value(i64::from(settings.resize_step));
     st["auto_pause_fullscreen"] = value(settings.auto_pause_fullscreen);
     st["restore_on_quit"] = value(settings.restore_on_quit);
     st["focus_follows_mouse"] = value(settings.focus_follows_mouse);
+    st["mouse_follows_focus"] = value(settings.mouse_follows_focus);
+    st["use_default_rules"] = value(settings.use_default_rules);
     st["show_hud"] = value(settings.show_hud);
+    st["preview_opacity"] = value(i64::from(settings.preview_opacity));
+    st["preview_color"] = value(settings.preview_color.as_str());
+    st["agent_mcp_enabled"] = value(settings.agent_mcp_enabled);
+    st["agent_mcp_port"] = value(i64::from(settings.agent_mcp_port));
+    st["agent_bind_host"] = value(settings.agent_bind_host.as_str());
+    if !settings.agent_remote_token.is_empty() || st.contains_key("agent_remote_token") {
+        st["agent_remote_token"] = value(settings.agent_remote_token.as_str());
+    }
+
+    let mut ign = toml_edit::Array::new();
+    for m in &settings.ignore_monitors {
+        ign.push(m.as_str());
+    }
+    st["ignore_monitors"] = value(ign);
 
     if !st.contains_key("gaps") || !st["gaps"].is_table() {
         st["gaps"] = Item::Table(Table::new());
@@ -704,6 +996,18 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     if let Some(gaps) = st["gaps"].as_table_mut() {
         gaps["inner"] = value(i64::from(settings.gaps.inner));
         gaps["outer"] = value(i64::from(settings.gaps.outer));
+        for (key, opt) in [
+            ("top", settings.gaps.top),
+            ("bottom", settings.gaps.bottom),
+            ("left", settings.gaps.left),
+            ("right", settings.gaps.right),
+        ] {
+            if let Some(v) = opt {
+                gaps[key] = value(i64::from(v));
+            } else if gaps.contains_key(key) {
+                gaps.remove(key);
+            }
+        }
     }
 
     write_atomic(path, doc.to_string().as_bytes())
@@ -785,6 +1089,13 @@ preview_opacity = 76
 preview_color = "#3B82F6"
 # Optional list of monitor name/path substrings to leave untiled (e.g. ["SudoMaker"]).
 ignore_monitors = []
+
+# Embedded AI Agent / MCP / REST / SSE server (loopback-only by default, zero cloud):
+agent_mcp_enabled = true
+agent_mcp_port = 18439
+agent_bind_host = "127.0.0.1"
+# Optional Bearer token (leave blank for loopback-only; set a strong secret or SPACEWIN_MCP_TOKEN for authenticated access):
+# agent_remote_token = ""
 
 [settings.gaps]
 # All values are in logical DIPs and scale cleanly per monitor DPI.
@@ -938,6 +1249,51 @@ monitor = "Built-in"
             reloaded.layout_for_monitor("Primary4K", "ccd1", false),
             LayoutMode::Dwindle
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_config_redacts_secret_and_rules_upsert_remove() {
+        let dir = std::env::temp_dir().join(format!("spacewin-agent-cfg-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut cfg = load_or_create_config(&path).expect("create default");
+        assert!(cfg.settings.agent_mcp_enabled);
+        assert_eq!(cfg.settings.agent_mcp_port, DEFAULT_AGENT_MCP_PORT);
+        assert_eq!(cfg.settings.agent_bind_host, DEFAULT_AGENT_BIND_HOST);
+
+        cfg.settings.agent_remote_token = "super-secret-token-value".to_owned();
+        let redacted = cfg.redacted_json();
+        assert_eq!(redacted["settings"]["agent_remote_token"], "***REDACTED***");
+        assert_eq!(redacted["agent_remote_token_configured"], true);
+        assert!(!redacted.to_string().contains("super-secret-token-value"));
+
+        let rule = WindowRule {
+            exe: Some("notepad.exe".into()),
+            class: None,
+            title_contains: None,
+            aumid: None,
+            action: Some(RuleAction::Ignore),
+            monitor: None,
+        };
+        assert!(upsert_window_rule(&path, &rule).expect("insert ignore rule"));
+        // Updating same matcher should return Ok(false) (updated in place)
+        let updated = WindowRule {
+            action: Some(RuleAction::Float),
+            ..rule
+        };
+        assert!(!upsert_window_rule(&path, &updated).expect("update rule"));
+        let loaded = load_config(&path).expect("reload");
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].action, Some(RuleAction::Float));
+
+        let removed = remove_window_rules(&path, Some("notepad.exe"), None, None, None, None)
+            .expect("remove by exe");
+        assert_eq!(removed, 1);
+        let after = load_config(&path).expect("reload after remove");
+        assert!(after.rules.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

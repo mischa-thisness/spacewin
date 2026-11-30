@@ -1,11 +1,15 @@
-# SpaceWin
+# SpaceWin (v0.3.0)
 
 [![CI](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/mischa-thisness/spacewin?style=flat&color=38bdf8)](https://github.com/mischa-thisness/spacewin/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4.svg)](#install)
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/spacewin?style=flat-square&color=38bdf8)](https://github.com/mischa-thisness/spacewin/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4.svg?style=flat-square)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF.svg?style=flat-square)](#ai-agent--mcp-integration)
+[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local-16A34A.svg?style=flat-square)](#security-model)
 
-Lean native Windows 11 automatic window reframer written in Rust, powered by vendored MIT layout core modules from [`anomalyco/spaceman`](https://github.com/anomalyco/spaceman) (Dwindle & Columns split tree, per-monitor overrides, 4K/ultrawide single-window centering, learned min-size arbitration, and drag-drop geometry).
+Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust — powered by vendored MIT layout core modules from [`anomalyco/spaceman`](https://github.com/anomalyco/spaceman) (Dwindle & Columns split tree, per-monitor overrides, 4K/ultrawide single-window centering, learned min-size arbitration, and drag-drop geometry) with a **native embedded Streamable HTTP MCP, local REST API v1, OpenAPI 3.1, and real-time SSE server**.
+
+[Highlights](#highlights) · [What Your AI Agent Can Do](#what-your-ai-agent-can-do-example-prompts) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Hotkeys](#default-hotkeys-alt-chords--spaceman-compatible) · [Configuration](#configuration) · [Security Model](#security-model) · [Documentation](#documentation)
 
 <p align="center">
   <img src="docs/tray-flyout.png" alt="SpaceWin native Windows 11 dark tray flyout" width="360" />
@@ -15,8 +19,16 @@ Lean native Windows 11 automatic window reframer written in Rust, powered by ven
   <sub>Native dark tray control panel (<code>Ctrl+Alt+S</code>) and transient OLED-safe Action HUD pill</sub>
 </p>
 
-## Why SpaceWin?
+---
 
+## Highlights
+
+- **AI-Native / Full MCP Controllability (Zero Dependencies):**
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18439/mcp`):** Built natively in Rust directly inside `spacewin-daemon.exe` — connect Antigravity, Cursor, Claude Code, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python or Node install.
+  - **Universal Stdio MCP:** Native zero-Python `spacewin.exe --mcp` on Windows + zero-dependency Python 3.9+ stdlib server (`mcp/spacewin_mcp.py`, supporting stdio, `--http`, `--print-config`, and isolated `--self-test`, with Named Pipe & offline `config.toml` fallback).
+  - **10 Full Read & Write Tools + 4 Live Resources + 3 Built-In Prompts:** Inspect live displays, windows, and Dwindle/Columns split trees; focus, swap, rotate, promote, float, resize ratios, route across monitors, switch layout modes/gaps, force reframes, pause/resume, and edit `[[rules]]` or `config.toml` live.
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time state stream, plus repo-root [llms.txt](llms.txt) and portable [skills/spacewin/SKILL.md](skills/spacewin/SKILL.md).
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) by default, strict browser `Origin:` CSRF/DNS-rebinding rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token` / `SPACEWIN_MCP_TOKEN`), master kill switch (`agent_mcp_enabled` -> `503`), and automatic secret redaction.
 - **Automatic Reframing (unlike manual FancyZones):** New windows automatically split along the focused tile's longer side (`Dwindle`) or join as siblings (`Columns`), and closing, minimizing, or floating any window immediately reflows and re-orients survivors.
 - **Zero Custom Virtual Workspaces = Zero Cloaking Bugs:** Built on 100% documented public Win32 + DWM + CCD APIs (`SetWinEventHook`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `BeginDeferWindowPos`, `QueryDisplayConfig`, `RegisterHotKey`). No undocumented COM cloaking, no `SW_HIDE` ghost windows, and no `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks.
 - **Mouse + Keyboard Hybrid UX:**
@@ -26,7 +38,135 @@ Lean native Windows 11 automatic window reframer written in Rust, powered by ven
 - **0.0% Idle CPU & Multi-Monitor / Sleep Resilience:** Event-driven timer disarms completely when idle (0 wakeups/sec), persistent PID process cache, non-blocking cross-DPI settle passes, 1.4 s DisplayPort wake hysteresis + home-monitor auto-return, hardware-stable CCD `monitorDevicePath` tracking (survives virtual/streaming display hotplugs and GPU mode switches), live `config.toml` auto-reload, and crash-safe `session.json` tree/frame persistence.
 - **Per-Monitor & Per-App Control:** Respects each display's `MONITORINFO.rcWork` (taskbars and top bars), supports per-monitor `[[monitors]]` layout/gap/centering/ignore overrides, and supports `[[rules]]` float/tile/ignore and monitor-routing rules.
 
-## Install
+---
+
+## What Your AI Agent Can Do (Example Prompts)
+
+Once SpaceWin is connected to Claude Code, Cursor, Antigravity, Codex, or VS Code, you can ask your AI assistant in plain English:
+
+- *"Organize my coding workspace: put VS Code in the primary slot at 65% width, tile Windows Terminal and Chrome on the right, and move Discord to my Built-in display."*
+- *"Inspect my current split tree and equalize all tile widths on my primary monitor with 8 px inner gaps."*
+- *"Why isn't Spotify tiling? Run a rule exclusion check and add a permanent float rule for it if needed."*
+- *"Center my lone focused window at 2560 DIPs on my 4K display, or toggle monocle mode for distraction-free reading."*
+- *"Pause SpaceWin while I screen-share, then reframe all monitors when I'm done."*
+
+---
+
+## AI Agent & MCP Integration
+
+Whenever `spacewin-daemon.exe` is running, your Windows 11 desktop layout engine is immediately inspectable and controllable over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE** on `http://127.0.0.1:18439`.
+
+### 1-Step MCP Connection
+
+**Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
+```json
+{
+  "mcpServers": {
+    "spacewin": {
+      "url": "http://127.0.0.1:18439/mcp"
+    }
+  }
+}
+```
+For **VS Code** (`.vscode/mcp.json`):
+```json
+{
+  "servers": {
+    "spacewin": {
+      "type": "http",
+      "url": "http://127.0.0.1:18439/mcp"
+    }
+  }
+}
+```
+
+**Option B — Stdio MCP (Claude Desktop / Zero-Python Native / Offline Config Fallback):**
+- **Windows native (zero Python):**
+  ```json
+  { "mcpServers": { "spacewin": { "command": "C:\\path\\to\\spacewin.exe", "args": ["--mcp"] } } }
+  ```
+- **Universal Python 3.9+ stdlib** (proxies live `:18439/mcp`, bridges Named Pipe `\\.\pipe\SpaceWin_v1`, falls back to direct `config.toml` when closed):
+  ```json
+  { "mcpServers": { "spacewin": { "command": "python", "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"] } } }
+  ```
+- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`.
+
+### MCP Tools, Resources & Prompts
+
+| Tool | Read-Only | Controls |
+|---|---|---|
+| `spacewin_status` | Yes | Daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, MCP guardrails |
+| `spacewin_list_windows` | Yes | Managed, floating, and visible windows with HWND, title, process, monitor, geometry, tiled/floating state, matched rule |
+| `spacewin_layout_tree` | Yes | Live Dwindle/Columns binary/n-ary split tree, weights, ratios, and fitted minimum-size overrides per monitor |
+| `spacewin_focus_or_swap` | No | Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`), by HWND/app, focus monitors, or rotate tiles |
+| `spacewin_window_action` | No | `float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio`, `promote_master`, `toggle_fullscreen`, `close_excluded_check` |
+| `spacewin_layout_mode` | No | Switch `dwindle`/`columns`/`toggle` globally or per monitor, `flip_axis`, `equalize` splits, adjust gaps & `single_window_max_width` |
+| `spacewin_reframe` | No | Force immediate exact re-tile on `all`, `active`, or named `monitor` (or restore pre-tiling window frames) |
+| `spacewin_pause_resume` | No | `pause`, `resume`, `toggle`, or query automatic window reframing |
+| `spacewin_rules` | No | `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml` |
+| `spacewin_config` | No | `get` (tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `agent_mcp_enabled`, etc.), or `reload` |
+
+- **4 Live Resources (`resources/read`):** `spacewin://status`, `spacewin://windows`, `spacewin://displays`, `spacewin://config` *(secrets automatically redacted)*.
+- **3 Built-In Prompts (`prompts/get`):** `organize-coding-workspace`, `focus-single-window`, `diagnose-window-rules`.
+
+### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
+
+All tools and live state snapshots are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18439`:
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/windows`, `GET /api/v1/displays`, `GET /api/v1/config`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Tool Control (`POST`):** `POST /api/v1/tool/<tool_name>` (e.g., `/api/v1/tool/spacewin_layout_mode`, `/api/v1/tool/spacewin_reframe`).
+
+```bash
+# Inspect live daemon & monitor state
+curl -s http://127.0.0.1:18439/api/v1/status
+
+# Switch to Columns with 8px inner/outer gaps
+curl -s -X POST http://127.0.0.1:18439/api/v1/tool/spacewin_layout_mode \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"columns","inner_gap":8,"outer_gap":8}'
+
+# Subscribe to real-time layout & state updates (SSE)
+curl -N http://127.0.0.1:18439/api/v1/events
+```
+
+See [mcp/README.md](mcp/README.md) for full schemas, Bearer token auth, and isolated self-testing (`python mcp/spacewin_mcp.py --self-test`).
+
+---
+
+## Repository Layout
+
+```text
+spacewin/
+├── src/
+│   ├── main.rs                    # spacewin.exe CLI, Named Pipe client & native --mcp stdio runner
+│   ├── bin/spacewin-daemon.rs     # spacewin-daemon.exe GUI tray daemon host
+│   ├── agent_server.rs            # Embedded zero-dep Streamable HTTP MCP, REST v1, OpenAPI 3.1 & SSE
+│   ├── daemon.rs                  # 0%-idle Win32 message loop, tray, HUD, hotkeys & agent dispatch
+│   ├── engine.rs                  # Auto-reframing engine, drag-drop, min-size learning & MCP tools
+│   ├── config.rs                  # TOML config, per-monitor overrides, rules & secret redaction
+│   ├── defaults.rs                # Curated Windows 11 float/ignore defaults
+│   ├── session.rs                 # Crash-safe session.json tree & original frame persistence
+│   ├── core/                      # Vendored MIT Spaceman Dwindle/Columns split-tree core
+│   └── win32/                     # Documented Win32/DWM/CCD display, window, tray, HUD & IPC helpers
+├── mcp/
+│   ├── spacewin_mcp.py            # Universal zero-dependency Python 3.9+ stdio & --http MCP server
+│   └── README.md                  # Client setup (Claude, Cursor, Antigravity, Codex, VS Code)
+├── skills/
+│   └── spacewin/SKILL.md          # Portable cross-agent skill definition
+├── scripts/
+│   ├── deploy.ps1                 # Test, release build, publish staging & optional startup
+│   └── install-task.ps1           # Optional zero-UAC elevated logon task (\SpaceWin-Tray)
+├── docs/                          # UI screenshots (tray-flyout.png, action-hud.png)
+├── llms.txt                       # Machine-readable AI discovery index
+├── AGENTS.md                      # Coding-agent & contributor orientation
+├── SECURITY.md                    # Security architecture & disclosure policy
+├── CONTRIBUTING.md                # Contributor build & PR verification guide
+└── LICENSE                        # MIT License
+```
+
+---
+
+## Quick Start
 
 ### Download Prebuilt Binary (Fastest)
 
@@ -62,10 +202,12 @@ cd spacewin
 
 Or build directly with Cargo:
 ```powershell
-cargo build --release
+cargo build --release --locked
 .\target\release\spacewin.exe inspect          # Read-only display & window audit
 .\target\release\spacewin.exe --paused         # Start daemon paused (toggle with Alt+Shift+P)
 ```
+
+---
 
 ## Default Hotkeys (`Alt` Chords — Spaceman-Compatible)
 
@@ -89,6 +231,8 @@ cargo build --release
 
 All hotkeys can be remapped or disabled (`"none"`) under `[hotkeys.bindings]` in `config.toml`.
 
+---
+
 ## Configuration
 
 SpaceWin creates a commented default config at `%USERPROFILE%\.config\spacewin\config.toml` on first launch and auto-reloads whenever you save edits:
@@ -102,6 +246,12 @@ single_window_max_width = 0    # e.g. 2560 to center a lone window on 4K/ultrawi
 auto_pause_fullscreen = true
 restore_on_quit = true
 show_hud = true
+
+# Embedded AI Agent / MCP / REST / SSE server (loopback-only by default):
+agent_mcp_enabled = true
+agent_mcp_port = 18439
+agent_bind_host = "127.0.0.1"
+# agent_remote_token = ""      # Optional Bearer token (or set SPACEWIN_MCP_TOKEN)
 
 [settings.gaps]
 inner = 0
@@ -122,22 +272,52 @@ outer = 0
 # monitor = "Built-in"
 ```
 
+---
+
 ## CLI & State Paths
 
 - **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`)
 - **Session:** `%USERPROFILE%\.local\state\spacewin\session.json` (crash/restart-safe split ratios & pre-tiling frames)
 - **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log` (bounded 2 MiB rotating)
-- **IPC:** `\\.\pipe\SpaceWin_v1`
+- **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1`
+- **Embedded HTTP MCP / REST / SSE:** `http://127.0.0.1:18439` (override via `SPACEWIN_MCP_PORT`, `SPACEWIN_MCP_TOKEN`, `SPACEWIN_MCP_HOST`)
 
 ```powershell
-spacewin inspect             # Read-only display (CCD) & window classifier audit
+spacewin inspect [--json]    # Read-only display (CCD) & window classifier audit
 spacewin check-conflicts     # Check FancyZones / Snap Assist conflicts
-spacewin                     # Launch background daemon + system tray icon
+spacewin --mcp               # Run native zero-Python stdio MCP server
+spacewin --mcp-config http   # Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+spacewin                     # Launch background daemon + tray + embedded MCP (:18439)
 spacewin --paused            # Launch daemon paused (toggle via Alt+Shift+P or tray)
+spacewin status | windows | displays | tree
 spacewin ui | show-ui | hide-ui
-spacewin status | pause | resume | retile | restore | promote | rotate | quit
+spacewin pause | resume | retile | restore | promote | rotate | quit
 spacewin --help              # Show all CLI subcommands
 ```
+
+---
+
+## Security Model
+
+- **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or authenticated private LAN/Tailscale if you opt in).
+- **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
+- **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Constant-Time Auth, Kill Switch & Secret Redaction:** Optional Bearer tokens are verified in constant time, `agent_mcp_enabled = false` immediately disables `/mcp` and `/api/v1/*` (`503`), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.
+
+See [SECURITY.md](SECURITY.md) for the complete security policy.
+
+---
+
+## Documentation
+
+- [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 10 tools, 4 resources, 3 prompts, REST/SSE examples, and safety guardrails.
+- [skills/spacewin/SKILL.md](skills/spacewin/SKILL.md) — Drop-in portable AI agent skill.
+- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Workspace architecture and coding-agent reference.
+- [SECURITY.md](SECURITY.md) — Security model and vulnerability disclosure policy.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Build, test, clippy, and contribution guide.
+
+---
 
 ## Credits & License
 

@@ -1,13 +1,13 @@
 [package]
 name = "spacewin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Lean native Windows 11 automatic window reframer powered by Spaceman's MIT Dwindle/Columns core"
+description = "AI-native Windows 11 automatic window reframer with embedded MCP, REST/OpenAPI, SSE, and Spaceman's MIT Dwindle/Columns core"
 readme = "README.md"
 repository = "https://github.com/mischa-thisness/spacewin"
-keywords = ["windows", "tiling", "window-manager", "win32", "desktop"]
+keywords = ["windows", "tiling", "window-manager", "mcp", "win32"]
 categories = ["os::windows-apis", "command-line-utilities"]
 
 [lib]

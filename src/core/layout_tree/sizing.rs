@@ -243,6 +243,63 @@ impl LayoutTree {
         true
     }
 
+    /// Resize `slot` to occupy `ratio` (clamped `0.15..=0.85`) of its split container along
+    /// `axis_override` (or its immediate parent split axis when `None`).
+    pub fn resize_ratio_within(
+        &mut self,
+        slot: SlotId,
+        ratio: f64,
+        axis_override: Option<Axis>,
+        output: Rect,
+        minimums: Minimums<'_>,
+    ) -> bool {
+        let clamped = ratio.clamp(0.15, 0.85);
+        let target_split = match axis_override {
+            Some(ax) => nearest_split_on(&self.root, slot, ax, Vec::new()).map(|(p, i)| (p, i, ax)),
+            None => immediate_parent(&self.root, slot, Vec::new()).and_then(|(p, i)| {
+                let axis = match node_at_ref(&self.root, &p) {
+                    Some(Node::Split { axis, .. }) => *axis,
+                    _ => return None,
+                };
+                Some((p, i, axis))
+            }),
+        };
+        let Some((path, index, axis)) = target_split else {
+            return false;
+        };
+        let Some((split_frame, _, children)) = self.split_at_mut(output, &path) else {
+            return false;
+        };
+        let total = extent(split_frame, axis);
+        if total <= 0 || children.len() < 2 {
+            return false;
+        }
+        let target_px = (f64::from(total) * clamped).round() as i32;
+        let extents = partition_children(split_frame, axis, children)
+            .iter()
+            .map(|frame| extent(*frame, axis))
+            .collect::<Vec<_>>();
+        let mins = children
+            .iter()
+            .map(|child| minimum_extent(&child.node, axis, minimums))
+            .collect::<Vec<_>>();
+        let Some(sized) = extents_with(&extents, &mins, index, target_px) else {
+            return false;
+        };
+        if sized == extents {
+            return false;
+        }
+        for (child, ext) in children.iter_mut().zip(sized) {
+            child.weight = pixel_weight(ext);
+        }
+        true
+    }
+
+    /// Reset every split node in the tree to equal weights.
+    pub fn equalize_all(&mut self) -> bool {
+        equalize_node(&mut self.root)
+    }
+
     pub fn fit_minimums(
         &mut self,
         output: Rect,
@@ -598,4 +655,29 @@ fn redistribute(extents: &[i32], required: &[i32]) -> Option<Vec<i32>> {
         }
     }
     Some(fitted)
+}
+
+fn node_at_ref<'a>(mut node: &'a Node, path: &[usize]) -> Option<&'a Node> {
+    for &index in path {
+        let Node::Split { children, .. } = node else {
+            return None;
+        };
+        node = &children.get(index)?.node;
+    }
+    Some(node)
+}
+
+fn equalize_node(node: &mut Node) -> bool {
+    let Node::Split { children, .. } = node else {
+        return false;
+    };
+    let mut changed = false;
+    for child in children.iter_mut() {
+        if child.weight != 1 {
+            child.weight = 1;
+            changed = true;
+        }
+        changed |= equalize_node(&mut child.node);
+    }
+    changed
 }

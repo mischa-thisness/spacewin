@@ -1,0 +1,2462 @@
+//! Embedded zero-dependency AI Agent server for SpaceWin v0.3.0.
+//!
+//! Exposes directly inside `spacewin-daemon.exe` (default `http://127.0.0.1:18439`):
+//! - `POST/GET/DELETE /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (protocol versions `2024-11-05`..`2026-01-26`)
+//! - `GET /openapi.json` — OpenAPI 3.1.0 schema
+//! - `GET /.well-known/agent.json` — Machine-readable agent discovery manifest
+//! - `GET /api/v1/{status,windows,displays,config,events}` — Local REST API v1 + real-time SSE
+//! - `POST /api/v1/tool/<name>` — Direct REST invocation of any of the 10 MCP tools
+//!
+//! Also provides native zero-Python stdio MCP (`spacewin --mcp`) and client config generation
+//! (`spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::config::{self, Config, RuleAction, WindowRule};
+use crate::core::LayoutMode;
+use crate::defaults;
+use crate::sw_log;
+use crate::win32::displays::enumerate_displays;
+use crate::win32::ipc;
+use crate::win32::window::snapshot_windows;
+
+pub const SERVER_NAME: &str = "spacewin";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SUPPORTED_PROTOCOLS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-01-26",
+];
+pub const WM_AGENT_WAKE: u32 = WM_APP + 15;
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_HTTP_WORKERS: usize = 32;
+const MAX_SSE_CLIENTS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct AgentGuardrails {
+    pub mcp_enabled: bool,
+    pub port: u16,
+    pub bind_host: String,
+    pub remote_token: String,
+}
+
+impl AgentGuardrails {
+    #[must_use]
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            mcp_enabled: cfg.settings.agent_mcp_enabled,
+            port: cfg.settings.effective_mcp_port(),
+            bind_host: cfg.settings.effective_bind_host(),
+            remote_token: cfg.settings.effective_remote_token(),
+        }
+    }
+}
+
+pub enum AgentDaemonOp {
+    Tool {
+        name: String,
+        args: Value,
+    },
+    Resource {
+        uri: String,
+    },
+    StatusSnapshot,
+}
+
+pub struct AgentDaemonRequest {
+    pub op: AgentDaemonOp,
+    pub reply: mpsc::Sender<(bool, Value)>,
+}
+
+pub trait AgentBackend: Send + Sync + 'static {
+    fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value);
+    fn read_resource(&self, uri: &str) -> Result<Value, String>;
+    fn current_guardrails(&self) -> AgentGuardrails;
+    fn sse_snapshot(&self) -> Value;
+    fn state_version(&self) -> u64;
+}
+
+/// Shared handle held by `spacewin-daemon` to publish live state bumps, sync guardrails on reload,
+/// and shut down the HTTP/SSE server cleanly on exit.
+pub struct DaemonAgentHandle {
+    pub rx: mpsc::Receiver<AgentDaemonRequest>,
+    guardrails: Arc<Mutex<AgentGuardrails>>,
+    state_version: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+    bound_addr: Option<SocketAddr>,
+}
+
+impl DaemonAgentHandle {
+    pub fn update_guardrails(&self, cfg: &Config) {
+        if let Ok(mut g) = self.guardrails.lock() {
+            *g = AgentGuardrails::from_config(cfg);
+        }
+        self.bump_state();
+    }
+
+    pub fn bump_state(&self) {
+        self.state_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn bound_addr(&self) -> Option<SocketAddr> {
+        self.bound_addr
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+}
+
+struct DaemonAgentBackend {
+    tx: mpsc::Sender<AgentDaemonRequest>,
+    notify_hwnd: isize,
+    guardrails: Arc<Mutex<AgentGuardrails>>,
+    state_version: Arc<AtomicU64>,
+}
+
+impl DaemonAgentBackend {
+    fn call_daemon(&self, op: AgentDaemonOp) -> (bool, Value) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .tx
+            .send(AgentDaemonRequest {
+                op,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return (
+                false,
+                json!({ "ok": false, "error": "daemon_channel_closed" }),
+            );
+        }
+        unsafe {
+            let _ = PostMessageW(self.notify_hwnd as HWND, WM_AGENT_WAKE, 0, 0);
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| (false, json!({ "ok": false, "error": "daemon_timeout" })))
+    }
+}
+
+impl AgentBackend for DaemonAgentBackend {
+    fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value) {
+        self.call_daemon(AgentDaemonOp::Tool {
+            name: tool_name.to_owned(),
+            args,
+        })
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<Value, String> {
+        let (ok, val) = self.call_daemon(AgentDaemonOp::Resource {
+            uri: uri.to_owned(),
+        });
+        if ok {
+            Ok(val)
+        } else {
+            Err(val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("resource_read_failed")
+                .to_owned())
+        }
+    }
+
+    fn current_guardrails(&self) -> AgentGuardrails {
+        self.guardrails
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| AgentGuardrails::from_config(&Config::default()))
+    }
+
+    fn sse_snapshot(&self) -> Value {
+        let (_, val) = self.call_daemon(AgentDaemonOp::StatusSnapshot);
+        val
+    }
+
+    fn state_version(&self) -> u64 {
+        self.state_version.load(Ordering::Acquire)
+    }
+}
+
+/// Spawn the embedded HTTP MCP / REST / OpenAPI / SSE server inside `spacewin-daemon`.
+#[must_use]
+pub fn spawn_daemon_agent_server(notify_hwnd: HWND, cfg: &Config) -> DaemonAgentHandle {
+    let (tx, rx) = mpsc::channel();
+    let initial_guardrails = AgentGuardrails::from_config(cfg);
+    let guardrails = Arc::new(Mutex::new(initial_guardrails.clone()));
+    let state_version = Arc::new(AtomicU64::new(1));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let backend = Arc::new(DaemonAgentBackend {
+        tx,
+        notify_hwnd: notify_hwnd as isize,
+        guardrails: Arc::clone(&guardrails),
+        state_version: Arc::clone(&state_version),
+    });
+
+    let bind_host = resolve_safe_bind_host(&initial_guardrails);
+    let bind_str = format!("{bind_host}:{}", initial_guardrails.port);
+    let bound_addr = match spawn_http_server(&bind_str, backend, Arc::clone(&shutdown)) {
+        Ok(addr) => {
+            sw_log!(
+                "embedded AI Agent / MCP server listening on http://{addr} (mcp_enabled={}, token_auth={})",
+                initial_guardrails.mcp_enabled,
+                !initial_guardrails.remote_token.is_empty()
+            );
+            Some(addr)
+        }
+        Err(err) => {
+            sw_log!("embedded MCP HTTP server bind warning ({bind_str}): {err}");
+            None
+        }
+    };
+
+    DaemonAgentHandle {
+        rx,
+        guardrails,
+        state_version,
+        shutdown,
+        bound_addr,
+    }
+}
+
+fn resolve_safe_bind_host(guardrails: &AgentGuardrails) -> String {
+    let host = guardrails.bind_host.trim();
+    let is_loopback = host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback && guardrails.remote_token.trim().is_empty() {
+        sw_log!(
+            "refusing non-loopback agent_bind_host ({host}) without agent_remote_token; forcing 127.0.0.1"
+        );
+        return config::DEFAULT_AGENT_BIND_HOST.to_owned();
+    }
+    if host.is_empty() {
+        config::DEFAULT_AGENT_BIND_HOST.to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+/// Bind a TCP listener and serve HTTP MCP / REST / OpenAPI / SSE on a background thread.
+pub fn spawn_http_server<B: AgentBackend>(
+    bind_addr: &str,
+    backend: Arc<B>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<SocketAddr, String> {
+    let listener =
+        TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+    let _ = listener.set_nonblocking(true);
+
+    let session_id = Arc::new(format!(
+        "spacewin-{:x}-{:x}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    ));
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let active_sse = Arc::new(AtomicUsize::new(0));
+
+    thread::Builder::new()
+        .name("spacewin-mcp-http".into())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        if active_workers.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_WORKERS {
+                            active_workers.fetch_sub(1, Ordering::AcqRel);
+                            let mut s = stream;
+                            let _ = s.set_nonblocking(false);
+                            let _ = write_http_response(
+                                &mut s,
+                                503,
+                                "application/json",
+                                br#"{"ok":false,"error":"server_busy"}"#,
+                                &[],
+                            );
+                            continue;
+                        }
+                        let b = Arc::clone(&backend);
+                        let sid = Arc::clone(&session_id);
+                        let shut = Arc::clone(&shutdown);
+                        let workers = Arc::clone(&active_workers);
+                        let sse_cnt = Arc::clone(&active_sse);
+                        let _ = thread::Builder::new()
+                            .name("spacewin-mcp-conn".into())
+                            .spawn(move || {
+                                let _guard = AtomicCounterGuard(workers);
+                                handle_tcp_connection(
+                                    stream,
+                                    peer_addr,
+                                    local_addr.port(),
+                                    b.as_ref(),
+                                    &sid,
+                                    &shut,
+                                    &sse_cnt,
+                                );
+                            });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn HTTP server thread: {e}"))?;
+
+    Ok(local_addr)
+}
+
+struct AtomicCounterGuard(Arc<AtomicUsize>);
+impl Drop for AtomicCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Constant-time byte comparison to prevent Bearer token timing side channels.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, &'static str)> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|_| (400, "failed to read request"))?;
+        if n == 0 {
+            return Err((400, "empty request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err((431, "headers too large"));
+        }
+    }
+
+    let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| (400, "invalid utf-8 headers"))?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().ok_or((400, "missing request line"))?;
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts
+        .next()
+        .ok_or((400, "missing HTTP method"))?
+        .to_ascii_uppercase();
+    let raw_target = req_parts.next().ok_or((400, "missing request target"))?;
+
+    let (path, query_str) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q),
+        None => (raw_target.to_owned(), ""),
+    };
+    let query = parse_query_string(query_str);
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err((413, "payload too large"));
+    }
+
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_len);
+    if buf.len() > body_start {
+        let already = &buf[body_start..];
+        let take = already.len().min(content_len);
+        body.extend_from_slice(&already[..take]);
+    }
+    while body.len() < content_len {
+        let remaining = content_len - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..to_read])
+            .map_err(|_| (400, "incomplete request body"))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_query_string(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((a, b)) => (percent_decode(a), percent_decode(b)),
+            None => (percent_decode(pair), String::new()),
+        };
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn handle_tcp_connection(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    local_port: u16,
+    backend: &dyn AgentBackend,
+    session_id: &str,
+    shutdown: &Arc<AtomicBool>,
+    active_sse: &Arc<AtomicUsize>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err((status, msg)) => {
+            let body = json!({ "ok": false, "error": "bad_request", "detail": msg }).to_string();
+            let _ = write_http_response(&mut stream, status, "application/json", body.as_bytes(), &[]);
+            return;
+        }
+    };
+
+    // 1. CSRF / DNS-Rebinding Defense: strictly reject any browser Origin header.
+    if req.headers.contains_key("origin") {
+        let body = json!({
+            "ok": false,
+            "error": "browser_origin_forbidden",
+            "detail": "Requests carrying a browser Origin header are rejected (CSRF / DNS-rebinding protection)."
+        })
+        .to_string();
+        let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
+        return;
+    }
+
+    let route = req.path.trim_matches('/');
+    let guardrails = backend.current_guardrails();
+    let is_loopback = peer_addr.ip().is_loopback();
+    let expected_token = guardrails.remote_token.trim();
+
+    let is_discovery_route = route == ".well-known/agent.json" || route == "openapi.json";
+
+    // 2. Network & Constant-Time Bearer Auth Guardrail
+    if expected_token.is_empty() {
+        if !is_loopback {
+            let body = json!({
+                "ok": false,
+                "error": "remote_access_forbidden",
+                "detail": "Loopback-only by default. Set agent_remote_token or SPACEWIN_MCP_TOKEN for authenticated remote access."
+            })
+            .to_string();
+            let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
+            return;
+        }
+    } else if !(is_discovery_route && is_loopback) {
+        let provided = extract_bearer_token(&req.headers);
+        let authorized =
+            provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()));
+        if !authorized {
+            let body = json!({
+                "ok": false,
+                "error": "unauthorized",
+                "detail": "Valid Authorization: Bearer <token> header required."
+            })
+            .to_string();
+            let _ = write_http_response(
+                &mut stream,
+                401,
+                "application/json",
+                body.as_bytes(),
+                &[("WWW-Authenticate", "Bearer realm=\"spacewin\"")],
+            );
+            return;
+        }
+    }
+
+    // 3. Always allow reading discovery manifest & OpenAPI 3.1 schema (even when kill switch is off)
+    if route == ".well-known/agent.json" {
+        if req.method != "GET" && req.method != "HEAD" {
+            let _ = write_json_response(&mut stream, 405, &json!({ "ok": false, "error": "method_not_allowed" }), &[]);
+            return;
+        }
+        let manifest = build_agent_manifest(&guardrails, local_port);
+        let _ = write_json_response(&mut stream, 200, &manifest, &[]);
+        return;
+    }
+
+    if route == "openapi.json" {
+        if req.method != "GET" && req.method != "HEAD" {
+            let _ = write_json_response(&mut stream, 405, &json!({ "ok": false, "error": "method_not_allowed" }), &[]);
+            return;
+        }
+        let schema = build_openapi_schema(local_port);
+        let _ = write_json_response(&mut stream, 200, &schema, &[]);
+        return;
+    }
+
+    // 4. Master Kill Switch
+    if !guardrails.mcp_enabled {
+        let payload = json!({
+            "ok": false,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agent_mcp_enabled = true in ~/.config/spacewin/config.toml to re-enable MCP & REST control."
+        });
+        let _ = write_json_response(&mut stream, 503, &payload, &[]);
+        return;
+    }
+
+    // 5. Streamable HTTP MCP Endpoint: /mcp
+    if route == "mcp" {
+        let extra = [("Mcp-Session-Id", session_id)];
+        match req.method.as_str() {
+            "DELETE" => {
+                let _ = write_http_response(&mut stream, 204, "", b"", &extra);
+            }
+            "GET" => {
+                let info = json!({
+                    "name": SERVER_NAME,
+                    "version": SERVER_VERSION,
+                    "transport": "streamable-http",
+                    "protocolVersions": SUPPORTED_PROTOCOLS,
+                    "endpoint": format!("http://127.0.0.1:{local_port}/mcp"),
+                    "events_sse": format!("http://127.0.0.1:{local_port}/api/v1/events"),
+                    "openapi": format!("http://127.0.0.1:{local_port}/openapi.json"),
+                    "agent_manifest": format!("http://127.0.0.1:{local_port}/.well-known/agent.json"),
+                    "tools": 10,
+                    "resources": 4,
+                    "prompts": 3,
+                });
+                let _ = write_json_response(&mut stream, 200, &info, &extra);
+            }
+            "POST" => {
+                if req.body.is_empty() {
+                    let err = jsonrpc_error(Value::Null, -32700, "Empty JSON-RPC payload");
+                    let _ = write_json_response(&mut stream, 400, &err, &extra);
+                    return;
+                }
+                let parsed: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {e}"));
+                        let _ = write_json_response(&mut stream, 400, &err, &extra);
+                        return;
+                    }
+                };
+                if let Some(batch) = parsed.as_array() {
+                    let mut replies = Vec::new();
+                    for item in batch {
+                        if let Some(resp) = handle_mcp_rpc(item, backend) {
+                            replies.push(resp);
+                        }
+                    }
+                    if replies.is_empty() {
+                        let _ = write_http_response(&mut stream, 202, "", b"", &extra);
+                    } else {
+                        let _ = write_json_response(&mut stream, 200, &Value::Array(replies), &extra);
+                    }
+                } else {
+                    match handle_mcp_rpc(&parsed, backend) {
+                        Some(resp) => {
+                            let _ = write_json_response(&mut stream, 200, &resp, &extra);
+                        }
+                        None => {
+                            let _ = write_http_response(&mut stream, 202, "", b"", &extra);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let _ = write_json_response(&mut stream, 405, &json!({ "ok": false, "error": "method_not_allowed" }), &extra);
+            }
+        }
+        return;
+    }
+
+    // 6. Real-Time Server-Sent Events (SSE): GET /api/v1/events
+    if route == "api/v1/events" && (req.method == "GET" || req.method == "HEAD") {
+        let once = req
+            .query
+            .get("once")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if active_sse.fetch_add(1, Ordering::AcqRel) >= MAX_SSE_CLIENTS {
+            active_sse.fetch_sub(1, Ordering::AcqRel);
+            let _ = write_json_response(
+                &mut stream,
+                503,
+                &json!({ "ok": false, "error": "too_many_sse_clients" }),
+                &[],
+            );
+            return;
+        }
+        let _sse_guard = AtomicCounterGuard(Arc::clone(active_sse));
+        serve_sse_stream(&mut stream, backend, shutdown, once);
+        return;
+    }
+
+    // 7. Local REST API v1 GET Endpoints
+    if req.method == "GET" || req.method == "HEAD" {
+        match route {
+            "api/v1/status" => {
+                let (ok, data) = backend.dispatch_tool("spacewin_status", json!({}));
+                let _ = write_json_response(&mut stream, if ok { 200 } else { 500 }, &data, &[]);
+                return;
+            }
+            "api/v1/windows" => {
+                let mut args = serde_json::Map::new();
+                for k in ["monitor", "exe", "state"] {
+                    if let Some(v) = req.query.get(k) {
+                        args.insert(k.to_owned(), Value::String(v.clone()));
+                    }
+                }
+                if let Some(inc) = req.query.get("include_filtered") {
+                    args.insert(
+                        "include_filtered".to_owned(),
+                        Value::Bool(inc == "1" || inc.eq_ignore_ascii_case("true")),
+                    );
+                }
+                let (ok, data) = backend.dispatch_tool("spacewin_list_windows", Value::Object(args));
+                let _ = write_json_response(&mut stream, if ok { 200 } else { 500 }, &data, &[]);
+                return;
+            }
+            "api/v1/displays" => match backend.read_resource("spacewin://displays") {
+                Ok(data) => {
+                    let _ = write_json_response(&mut stream, 200, &data, &[]);
+                }
+                Err(e) => {
+                    let _ = write_json_response(&mut stream, 500, &json!({ "ok": false, "error": e }), &[]);
+                }
+            },
+            "api/v1/config" => match backend.read_resource("spacewin://config") {
+                Ok(data) => {
+                    let _ = write_json_response(&mut stream, 200, &data, &[]);
+                }
+                Err(e) => {
+                    let _ = write_json_response(&mut stream, 500, &json!({ "ok": false, "error": e }), &[]);
+                }
+            },
+            _ => {
+                let _ = write_json_response(
+                    &mut stream,
+                    404,
+                    &json!({ "ok": false, "error": "not_found", "path": req.path }),
+                    &[],
+                );
+            }
+        }
+        return;
+    }
+
+    // 8. Local REST API v1 POST Tool Dispatch: POST /api/v1/tool/<name>
+    if req.method == "POST"
+        && let Some(tool_name) = route.strip_prefix("api/v1/tool/")
+    {
+        let args: Value = if req.body.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "arguments_must_be_json_object" }),
+                        &[],
+                    );
+                    return;
+                }
+                Err(e) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "invalid_json", "detail": e.to_string() }),
+                        &[],
+                    );
+                    return;
+                }
+            }
+        };
+        let (ok, payload) = backend.dispatch_tool(tool_name, args);
+        let status = if ok {
+            200
+        } else if payload
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e == "unknown_tool")
+        {
+            404
+        } else {
+            400
+        };
+        let _ = write_json_response(&mut stream, status, &payload, &[]);
+        return;
+    }
+
+    let _ = write_json_response(
+        &mut stream,
+        404,
+        &json!({ "ok": false, "error": "not_found", "path": req.path }),
+        &[],
+    );
+}
+
+fn serve_sse_stream(
+    stream: &mut TcpStream,
+    backend: &dyn AgentBackend,
+    shutdown: &Arc<AtomicBool>,
+    once: bool,
+) {
+    let header = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-store\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "Connection: keep-alive\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut last_ver = backend.state_version();
+    let initial = backend.sse_snapshot();
+    let frame = format!("event: status\ndata: {}\n\n", initial);
+    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    if once {
+        return;
+    }
+
+    let mut last_ping = Instant::now();
+    while !shutdown.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(250));
+        let guardrails = backend.current_guardrails();
+        if !guardrails.mcp_enabled {
+            let _ = stream.write_all(b"event: disabled\ndata: {\"ok\":false,\"error\":\"agent_mcp_disabled\"}\n\n");
+            let _ = stream.flush();
+            return;
+        }
+        let ver = backend.state_version();
+        if ver != last_ver {
+            last_ver = ver;
+            let snap = backend.sse_snapshot();
+            let ev = format!("event: status\ndata: {}\n\n", snap);
+            if stream.write_all(ev.as_bytes()).is_err() || stream.flush().is_err() {
+                return;
+            }
+            last_ping = Instant::now();
+        } else if last_ping.elapsed() >= Duration::from_secs(15) {
+            if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                return;
+            }
+            last_ping = Instant::now();
+        }
+    }
+}
+
+fn extract_bearer_token(headers: &HashMap<String, String>) -> Option<&str> {
+    let auth = headers.get("authorization")?;
+    let mut parts = auth.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &Value,
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    write_http_response(stream, status, "application/json; charset=utf-8", &body, extra_headers)
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: {}\r\n",
+        status_reason(status),
+        body.len()
+    );
+    if !content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC 2.0 Core (10 Tools, 4 Resources, 3 Prompts)
+// ---------------------------------------------------------------------------
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+pub fn handle_mcp_rpc(req: &Value, backend: &dyn AgentBackend) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications (including notifications/initialized) return no body (HTTP 202).
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let rid = id.unwrap_or(Value::Null);
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-11-25");
+            let negotiated = if SUPPORTED_PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                "2025-11-25"
+            };
+            Some(jsonrpc_result(
+                rid,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false },
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION,
+                    },
+                    "instructions": "SpaceWin native Windows 11 automatic window reframer. Call spacewin_status or spacewin_list_windows first to inspect live displays and windows before rearranging splits."
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_result(rid, json!({}))),
+        "tools/list" => Some(jsonrpc_result(rid, json!({ "tools": tools_spec() }))),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if name.is_empty() {
+                return Some(jsonrpc_error(rid, -32602, "Missing tool name"));
+            }
+            let (ok, payload) = backend.dispatch_tool(name, args);
+            let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+            Some(jsonrpc_result(
+                rid,
+                json!({
+                    "content": [{ "type": "text", "text": pretty }],
+                    "structuredContent": payload,
+                    "isError": !ok,
+                }),
+            ))
+        }
+        "resources/list" => Some(jsonrpc_result(rid, json!({ "resources": resources_spec() }))),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match backend.read_resource(uri) {
+                Ok(data) => {
+                    let pretty = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+                    Some(jsonrpc_result(
+                        rid,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": pretty,
+                            }]
+                        }),
+                    ))
+                }
+                Err(e) => Some(jsonrpc_error(rid, -32002, &format!("Resource error ({uri}): {e}"))),
+            }
+        }
+        "prompts/list" => Some(jsonrpc_result(rid, json!({ "prompts": prompts_spec() }))),
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match render_prompt(name, &args) {
+                Some(prompt_val) => Some(jsonrpc_result(rid, prompt_val)),
+                None => Some(jsonrpc_error(rid, -32602, &format!("Unknown prompt: {name}"))),
+            }
+        }
+        other => Some(jsonrpc_error(
+            rid,
+            -32601,
+            &format!("Method not found: {other}"),
+        )),
+    }
+}
+
+fn tool_entry(
+    name: &str,
+    title: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+    idempotent: bool,
+) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+    });
+    if !required.is_empty()
+        && let Some(obj) = schema.as_object_mut()
+    {
+        obj.insert("required".to_owned(), json!(required));
+    }
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "idempotentHint": idempotent,
+            "openWorldHint": false,
+        }
+    })
+}
+
+#[must_use]
+pub fn tools_spec() -> Vec<Value> {
+    vec![
+        tool_entry(
+            "spacewin_status",
+            "Get SpaceWin Status",
+            "Inspect live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP security guardrails.",
+            json!({}),
+            &[],
+            true,
+            true,
+        ),
+        tool_entry(
+            "spacewin_list_windows",
+            "List Managed & Floating Windows",
+            "List visible windows with HWND, hex HWND, executable, title, monitor, geometry, tiled/floating state, focus state, and matched rule.",
+            json!({
+                "monitor": { "type": "string", "description": "Optional monitor name/ID substring filter" },
+                "exe": { "type": "string", "description": "Optional executable or title substring filter" },
+                "state": { "type": "string", "enum": ["all", "tiled", "floating", "ignored", "fullscreen", "unmanaged"], "description": "Filter by window tiling state (default all)" },
+                "include_filtered": { "type": "boolean", "description": "Include style-filtered and ignored system windows (default false)" }
+            }),
+            &[],
+            true,
+            true,
+        ),
+        tool_entry(
+            "spacewin_layout_tree",
+            "Inspect Live Split Tree",
+            "Inspect the live Dwindle/Columns binary/n-ary split tree, child weights, split ratios, fitted minimum-size overrides, and per-leaf window bindings per monitor.",
+            json!({
+                "monitor": { "type": "string", "description": "Optional monitor name/ID substring filter" }
+            }),
+            &[],
+            true,
+            true,
+        ),
+        tool_entry(
+            "spacewin_focus_or_swap",
+            "Focus, Swap, or Rotate Windows",
+            "Focus or swap tiled windows directionally (left/right/up/down/next/prev), focus/swap by HWND or app name, focus next/prev monitor, or rotate tiles.",
+            json!({
+                "operation": { "type": "string", "enum": ["focus", "swap", "move", "rotate"], "description": "Operation to perform (default focus)" },
+                "direction": { "type": "string", "enum": ["left", "right", "up", "down", "next", "prev"], "description": "Spatial or tree-order direction" },
+                "hwnd": { "type": ["integer", "string"], "description": "Target window HWND (decimal integer or 0x... hex string)" },
+                "target_hwnd": { "type": ["integer", "string"], "description": "Second HWND for direct two-window swap" },
+                "app": { "type": "string", "description": "Executable name substring (e.g. 'code.exe' or 'chrome')" },
+                "title_contains": { "type": "string", "description": "Window title substring match" },
+                "scope": { "type": "string", "enum": ["window", "monitor"], "description": "When direction is next/prev, cycle windows or monitors" }
+            }),
+            &[],
+            false,
+            false,
+        ),
+        tool_entry(
+            "spacewin_window_action",
+            "Perform Window Tiling Action",
+            "Float, unfloat, toggle float, move a window to another monitor, resize its split ratio/DIPs, promote it to primary master slot, toggle monocle fullscreen, or run a non-destructive exclusion/eligibility audit.",
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["float", "unfloat", "toggle_float", "move_to_monitor", "resize_ratio", "promote_master", "toggle_fullscreen", "close_excluded_check"],
+                    "description": "Window action to execute"
+                },
+                "hwnd": { "type": ["integer", "string"], "description": "Optional window HWND (defaults to focused window)" },
+                "app": { "type": "string", "description": "Optional executable substring to target" },
+                "title_contains": { "type": "string", "description": "Optional title substring to target" },
+                "monitor": { "type": "string", "description": "Target monitor name/ID/'Built-in' for move_to_monitor" },
+                "ratio": { "type": "number", "minimum": 0.15, "maximum": 0.85, "description": "Target split ratio (0.15..0.85) for resize_ratio" },
+                "axis": { "type": "string", "enum": ["horizontal", "vertical"], "description": "Optional split axis override for resize_ratio" },
+                "width_dips": { "type": "integer", "description": "Explicit target width in logical DIPs for resize_ratio" },
+                "height_dips": { "type": "integer", "description": "Explicit target height in logical DIPs for resize_ratio" },
+                "direction": { "type": "string", "enum": ["grow", "shrink"], "description": "Incremental resize step direction for resize_ratio" },
+                "remember": { "type": "boolean", "description": "When action=float, also persist a [[rules]] float entry to config.toml" }
+            }),
+            &["action"],
+            false,
+            false,
+        ),
+        tool_entry(
+            "spacewin_layout_mode",
+            "Configure Layout Mode, Axis & Gaps",
+            "Switch layout mode (dwindle/columns/toggle) globally or per monitor, flip root split orientation, equalize all split ratios, or adjust inner/outer/edge gaps and lone-window centering.",
+            json!({
+                "mode": { "type": "string", "enum": ["dwindle", "columns", "toggle"], "description": "Layout mode to set" },
+                "monitor": { "type": "string", "description": "Optional monitor name/'Built-in' for per-monitor override" },
+                "flip_axis": { "type": "boolean", "description": "Flip root split axis on target/active monitor" },
+                "equalize": { "type": "boolean", "description": "Reset all split weights on target/active monitor to equal ratios" },
+                "inner_gap": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Inner gap between adjacent tiles (DIPs)" },
+                "outer_gap": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Outer margin around monitor work area (DIPs)" },
+                "top_gap": { "type": ["integer", "null"], "description": "Optional top edge gap override (null to inherit outer_gap)" },
+                "bottom_gap": { "type": ["integer", "null"], "description": "Optional bottom edge gap override" },
+                "left_gap": { "type": ["integer", "null"], "description": "Optional left edge gap override" },
+                "right_gap": { "type": ["integer", "null"], "description": "Optional right edge gap override" },
+                "single_window_max_width": { "type": "integer", "minimum": 0, "maximum": 3840, "description": "Max width (DIPs) to center a lone tiled window (0 = full width)" },
+                "single_window_max_height": { "type": "integer", "minimum": 0, "maximum": 2160, "description": "Max height (DIPs) to center a lone tiled window (0 = full height)" }
+            }),
+            &[],
+            false,
+            true,
+        ),
+        tool_entry(
+            "spacewin_reframe",
+            "Force Reframe / Retile",
+            "Force immediate exact window re-tiling on all monitors, the active monitor, or a named monitor (or restore pre-tiling window frames).",
+            json!({
+                "scope": { "type": "string", "enum": ["all", "active", "monitor"], "description": "Monitors to reframe (default all)" },
+                "monitor": { "type": "string", "description": "Monitor name/ID when scope=monitor" },
+                "clear_minimums": { "type": "boolean", "description": "Clear learned minimum-size refusals before refitting (default true)" },
+                "restore_frames": { "type": "boolean", "description": "If true, restore original pre-tiling frames and pause (default false)" }
+            }),
+            &[],
+            false,
+            true,
+        ),
+        tool_entry(
+            "spacewin_pause_resume",
+            "Pause or Resume Auto-Reframing",
+            "Pause, resume, toggle, or query SpaceWin's automatic window reframing state.",
+            json!({
+                "action": { "type": "string", "enum": ["pause", "resume", "toggle", "status"], "description": "Pause/resume action (default toggle)" }
+            }),
+            &["action"],
+            false,
+            false,
+        ),
+        tool_entry(
+            "spacewin_rules",
+            "Manage Window & Monitor Rules",
+            "List, add, update, or remove [[rules]] float/tile/ignore/monitor-routing rules and monitor ignore overrides in ~/.config/spacewin/config.toml.",
+            json!({
+                "action": { "type": "string", "enum": ["list", "add_ignore", "remove_ignore", "set_float_rule", "add_rule", "remove_rule"], "description": "Rule management operation" },
+                "exe": { "type": "string", "description": "Process executable name (e.g. 'spotify.exe')" },
+                "class": { "type": "string", "description": "Win32 window class name" },
+                "title_contains": { "type": "string", "description": "Case-insensitive window title substring" },
+                "aumid": { "type": "string", "description": "UWP Application User Model ID substring" },
+                "rule_action": { "type": "string", "enum": ["float", "tile", "ignore"], "description": "Rule effect for add_rule / set_float_rule" },
+                "monitor": { "type": "string", "description": "Target monitor name/'Built-in' for app routing or monitor ignore" },
+                "index": { "type": "integer", "minimum": 0, "description": "0-based rule index for remove_rule / remove_ignore" }
+            }),
+            &["action"],
+            false,
+            true,
+        ),
+        tool_entry(
+            "spacewin_config",
+            "Read, Update, or Reload Configuration",
+            "Read ~/.config/spacewin/config.toml (secret tokens automatically redacted), update settings (gaps, single_window_max_width, show_hud, auto_pause_fullscreen, agent_mcp_enabled, etc.), or hot-reload from disk.",
+            json!({
+                "action": { "type": "string", "enum": ["get", "set", "reload"], "description": "Config operation (default get)" },
+                "settings": {
+                    "type": "object",
+                    "description": "Settings object to update when action=set",
+                    "properties": {
+                        "layout": { "type": "string", "enum": ["dwindle", "columns"] },
+                        "single_window_max_width": { "type": "integer", "minimum": 0, "maximum": 3840 },
+                        "single_window_max_height": { "type": "integer", "minimum": 0, "maximum": 2160 },
+                        "resize_step": { "type": "integer", "minimum": 10, "maximum": 500 },
+                        "inner_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "outer_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "show_hud": { "type": "boolean" },
+                        "auto_pause_fullscreen": { "type": "boolean" },
+                        "restore_on_quit": { "type": "boolean" },
+                        "focus_follows_mouse": { "type": "boolean" },
+                        "mouse_follows_focus": { "type": "boolean" },
+                        "use_default_rules": { "type": "boolean" },
+                        "preview_opacity": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        "preview_color": { "type": "string" },
+                        "agent_mcp_enabled": { "type": "boolean" },
+                        "agent_mcp_port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+                        "agent_bind_host": { "type": "string" }
+                    }
+                }
+            }),
+            &["action"],
+            false,
+            true,
+        ),
+    ]
+}
+
+#[must_use]
+pub fn resources_spec() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "spacewin://status",
+            "name": "SpaceWin Live Status",
+            "description": "Daemon state, active monitors, layout mode per display, paused state, gaps, and MCP security guardrails.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "spacewin://windows",
+            "name": "Managed & Floating Windows",
+            "description": "All live managed, floating, and visible windows with HWND, executable, title, monitor, geometry, and rule classification.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "spacewin://displays",
+            "name": "Active Displays & Split Trees",
+            "description": "Active CCD monitors with DPI scale, bounds, work areas, per-monitor overrides, and live Dwindle/Columns trees.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "spacewin://config",
+            "name": "SpaceWin Configuration (Redacted)",
+            "description": "Current ~/.config/spacewin/config.toml configuration with agent_remote_token automatically redacted.",
+            "mimeType": "application/json",
+        }),
+    ]
+}
+
+#[must_use]
+pub fn prompts_spec() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "organize-coding-workspace",
+            "description": "Arrange editor, terminal, and browser/docs cleanly across monitors using Dwindle or Columns, promoting the primary editor and balancing split ratios.",
+            "arguments": [
+                { "name": "primary_app", "description": "Primary editor executable or title (e.g. code.exe, cursor.exe)", "required": false },
+                { "name": "secondary_app", "description": "Secondary app (e.g. WindowsTerminal.exe, chrome.exe)", "required": false },
+                { "name": "layout", "description": "Preferred layout mode: dwindle or columns", "required": false }
+            ]
+        }),
+        json!({
+            "name": "focus-single-window",
+            "description": "Bring a single app window into ergonomic focus using monocle fullscreen or comfortable 4K/ultrawide single_window_max_width centering.",
+            "arguments": [
+                { "name": "app", "description": "Executable name or title substring of the window to focus", "required": false },
+                { "name": "max_width", "description": "Optional lone-window centering width in logical DIPs (e.g. 2200 or 2560)", "required": false }
+            ]
+        }),
+        json!({
+            "name": "diagnose-window-rules",
+            "description": "Audit why a window is floating, ignored, or misplaced, inspect eligibility & built-in rules, and apply a clean [[rules]] override in config.toml.",
+            "arguments": [
+                { "name": "app", "description": "Executable name or title substring to diagnose", "required": false }
+            ]
+        }),
+    ]
+}
+
+#[must_use]
+pub fn render_prompt(name: &str, args: &Value) -> Option<Value> {
+    match name {
+        "organize-coding-workspace" => {
+            let primary = args
+                .get("primary_app")
+                .and_then(Value::as_str)
+                .unwrap_or("primary IDE/editor");
+            let secondary = args
+                .get("secondary_app")
+                .and_then(Value::as_str)
+                .unwrap_or("terminal and browser");
+            let layout = args
+                .get("layout")
+                .and_then(Value::as_str)
+                .unwrap_or("dwindle");
+            Some(json!({
+                "description": "Organize a clean multi-window coding workspace in SpaceWin",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Organize my Windows 11 coding workspace with SpaceWin:\n\
+                             1. Call `spacewin_status` and `spacewin_list_windows` to inspect active displays and visible windows.\n\
+                             2. Ensure SpaceWin is resumed (`spacewin_pause_resume(action='resume')` if paused) and set layout mode to `{layout}` via `spacewin_layout_mode`.\n\
+                             3. Locate `{primary}` and promote it to the primary master slot (`spacewin_window_action(action='promote_master')`) with ~0.60 split ratio (`action='resize_ratio', ratio=0.60`).\n\
+                             4. Ensure `{secondary}` windows are tiled alongside (or moved cleanly to secondary monitor via `move_to_monitor`) and summarize the resulting `spacewin_layout_tree`."
+                        )
+                    }
+                }]
+            }))
+        }
+        "focus-single-window" => {
+            let app = args
+                .get("app")
+                .and_then(Value::as_str)
+                .unwrap_or("the active window");
+            let max_width = args
+                .get("max_width")
+                .and_then(Value::as_str)
+                .unwrap_or("2400");
+            Some(json!({
+                "description": "Focus a single window cleanly with monocle or centered lone-window framing",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Set up distraction-free focus for `{app}` in SpaceWin:\n\
+                             1. Call `spacewin_list_windows` to locate `{app}` and check how many windows share its monitor.\n\
+                             2. Focus it with `spacewin_focus_or_swap(operation='focus', app='{app}')`.\n\
+                             3. If multiple windows are tiled on its monitor, toggle monocle via `spacewin_window_action(action='toggle_fullscreen')`; if it is the lone window on a wide display, configure `single_window_max_width={max_width}` via `spacewin_layout_mode`.\n\
+                             4. Confirm final window geometry with `spacewin_list_windows`."
+                        )
+                    }
+                }]
+            }))
+        }
+        "diagnose-window-rules" => {
+            let app = args
+                .get("app")
+                .and_then(Value::as_str)
+                .unwrap_or("the misbehaving window");
+            Some(json!({
+                "description": "Diagnose window eligibility, built-in defaults, and config.toml rules",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Diagnose SpaceWin tiling behavior for `{app}`:\n\
+                             1. Call `spacewin_list_windows(include_filtered=true)` and `spacewin_rules(action='list')`.\n\
+                             2. Run `spacewin_window_action(action='close_excluded_check', app='{app}')` to inspect its Win32 eligibility, UIPI elevation status, matched user rule, and matched built-in default rule.\n\
+                             3. Explain clearly why it is tiled, floated, or ignored, and propose or apply the minimal `spacewin_rules` update (`set_float_rule`, `add_ignore`, or `add_rule` with `rule_action='tile'`) plus `spacewin_reframe`."
+                        )
+                    }
+                }]
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn build_agent_manifest(guardrails: &AgentGuardrails, port: u16) -> Value {
+    let base = format!("http://127.0.0.1:{port}");
+    json!({
+        "schema_version": "1.0",
+        "name": SERVER_NAME,
+        "display_name": "SpaceWin",
+        "version": SERVER_VERSION,
+        "description": "Lean native Windows 11 automatic window reframer powered by Spaceman's MIT Dwindle/Columns layout core with embedded Streamable HTTP MCP, REST API v1, OpenAPI 3.1, and real-time SSE.",
+        "homepage": "https://github.com/mischa-thisness/spacewin",
+        "license": "MIT",
+        "mcp_enabled": guardrails.mcp_enabled,
+        "endpoints": {
+            "mcp_http": format!("{base}/mcp"),
+            "openapi": format!("{base}/openapi.json"),
+            "status": format!("{base}/api/v1/status"),
+            "windows": format!("{base}/api/v1/windows"),
+            "displays": format!("{base}/api/v1/displays"),
+            "config": format!("{base}/api/v1/config"),
+            "events_sse": format!("{base}/api/v1/events"),
+            "tool_dispatch": format!("{base}/api/v1/tool/{{tool_name}}"),
+        },
+        "transports": ["streamable-http", "stdio-native", "stdio-python", "rest-v1", "sse"],
+        "mcp_protocols": SUPPORTED_PROTOCOLS,
+        "security": {
+            "loopback_only_default": true,
+            "browser_origin_rejected": true,
+            "cache_control_no_store": true,
+            "bearer_token_required": !guardrails.remote_token.trim().is_empty(),
+            "secret_redaction": true,
+            "zero_cloud": true,
+        },
+        "capabilities": {
+            "tools": tools_spec().into_iter().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned)).collect::<Vec<_>>(),
+            "resources": resources_spec().into_iter().filter_map(|r| r.get("uri").and_then(Value::as_str).map(str::to_owned)).collect::<Vec<_>>(),
+            "prompts": prompts_spec().into_iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_owned)).collect::<Vec<_>>(),
+        }
+    })
+}
+
+#[must_use]
+pub fn build_openapi_schema(port: u16) -> Value {
+    let mut paths = serde_json::Map::new();
+    paths.insert(
+        "/mcp".to_owned(),
+        json!({
+            "post": {
+                "summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint",
+                "operationId": "mcpPost",
+                "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } },
+                "responses": {
+                    "200": { "description": "JSON-RPC 2.0 response" },
+                    "202": { "description": "Notification accepted" },
+                    "403": { "description": "Browser Origin forbidden" },
+                    "503": { "description": "MCP disabled via agent_mcp_enabled=false" }
+                }
+            },
+            "get": { "summary": "MCP endpoint metadata", "responses": { "200": { "description": "Endpoint metadata" } } },
+            "delete": { "summary": "Close MCP session", "responses": { "204": { "description": "Session closed" } } }
+        }),
+    );
+    paths.insert(
+        "/.well-known/agent.json".to_owned(),
+        json!({ "get": { "summary": "Machine-readable AI agent discovery manifest", "responses": { "200": { "description": "Agent manifest JSON" } } } }),
+    );
+    paths.insert(
+        "/openapi.json".to_owned(),
+        json!({ "get": { "summary": "OpenAPI 3.1.0 schema", "responses": { "200": { "description": "OpenAPI JSON" } } } }),
+    );
+    paths.insert(
+        "/api/v1/status".to_owned(),
+        json!({ "get": { "summary": "Daemon, display, layout, and guardrail status snapshot", "responses": { "200": { "description": "Status JSON" } } } }),
+    );
+    paths.insert(
+        "/api/v1/windows".to_owned(),
+        json!({
+            "get": {
+                "summary": "List managed, floating, and visible windows",
+                "parameters": [
+                    { "name": "monitor", "in": "query", "schema": { "type": "string" } },
+                    { "name": "exe", "in": "query", "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "schema": { "type": "string" } },
+                    { "name": "include_filtered", "in": "query", "schema": { "type": "boolean" } }
+                ],
+                "responses": { "200": { "description": "Windows JSON" } }
+            }
+        }),
+    );
+    paths.insert(
+        "/api/v1/displays".to_owned(),
+        json!({ "get": { "summary": "Active CCD displays, overrides, and live split trees", "responses": { "200": { "description": "Displays JSON" } } } }),
+    );
+    paths.insert(
+        "/api/v1/config".to_owned(),
+        json!({ "get": { "summary": "Redacted config.toml snapshot", "responses": { "200": { "description": "Sanitized config JSON" } } } }),
+    );
+    paths.insert(
+        "/api/v1/events".to_owned(),
+        json!({
+            "get": {
+                "summary": "Real-time Server-Sent Events (SSE) state stream",
+                "parameters": [{ "name": "once", "in": "query", "schema": { "type": "boolean" } }],
+                "responses": { "200": { "description": "text/event-stream" } }
+            }
+        }),
+    );
+    for tool in tools_spec() {
+        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+            let desc = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let schema = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object" }));
+            paths.insert(
+                format!("/api/v1/tool/{name}"),
+                json!({
+                    "post": {
+                        "summary": desc,
+                        "operationId": name,
+                        "requestBody": { "required": false, "content": { "application/json": { "schema": schema } } },
+                        "responses": {
+                            "200": { "description": "Structured tool result JSON" },
+                            "400": { "description": "Invalid parameters or execution error" }
+                        }
+                    }
+                }),
+            );
+        }
+    }
+
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "SpaceWin Local AI Agent & MCP API",
+            "version": SERVER_VERSION,
+            "description": "Zero-cloud local Windows 11 automatic window reframer API (Dwindle/Columns split engine, window/monitor control, rules, config, and real-time SSE).",
+            "license": { "name": "MIT", "url": "https://github.com/mischa-thisness/spacewin/blob/main/LICENSE" }
+        },
+        "servers": [{ "url": format!("http://127.0.0.1:{port}"), "description": "Local SpaceWin daemon (loopback)" }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Optional agent_remote_token / SPACEWIN_MCP_TOKEN Bearer secret"
+                }
+            }
+        },
+        "paths": Value::Object(paths),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Native Zero-Python Stdio MCP Runner (`spacewin --mcp`) & Config Printer
+// ---------------------------------------------------------------------------
+
+/// Print ready-to-paste MCP client configuration JSON.
+pub fn format_mcp_config(client: &str) -> Result<String, String> {
+    let cfg = config::load_config(&config::config_path()).unwrap_or_default();
+    let port = cfg.settings.effective_mcp_port();
+    let http_url = format!("http://127.0.0.1:{port}/mcp");
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("spacewin.exe")))
+        .filter(|p| p.exists())
+        .or_else(|| std::env::current_exe().ok())
+        .map_or_else(|| "spacewin.exe".to_owned(), |p| p.to_string_lossy().into_owned());
+
+    let out = match client.trim().to_ascii_lowercase().as_str() {
+        "" | "http" | "cursor" | "antigravity" | "codex" => json!({
+            "mcpServers": {
+                "spacewin": {
+                    "url": http_url
+                }
+            }
+        }),
+        "vscode" => json!({
+            "servers": {
+                "spacewin": {
+                    "type": "http",
+                    "url": http_url
+                }
+            }
+        }),
+        "stdio" | "claude" => json!({
+            "mcpServers": {
+                "spacewin": {
+                    "command": exe_path,
+                    "args": ["--mcp"]
+                }
+            }
+        }),
+        other => {
+            return Err(format!(
+                "unknown client {other:?} (expected http|stdio|claude|cursor|antigravity|codex|vscode)"
+            ));
+        }
+    };
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+}
+
+/// Run SpaceWin native zero-Python stdio MCP server (`spacewin --mcp`).
+/// Proxies to live `http://127.0.0.1:<port>/mcp` when daemon HTTP is up, otherwise bridges
+/// Named Pipe `\\.\pipe\SpaceWin_v1` and falls back to standalone Win32 inspection + config.toml.
+pub fn run_stdio_mcp() -> Result<(), String> {
+    let backend = StandaloneAgentBackend;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some((status, body)) = proxy_line_to_daemon_http(trimmed) {
+            if status == 202 || body.trim().is_empty() {
+                continue;
+            }
+            let _ = writeln!(stdout, "{}", body.trim());
+            let _ = stdout.flush();
+            continue;
+        }
+
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {e}"));
+                let _ = writeln!(stdout, "{err}");
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_mcp_rpc(&parsed, &backend) {
+            let _ = writeln!(stdout, "{resp}");
+            let _ = stdout.flush();
+        }
+    }
+    Ok(())
+}
+
+fn proxy_line_to_daemon_http(raw_json: &str) -> Option<(u16, String)> {
+    let cfg = config::load_config(&config::config_path()).unwrap_or_default();
+    let port = cfg.settings.effective_mcp_port();
+    let token = cfg.settings.effective_remote_token();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        raw_json.len()
+    );
+    if !token.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(raw_json);
+
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).ok()?;
+    let head_end = find_header_end(&raw_resp)?;
+    let head = std::str::from_utf8(&raw_resp[..head_end]).ok()?;
+    let status = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    let body = String::from_utf8_lossy(&raw_resp[head_end + 4..]).into_owned();
+    Some((status, body))
+}
+
+struct StandaloneAgentBackend;
+
+impl StandaloneAgentBackend {
+    fn load_cfg() -> Config {
+        let p = config::config_path();
+        if p.exists() {
+            config::load_config(&p).unwrap_or_default()
+        } else {
+            Config::default()
+        }
+    }
+
+    fn try_pipe(cmd: &str) -> Option<Value> {
+        let reply = ipc::send_command(cmd).ok()?;
+        serde_json::from_str::<Value>(&reply).ok()
+    }
+}
+
+impl AgentBackend for StandaloneAgentBackend {
+    fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value) {
+        let cfg = Self::load_cfg();
+        match tool_name {
+            "spacewin_status" => {
+                if let Some(pipe_reply) = Self::try_pipe("status")
+                    && pipe_reply.get("ok").and_then(Value::as_bool) == Some(true)
+                    && let Some(data) = pipe_reply.get("data")
+                {
+                    return (true, data.clone());
+                }
+                let displays = enumerate_displays();
+                let windows = snapshot_windows(&cfg, &displays);
+                (
+                    true,
+                    json!({
+                        "ok": true,
+                        "version": SERVER_VERSION,
+                        "daemon_running": false,
+                        "mode": "standalone_fallback",
+                        "layout": cfg.settings.layout.as_str(),
+                        "displays": displays.len(),
+                        "visible_windows": windows.len(),
+                        "gaps": cfg.settings.gaps,
+                        "single_window_max_width": cfg.settings.single_window_max_width,
+                        "agent_guardrails": {
+                            "mcp_enabled": cfg.settings.agent_mcp_enabled,
+                            "port": cfg.settings.effective_mcp_port(),
+                            "bind_host": cfg.settings.effective_bind_host(),
+                            "token_required": !cfg.settings.effective_remote_token().is_empty(),
+                            "origin_csrf_protected": true,
+                        },
+                        "config_path": config::config_path(),
+                        "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE."
+                    }),
+                )
+            }
+            "spacewin_list_windows" => {
+                if let Some(pipe_reply) = Self::try_pipe("windows")
+                    && pipe_reply.get("ok").and_then(Value::as_bool) == Some(true)
+                    && let Some(data) = pipe_reply.get("data")
+                {
+                    return (true, data.clone());
+                }
+                let displays = enumerate_displays();
+                let windows = snapshot_windows(&cfg, &displays);
+                let items: Vec<Value> = windows
+                    .iter()
+                    .map(|w| {
+                        json!({
+                            "hwnd": w.hwnd,
+                            "hwnd_hex": format!("{:#010x}", w.hwnd),
+                            "pid": w.pid,
+                            "exe": w.exe,
+                            "class": w.class,
+                            "title": w.title,
+                            "monitor_id": w.monitor_id,
+                            "rect": w.visible_rect,
+                            "eligibility": w.eligibility,
+                        })
+                    })
+                    .collect();
+                (
+                    true,
+                    json!({
+                        "ok": true,
+                        "mode": "standalone_win32_snapshot",
+                        "count": items.len(),
+                        "windows": items,
+                    }),
+                )
+            }
+            "spacewin_layout_tree" => {
+                if let Some(pipe_reply) = Self::try_pipe("tree")
+                    && pipe_reply.get("ok").and_then(Value::as_bool) == Some(true)
+                    && let Some(data) = pipe_reply.get("data")
+                {
+                    return (true, data.clone());
+                }
+                let displays = enumerate_displays();
+                (
+                    true,
+                    json!({
+                        "ok": true,
+                        "daemon_running": false,
+                        "default_layout": cfg.settings.layout.as_str(),
+                        "monitors": displays,
+                        "hint": "Start SpaceWin daemon to inspect live split trees."
+                    }),
+                )
+            }
+            "spacewin_pause_resume" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("toggle")
+                    .to_ascii_lowercase();
+                let pipe_cmd = match action.as_str() {
+                    "pause" => "pause",
+                    "resume" => "resume",
+                    "toggle" => "toggle-pause",
+                    "status" => "status",
+                    _ => return (false, json!({ "ok": false, "error": "invalid_action" })),
+                };
+                if let Some(reply) = Self::try_pipe(pipe_cmd) {
+                    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    return (ok, reply);
+                }
+                (
+                    false,
+                    json!({ "ok": false, "error": "daemon_not_running", "hint": "Start SpaceWin daemon first." }),
+                )
+            }
+            "spacewin_reframe" => {
+                let cmd = if args
+                    .get("restore_frames")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "restore"
+                } else {
+                    "retile"
+                };
+                if let Some(reply) = Self::try_pipe(cmd) {
+                    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    return (ok, reply);
+                }
+                (
+                    false,
+                    json!({ "ok": false, "error": "daemon_not_running" }),
+                )
+            }
+            "spacewin_rules" => standalone_rules_tool(&args),
+            "spacewin_config" => standalone_config_tool(&args),
+            "spacewin_layout_mode" => standalone_layout_mode_tool(&args),
+            "spacewin_focus_or_swap" | "spacewin_window_action" => {
+                let pipe_cmd = match tool_name {
+                    "spacewin_focus_or_swap" => {
+                        let op = args.get("operation").and_then(Value::as_str).unwrap_or("focus");
+                        let dir = args.get("direction").and_then(Value::as_str).unwrap_or("right");
+                        if op == "rotate" {
+                            "rotate".to_owned()
+                        } else if op == "swap" || op == "move" {
+                            format!("move {dir}")
+                        } else {
+                            format!("focus {dir}")
+                        }
+                    }
+                    _ => {
+                        let act = args.get("action").and_then(Value::as_str).unwrap_or("");
+                        match act {
+                            "float" | "unfloat" | "toggle_float" => "float".to_owned(),
+                            "promote_master" => "promote".to_owned(),
+                            "toggle_fullscreen" => "fullscreen".to_owned(),
+                            _ => String::new(),
+                        }
+                    }
+                };
+                if !pipe_cmd.is_empty()
+                    && let Some(reply) = Self::try_pipe(&pipe_cmd)
+                {
+                    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    return (ok, reply);
+                }
+                (
+                    false,
+                    json!({
+                        "ok": false,
+                        "error": "daemon_not_running",
+                        "tool": tool_name,
+                        "hint": "Start `spacewin` daemon for live window manipulation."
+                    }),
+                )
+            }
+            other => (false, json!({ "ok": false, "error": "unknown_tool", "tool": other })),
+        }
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<Value, String> {
+        match uri {
+            "spacewin://status" => Ok(self.dispatch_tool("spacewin_status", json!({})).1),
+            "spacewin://windows" => Ok(self.dispatch_tool("spacewin_list_windows", json!({})).1),
+            "spacewin://displays" => {
+                if let Some(reply) = Self::try_pipe("displays")
+                    && let Some(data) = reply.get("data")
+                {
+                    return Ok(data.clone());
+                }
+                let cfg = Self::load_cfg();
+                Ok(json!({
+                    "ok": true,
+                    "displays": enumerate_displays(),
+                    "monitor_overrides": cfg.monitors,
+                }))
+            }
+            "spacewin://config" => Ok(Self::load_cfg().redacted_json()),
+            other => Err(format!("unknown resource URI {other:?}")),
+        }
+    }
+
+    fn current_guardrails(&self) -> AgentGuardrails {
+        AgentGuardrails::from_config(&Self::load_cfg())
+    }
+
+    fn sse_snapshot(&self) -> Value {
+        self.dispatch_tool("spacewin_status", json!({})).1
+    }
+
+    fn state_version(&self) -> u64 {
+        1
+    }
+}
+
+fn standalone_rules_tool(args: &Value) -> (bool, Value) {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    let path = config::config_path();
+    let cfg = config::load_config(&path).unwrap_or_default();
+
+    match action.as_str() {
+        "list" => (
+            true,
+            json!({
+                "ok": true,
+                "use_default_rules": cfg.settings.use_default_rules,
+                "ignore_monitors": cfg.settings.ignore_monitors,
+                "monitor_overrides": cfg.monitors,
+                "rules": cfg.rules.iter().enumerate().map(|(i, r)| {
+                    json!({ "index": i, "summary": r.display_summary(), "rule": r })
+                }).collect::<Vec<_>>(),
+                "builtin_counts": {
+                    "ignored_classes": defaults::IGNORED_CLASSES.len(),
+                    "ignored_exes": defaults::IGNORED_EXES.len(),
+                    "floating_exes": defaults::FLOATING_EXES.len(),
+                    "floating_classes": defaults::FLOATING_CLASSES.len(),
+                }
+            }),
+        ),
+        "add_ignore" | "set_float_rule" | "add_rule" => {
+            let exe = args
+                .get("exe")
+                .or_else(|| args.get("app"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let class = args
+                .get("class")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let title_contains = args
+                .get("title_contains")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let aumid = args
+                .get("aumid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let monitor = args
+                .get("monitor")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let rule_action = if action == "add_ignore" {
+                Some(RuleAction::Ignore)
+            } else {
+                match args.get("rule_action").and_then(Value::as_str) {
+                    Some("float") => Some(RuleAction::Float),
+                    Some("tile") => Some(RuleAction::Tile),
+                    Some("ignore") => Some(RuleAction::Ignore),
+                    None if action == "set_float_rule" => Some(RuleAction::Float),
+                    _ => None,
+                }
+            };
+            let rule = WindowRule {
+                exe,
+                class,
+                title_contains,
+                aumid,
+                action: rule_action,
+                monitor,
+            };
+            match config::upsert_window_rule(&path, &rule) {
+                Ok(added) => {
+                    let _ = ipc::send_command("reload");
+                    (true, json!({ "ok": true, "action": action, "added": added, "rule": rule }))
+                }
+                Err(e) => (false, json!({ "ok": false, "error": "rule_save_failed", "detail": e })),
+            }
+        }
+        "remove_ignore" | "remove_rule" => {
+            let exe = args.get("exe").or_else(|| args.get("app")).and_then(Value::as_str);
+            let class = args.get("class").and_then(Value::as_str);
+            let title_contains = args.get("title_contains").and_then(Value::as_str);
+            let index = args.get("index").and_then(Value::as_u64).map(|n| n as usize);
+            let act_filter = (action == "remove_ignore").then_some(RuleAction::Ignore);
+            match config::remove_window_rules(&path, exe, class, title_contains, act_filter, index) {
+                Ok(removed) => {
+                    let _ = ipc::send_command("reload");
+                    (true, json!({ "ok": true, "action": action, "removed": removed }))
+                }
+                Err(e) => (false, json!({ "ok": false, "error": "rule_remove_failed", "detail": e })),
+            }
+        }
+        other => (false, json!({ "ok": false, "error": "invalid_action", "action": other })),
+    }
+}
+
+fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
+    let path = config::config_path();
+    let mut cfg = config::load_or_create_config(&path).unwrap_or_default();
+    if let Some(mode_s) = args.get("mode").and_then(Value::as_str) {
+        if mode_s.eq_ignore_ascii_case("toggle") {
+            cfg.settings.layout = cfg.settings.layout.toggle();
+        } else if let Ok(m) = mode_s.parse::<LayoutMode>() {
+            cfg.settings.layout = m;
+        } else {
+            return (false, json!({ "ok": false, "error": "invalid_layout_mode" }));
+        }
+    }
+    if let Some(v) = args.get("inner_gap").and_then(Value::as_i64) {
+        cfg.settings.gaps.inner = (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
+    }
+    if let Some(v) = args.get("outer_gap").and_then(Value::as_i64) {
+        cfg.settings.gaps.outer = (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+    }
+    if let Some(v) = args.get("single_window_max_width").and_then(Value::as_i64) {
+        cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
+    }
+    if let Err(e) = config::save_settings(&path, &cfg.settings) {
+        return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
+    }
+    let _ = ipc::send_command("reload");
+    (
+        true,
+        json!({
+            "ok": true,
+            "layout": cfg.settings.layout.as_str(),
+            "gaps": cfg.settings.gaps,
+            "single_window_max_width": cfg.settings.single_window_max_width,
+        }),
+    )
+}
+
+fn standalone_config_tool(args: &Value) -> (bool, Value) {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("get")
+        .trim()
+        .to_ascii_lowercase();
+    let path = config::config_path();
+    match action.as_str() {
+        "get" => {
+            let cfg = config::load_config(&path).unwrap_or_default();
+            (true, json!({ "ok": true, "config": cfg.redacted_json() }))
+        }
+        "reload" => {
+            let _ = ipc::send_command("reload");
+            let cfg = config::load_or_create_config(&path).unwrap_or_default();
+            (true, json!({ "ok": true, "config": cfg.redacted_json() }))
+        }
+        "set" => {
+            let mut cfg = config::load_or_create_config(&path).unwrap_or_default();
+            let src = args.get("settings").unwrap_or(args);
+            if let Some(v) = src.get("single_window_max_width").and_then(Value::as_i64) {
+                cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
+            }
+            if let Some(v) = src.get("inner_gap").and_then(Value::as_i64) {
+                cfg.settings.gaps.inner = (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
+            }
+            if let Some(v) = src.get("outer_gap").and_then(Value::as_i64) {
+                cfg.settings.gaps.outer = (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+            }
+            if let Some(v) = src.get("show_hud").and_then(Value::as_bool) {
+                cfg.settings.show_hud = v;
+            }
+            if let Some(v) = src.get("auto_pause_fullscreen").and_then(Value::as_bool) {
+                cfg.settings.auto_pause_fullscreen = v;
+            }
+            if let Some(v) = src.get("agent_mcp_enabled").and_then(Value::as_bool) {
+                cfg.settings.agent_mcp_enabled = v;
+            }
+            if let Err(e) = config::save_settings(&path, &cfg.settings) {
+                return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
+            }
+            let _ = ipc::send_command("reload");
+            (true, json!({ "ok": true, "config": cfg.redacted_json() }))
+        }
+        other => (false, json!({ "ok": false, "error": "invalid_action", "action": other })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend {
+        guardrails: Mutex<AgentGuardrails>,
+        version: AtomicU64,
+    }
+
+    impl MockBackend {
+        fn new(mcp_enabled: bool, token: &str) -> Self {
+            Self {
+                guardrails: Mutex::new(AgentGuardrails {
+                    mcp_enabled,
+                    port: 18439,
+                    bind_host: "127.0.0.1".to_owned(),
+                    remote_token: token.to_owned(),
+                }),
+                version: AtomicU64::new(1),
+            }
+        }
+    }
+
+    impl AgentBackend for MockBackend {
+        fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value) {
+            match tool_name {
+                "spacewin_status" => (
+                    true,
+                    json!({
+                        "ok": true,
+                        "version": SERVER_VERSION,
+                        "paused": false,
+                        "layout": "dwindle",
+                        "tiled_windows": 2,
+                    }),
+                ),
+                "spacewin_list_windows" => (
+                    true,
+                    json!({ "ok": true, "count": 1, "windows": [{ "hwnd": 1001, "exe": "code.exe", "tiled": true }] }),
+                ),
+                "spacewin_pause_resume" => {
+                    self.version.fetch_add(1, Ordering::Release);
+                    (true, json!({ "ok": true, "paused": true, "args": args }))
+                }
+                other => (false, json!({ "ok": false, "error": "unknown_tool", "tool": other })),
+            }
+        }
+
+        fn read_resource(&self, uri: &str) -> Result<Value, String> {
+            match uri {
+                "spacewin://status" => Ok(json!({ "ok": true, "paused": false })),
+                "spacewin://windows" => Ok(json!({ "ok": true, "windows": [] })),
+                "spacewin://displays" => Ok(json!({ "ok": true, "displays": [] })),
+                "spacewin://config" => Ok(json!({
+                    "version": 1,
+                    "settings": { "agent_remote_token": "***REDACTED***" },
+                    "agent_remote_token_configured": true
+                })),
+                other => Err(format!("unknown uri {other}")),
+            }
+        }
+
+        fn current_guardrails(&self) -> AgentGuardrails {
+            self.guardrails.lock().unwrap().clone()
+        }
+
+        fn sse_snapshot(&self) -> Value {
+            json!({ "ok": true, "version": SERVER_VERSION, "paused": false })
+        }
+
+        fn state_version(&self) -> u64 {
+            self.version.load(Ordering::Acquire)
+        }
+    }
+
+    fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, HashMap<String, String>, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect test server");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            addr.port(),
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        stream.write_all(req.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read response");
+        let head_end = find_header_end(&resp).expect("valid HTTP response");
+        let head_str = std::str::from_utf8(&resp[..head_end]).expect("utf8 head");
+        let mut lines = head_str.split("\r\n");
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut hdrs = HashMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let body_str = String::from_utf8_lossy(&resp[head_end + 4..]).into_owned();
+        (status, hdrs, body_str)
+    }
+
+    #[test]
+    fn mcp_handshake_tools_resources_prompts_openapi_sse() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", Arc::clone(&backend), Arc::clone(&shutdown))
+            .expect("spawn server");
+
+        // 1. MCP initialize across protocol versions
+        for ver in SUPPORTED_PROTOCOLS {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": ver }
+            })
+            .to_string();
+            let (status, hdrs, body) = raw_http(
+                addr,
+                "POST",
+                "/mcp",
+                &[("Content-Type", "application/json")],
+                &payload,
+            );
+            assert_eq!(status, 200);
+            assert_eq!(hdrs.get("cache-control").map(String::as_str), Some("no-store"));
+            assert!(hdrs.contains_key("mcp-session-id"));
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["protocolVersion"], *ver);
+            assert_eq!(parsed["result"]["serverInfo"]["name"], "spacewin");
+        }
+
+        // 2. notifications/initialized -> 202 Accepted
+        let (status, _, _) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert_eq!(status, 202);
+
+        // 3. ping, tools/list (10 tools + annotations), tools/call (structuredContent)
+        let (status, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        );
+        assert_eq!(status, 200);
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["result"].is_object());
+
+        let (status, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        );
+        assert_eq!(status, 200);
+        let tools = serde_json::from_str::<Value>(&body).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(tools.len(), 10);
+        assert_eq!(tools[0]["name"], "spacewin_status");
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[0]["annotations"]["destructiveHint"], false);
+
+        let (status, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spacewin_status","arguments":{}}}"#,
+        );
+        assert_eq!(status, 200);
+        let call_val: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(call_val["result"]["isError"], false);
+        assert_eq!(call_val["result"]["structuredContent"]["layout"], "dwindle");
+
+        // 4. resources/list (4) + resources/read (config redacted)
+        let (_, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["result"]["resources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        let (_, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"spacewin://config"}}"#,
+        );
+        assert!(body.contains("***REDACTED***"));
+
+        // 5. prompts/list (3) + prompts/get
+        let (_, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":7,"method":"prompts/list"}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["result"]["prompts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let (_, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Content-Type", "application/json")],
+            r#"{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"organize-coding-workspace","arguments":{"layout":"columns"}}}"#,
+        );
+        assert!(body.contains("columns"));
+
+        // 6. GET /mcp, DELETE /mcp, OpenAPI 3.1, agent.json, REST API v1, SSE
+        assert_eq!(raw_http(addr, "GET", "/mcp", &[], "").0, 200);
+        assert_eq!(raw_http(addr, "DELETE", "/mcp", &[], "").0, 204);
+
+        let (st, _, openapi_body) = raw_http(addr, "GET", "/openapi.json", &[], "");
+        assert_eq!(st, 200);
+        let openapi: Value = serde_json::from_str(&openapi_body).unwrap();
+        assert_eq!(openapi["openapi"], "3.1.0");
+        assert!(openapi["paths"]["/mcp"].is_object());
+        assert!(openapi["paths"]["/api/v1/tool/spacewin_status"].is_object());
+
+        let (st, _, manifest_body) = raw_http(addr, "GET", "/.well-known/agent.json", &[], "");
+        assert_eq!(st, 200);
+        let manifest: Value = serde_json::from_str(&manifest_body).unwrap();
+        assert_eq!(manifest["name"], "spacewin");
+        assert_eq!(manifest["mcp_enabled"], true);
+
+        assert_eq!(raw_http(addr, "GET", "/api/v1/status", &[], "").0, 200);
+        assert_eq!(raw_http(addr, "GET", "/api/v1/windows", &[], "").0, 200);
+        assert_eq!(raw_http(addr, "GET", "/api/v1/displays", &[], "").0, 200);
+        assert_eq!(raw_http(addr, "GET", "/api/v1/config", &[], "").0, 200);
+        assert_eq!(
+            raw_http(addr, "POST", "/api/v1/tool/spacewin_status", &[], "{}").0,
+            200
+        );
+
+        let (st, hdrs, sse_body) = raw_http(addr, "GET", "/api/v1/events?once=1", &[], "");
+        assert_eq!(st, 200);
+        assert!(hdrs["content-type"].starts_with("text/event-stream"));
+        assert!(sse_body.contains("event: status"));
+
+        shutdown.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn csrf_origin_rejected_and_bearer_auth_and_kill_switch_enforced() {
+        let backend = Arc::new(MockBackend::new(true, "secret-token-42"));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", Arc::clone(&backend), Arc::clone(&shutdown))
+            .expect("spawn server");
+
+        // 1. Browser Origin header MUST be rejected with 403 even with valid Bearer token
+        let (status, hdrs, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Origin", "https://evil.example"),
+                ("Authorization", "Bearer secret-token-42"),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(status, 403);
+        assert_eq!(hdrs.get("cache-control").map(String::as_str), Some("no-store"));
+        assert!(body.contains("browser_origin_forbidden"));
+
+        // 2. Missing Bearer token -> 401
+        let (status, hdrs, _) = raw_http(addr, "GET", "/api/v1/status", &[], "");
+        assert_eq!(status, 401);
+        assert!(hdrs.contains_key("www-authenticate"));
+
+        // 3. Wrong Bearer token -> 401
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/v1/status",
+            &[("Authorization", "Bearer wrong-token")],
+            "",
+        );
+        assert_eq!(status, 401);
+
+        // 4. Correct Bearer token -> 200
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/v1/status",
+            &[("Authorization", "Bearer secret-token-42")],
+            "",
+        );
+        assert_eq!(status, 200);
+
+        // 5. Master kill switch -> 503 on /mcp & /api/v1/*, while discovery remains 200 on loopback
+        backend.guardrails.lock().unwrap().mcp_enabled = false;
+        let (status, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &[("Authorization", "Bearer secret-token-42")],
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(status, 503);
+        assert!(body.contains("agent_mcp_disabled"));
+
+        let (status, _, manifest) = raw_http(addr, "GET", "/.well-known/agent.json", &[], "");
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&manifest).unwrap()["mcp_enabled"],
+            false
+        );
+
+        shutdown.store(true, Ordering::Release);
+    }
+}
