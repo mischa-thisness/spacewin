@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="SpaceWin — RUST TILING WINDOW REFRAMER" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # SpaceWin (v0.3.0)
 
 [![CI](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml)
@@ -11,13 +17,15 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust �
 
 [Highlights](#highlights) · [What Your AI Agent Can Do](#what-your-ai-agent-can-do-example-prompts) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Hotkeys](#default-hotkeys-alt-chords--spaceman-compatible) · [Configuration](#configuration) · [Security Model](#security-model) · [Documentation](#documentation)
 
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
 <p align="center">
-  <img src="docs/tray-flyout.png" alt="SpaceWin native Windows 11 dark tray flyout" width="360" />
+  <img src="docs/assets/showcase-desktop.png" alt="SpaceWin Visual Showcase" width="100%" />
 </p>
-<p align="center">
-  <img src="docs/action-hud.png" alt="SpaceWin transient Action HUD pill" width="290" /><br/>
-  <sub>Native dark tray control panel (<code>Ctrl+Alt+S</code>) and transient OLED-safe Action HUD pill</sub>
-</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -130,6 +138,16 @@ curl -N http://127.0.0.1:18439/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, Bearer token auth, and isolated self-testing (`python mcp/spacewin_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="SpaceWin Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
