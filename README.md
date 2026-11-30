@@ -308,6 +308,12 @@ See [SECURITY.md](SECURITY.md) for the complete security policy.
 
 ---
 
+## AI Authorship & Provenance
+
+SpaceWin — including its native Rust Win32 daemon, tray/HUD shell, Named Pipe IPC, embedded Rust MCP/REST/OpenAPI/SSE server, Python MCP bridge, test suite, and documentation — was generated and built by **Gemini 4 Neon (Extra High / XHigh reasoning effort)** in **Google Antigravity**, under the direction, testing, and architectural review of Mischa. Its tiling layout engine adapts the upstream MIT-licensed Dwindle/Columns core from [Spaceman](THIRD_PARTY_LICENSES.md).
+
+---
+
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — Streamable HTTP & stdio MCP setup, 10 tools, 4 resources, 3 prompts, REST/SSE examples, and safety guardrails.
