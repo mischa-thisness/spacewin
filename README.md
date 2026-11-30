@@ -1,6 +1,19 @@
 # SpaceWin
 
+[![CI](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/spacewin?style=flat&color=38bdf8)](https://github.com/mischa-thisness/spacewin/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4.svg)](#install)
+
 Lean native Windows 11 automatic window reframer written in Rust, powered by vendored MIT layout core modules from [`anomalyco/spaceman`](https://github.com/anomalyco/spaceman) (Dwindle & Columns split tree, per-monitor overrides, 4K/ultrawide single-window centering, learned min-size arbitration, and drag-drop geometry).
+
+<p align="center">
+  <img src="docs/tray-flyout.png" alt="SpaceWin native Windows 11 dark tray flyout" width="360" />
+</p>
+<p align="center">
+  <img src="docs/action-hud.png" alt="SpaceWin transient Action HUD pill" width="290" /><br/>
+  <sub>Native dark tray control panel (<code>Ctrl+Alt+S</code>) and transient OLED-safe Action HUD pill</sub>
+</p>
 
 ## Why SpaceWin?
 
@@ -13,13 +26,25 @@ Lean native Windows 11 automatic window reframer written in Rust, powered by ven
 - **0.0% Idle CPU & Multi-Monitor / Sleep Resilience:** Event-driven timer disarms completely when idle (0 wakeups/sec), persistent PID process cache, non-blocking cross-DPI settle passes, 1.4 s DisplayPort wake hysteresis + home-monitor auto-return, hardware-stable CCD `monitorDevicePath` tracking (survives virtual/streaming display hotplugs and GPU mode switches), live `config.toml` auto-reload, and crash-safe `session.json` tree/frame persistence.
 - **Per-Monitor & Per-App Control:** Respects each display's `MONITORINFO.rcWork` (taskbars and top bars), supports per-monitor `[[monitors]]` layout/gap/centering/ignore overrides, and supports `[[rules]]` float/tile/ignore and monitor-routing rules.
 
-## Install & Build from Source
+## Install
 
-### Requirements
-- Windows 11 (x64)
-- [Rust 1.85+](https://rustup.rs/) (MSVC toolchain)
+### Download Prebuilt Binary (Fastest)
 
-### Build & Run
+1. Download the latest `spacewin-v*-x86_64-pc-windows-msvc.zip` (~1 MB) from [**GitHub Releases**](https://github.com/mischa-thisness/spacewin/releases/latest) (SHA-256 checksums included).
+2. Extract `spacewin.exe` and `spacewin-daemon.exe` into the same folder (and optionally add that folder to your user `PATH`).
+3. Check for FancyZones / Snap Assist conflicts and launch:
+
+```powershell
+.\spacewin.exe check-conflicts   # Recommended: disable FancyZones or Win11 Snap Assist if active
+.\spacewin.exe --paused          # Start paused first (press Alt+Shift+P or click the tray icon to enable)
+```
+
+> **Note:** Prebuilt release binaries are currently unsigned, so Windows SmartScreen may prompt once on first run (`More info -> Run anyway`). Building locally from source below avoids SmartScreen entirely.
+
+### Build from Source
+
+**Requirements:** Windows 11 (x64) and [Rust 1.85+](https://rustup.rs/) (MSVC toolchain).
+
 ```powershell
 git clone https://github.com/mischa-thisness/spacewin.git
 cd spacewin
@@ -41,8 +66,6 @@ cargo build --release
 .\target\release\spacewin.exe inspect          # Read-only display & window audit
 .\target\release\spacewin.exe --paused         # Start daemon paused (toggle with Alt+Shift+P)
 ```
-
-Tip: add `publish\` (or wherever you place `spacewin.exe` + `spacewin-daemon.exe` together) to your user `PATH` so `spacewin` commands work from any terminal or launcher.
 
 ## Default Hotkeys (`Alt` Chords — Spaceman-Compatible)
 
@@ -113,6 +136,7 @@ spacewin                     # Launch background daemon + system tray icon
 spacewin --paused            # Launch daemon paused (toggle via Alt+Shift+P or tray)
 spacewin ui | show-ui | hide-ui
 spacewin status | pause | resume | retile | restore | promote | rotate | quit
+spacewin --help              # Show all CLI subcommands
 ```
 
 ## Credits & License
