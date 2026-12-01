@@ -5,7 +5,9 @@ spacewin_mcp.py — Universal Zero-Dependency Stdio & HTTP MCP Server for SpaceW
 Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
   1. Fast Path (Live Daemon HTTP): Proxies MCP JSON-RPC 2.0 to SpaceWin's embedded Streamable
      HTTP MCP endpoint at http://127.0.0.1:18439/mcp (override via SPACEWIN_MCP_URL /
-     SPACEWIN_MCP_PORT and optional SPACEWIN_MCP_TOKEN).
+     SPACEWIN_MCP_PORT). The Bearer token every HTTP request needs is SPACEWIN_MCP_TOKEN /
+     agent_remote_token when set, otherwise the per-user token file
+     ~/.local/state/spacewin/agent-token (override via SPACEWIN_MCP_TOKEN_FILE).
   2. Named Pipe Bridge (Windows): Bridges directly to \\\\.\\pipe\\SpaceWin_v1 if daemon is
      running without HTTP or on another port.
   3. Standalone Fallback (Offline / Headless): Reads & writes ~/.config/spacewin/config.toml
@@ -48,6 +50,7 @@ SERVER_VERSION = "0.3.0"
 DEFAULT_PORT = 18439
 DEFAULT_BIND_HOST = "127.0.0.1"
 PIPE_NAME = r"\\.\pipe\SpaceWin_v1"
+TOKEN_FILE_NAME = "agent-token"
 SUPPORTED_PROTOCOLS = (
     "2024-11-05",
     "2025-03-26",
@@ -342,6 +345,238 @@ def effective_token(cfg: Optional[Dict[str, Any]] = None) -> str:
     return str((c.get("settings") or {}).get("agent_remote_token", "") or "").strip()
 
 
+# ---------------------------------------------------------------------------
+# Per-User Local Bearer Token (shared with spacewin-daemon.exe / spacewin.exe)
+# ---------------------------------------------------------------------------
+#
+# Loopback is shared by every user, session and sandboxed process on the machine, so the HTTP
+# server authenticates loopback callers too. When no agent_remote_token / SPACEWIN_MCP_TOKEN is
+# configured, a random 256-bit token is generated on first use and stored in a file only the
+# current user can read (protected DACL + Medium mandatory label with no-read-up on Windows).
+
+
+def token_path() -> Path:
+    explicit = os.environ.get("SPACEWIN_MCP_TOKEN_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".local" / "state" / "spacewin" / TOKEN_FILE_NAME
+
+
+def _token_well_formed(token: str) -> bool:
+    return 32 <= len(token) <= 512 and token.isascii() and all(c.isalnum() or c in "-_.~" for c in token)
+
+
+def read_local_token(path: Optional[Path] = None) -> str:
+    """Return the stored per-user token, or "" when missing, unreadable or malformed."""
+    p = path or token_path()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            token = f.read(600).strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return token if _token_well_formed(token) else ""
+
+
+def _read_local_token_settled(path: Path) -> str:
+    """Read the token, giving a concurrent writer a moment to finish before judging the file."""
+    for attempt in range(4):
+        token = read_local_token(path)
+        if token or not path.exists():
+            return token
+        if attempt < 3:
+            time.sleep(0.025)
+    return ""
+
+
+def _current_user_sid() -> Optional[str]:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+            return None
+        try:
+            buf = ctypes.create_string_buffer(256)
+            needed = wintypes.DWORD(0)
+            if not advapi32.GetTokenInformation(token, 1, buf, len(buf), ctypes.byref(needed)):  # TokenUser
+                return None
+            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER.User.Sid
+            sid_str = ctypes.c_void_p()
+            if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)) or not sid_str.value:
+                return None
+            try:
+                return ctypes.wstring_at(sid_str.value)
+            finally:
+                kernel32.LocalFree(sid_str)
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:
+        return None
+
+
+def _private_file_sddl_candidates() -> List[str]:
+    """Security descriptors to try, strictest first (Windows only)."""
+    sid = _current_user_sid()
+    if not sid:
+        return []
+    dacl = f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)"
+    # Medium label, no-write-up + no-read-up + no-execute-up: Low-IL processes cannot read.
+    return [dacl + "S:(ML;;NWNRNX;;;ME)", dacl]
+
+
+def _win_create_private_file(path: Path, sddl: str, data: bytes) -> bool:
+    """CreateFileW(CREATE_NEW) with an explicit security descriptor. False = try a weaker one."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+        return False
+    try:
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        handle = kernel32.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(sa), 1, 0x80, None)  # GENERIC_WRITE, CREATE_NEW
+        err = ctypes.get_last_error()
+    finally:
+        kernel32.LocalFree(sd)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        if err in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            raise FileExistsError(str(path))
+        return False
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return True
+
+
+def _write_private_file(path: Path, data: bytes) -> None:
+    """Create `path` (must not exist: FileExistsError) readable only by the current user."""
+    if os.name == "nt":
+        for sddl in _private_file_sddl_candidates():
+            try:
+                if _win_create_private_file(path, sddl, data):
+                    return
+            except FileExistsError:
+                raise
+            except Exception:
+                break
+    # POSIX, or last resort on Windows: the file inherits the profile directory's ACL, which is
+    # still limited to the user, SYSTEM and Administrators.
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def load_or_create_local_token(path: Optional[Path] = None) -> str:
+    """Return the per-user token, generating and storing a random 256-bit one on first use.
+
+    Safe against concurrent first runs: the file is written under a temporary name and published
+    with a no-replace hard link, so every process ends up with the same token.
+    """
+    p = path or token_path()
+    token = _read_local_token_settled(p)
+    if token:
+        return token
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists() and not read_local_token(p):
+        try:
+            p.unlink()  # still malformed after settling: replace it
+        except FileNotFoundError:
+            pass
+    token = secrets.token_hex(32)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
+    _write_private_file(tmp, token.encode("ascii"))
+    try:
+        try:
+            os.link(tmp, p)
+            return token
+        except FileExistsError:
+            pass
+        except OSError:
+            # No hard-link support on this volume: create the final file directly.
+            try:
+                _write_private_file(p, token.encode("ascii"))
+                return token
+            except FileExistsError:
+                pass
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    existing = _read_local_token_settled(p)
+    if not existing:
+        raise OSError(f"{p} exists but does not hold a valid token")
+    return existing
+
+
+def auth_token(cfg: Optional[Dict[str, Any]] = None, *, create: bool = False) -> str:
+    """Token HTTP requests must carry: the configured one, else the per-user local token.
+
+    Returns "" when neither is available (the server then refuses every non-discovery request).
+    """
+    explicit = effective_token(cfg)
+    if explicit:
+        return explicit
+    if not create:
+        return read_local_token()
+    try:
+        return load_or_create_local_token()
+    except Exception as e:
+        sys.stderr.write(f"SpaceWin: per-user token file unavailable ({e}); set agent_remote_token or SPACEWIN_MCP_TOKEN\n")
+        return ""
+
+
 def effective_bind_host(cfg: Optional[Dict[str, Any]] = None) -> str:
     env_host = os.environ.get("SPACEWIN_MCP_HOST", "").strip()
     if env_host:
@@ -381,7 +616,7 @@ def proxy_to_daemon_http(
     if not base_url:
         p = port_override or effective_port()
         base_url = f"http://127.0.0.1:{p}"
-    token = effective_token()
+    token = auth_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -838,7 +1073,8 @@ def execute_standalone_tool(
                 "mcp_enabled": bool(settings.get("agent_mcp_enabled", True)),
                 "port": effective_port(cfg),
                 "bind_host": effective_bind_host(cfg),
-                "token_required": bool(effective_token(cfg)),
+                "token_required": True,
+                "remote_token_configured": bool(effective_token(cfg)),
                 "origin_csrf_protected": True,
             },
             "config_path": str(config_path()),
@@ -1351,7 +1587,13 @@ def build_agent_manifest(port: int, cfg: Dict[str, Any]) -> Dict[str, Any]:
             "browser_origin_rejected": True,
             "host_header_validated": True,
             "cache_control_no_store": True,
-            "bearer_token_required": bool(effective_token(cfg)),
+            "bearer_token_required": True,
+            "bearer_token_source": (
+                "agent_remote_token / SPACEWIN_MCP_TOKEN"
+                if effective_token(cfg)
+                else "per-user token file ~/.local/state/spacewin/agent-token (printed by `spacewin --mcp-config`)"
+            ),
+            "unauthenticated_loopback_routes": ["/.well-known/agent.json", "/openapi.json"],
             "secret_redaction": True,
             "zero_cloud": True,
         },
@@ -1395,6 +1637,16 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
             "license": {"name": "MIT"},
         },
         "servers": [{"url": f"http://127.0.0.1:{port}", "description": "Local SpaceWin server"}],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Required on every route except loopback GET /.well-known/agent.json and /openapi.json. The token is agent_remote_token / SPACEWIN_MCP_TOKEN when configured, otherwise the per-user token file ~/.local/state/spacewin/agent-token.",
+                }
+            }
+        },
+        "security": [{"bearerAuth": []}],
         "paths": paths,
     }
 
@@ -1579,21 +1831,27 @@ def make_http_server(
                 )
                 return False, {}
 
-            token = effective_token(cfg)
             is_loopback = _is_loopback_ip(self.client_address[0])
             is_discovery = route in (".well-known/agent.json", "openapi.json")
 
-            # 2. Loopback + constant-time Bearer token enforcement
-            if not token:
-                if not is_loopback:
-                    self._send_json(403, {"ok": False, "error": "remote_access_forbidden"})
-                    return False, cfg
-            elif not (is_discovery and is_loopback):
+            # 2. Constant-time Bearer token enforcement. Loopback is shared by every user,
+            #    session and sandboxed process on the machine, so loopback peers must
+            #    authenticate too; only the two read-only discovery documents are exempt.
+            if not is_loopback and not effective_token(cfg):
+                self._send_json(403, {"ok": False, "error": "remote_access_forbidden"})
+                return False, cfg
+            if not (is_discovery and is_loopback):
+                token = auth_token(cfg, create=True)
                 provided = _extract_bearer(self.headers.get("Authorization"))
-                if not provided or not hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8")):
+                # An empty expected token (no token could be established) refuses everything.
+                if not token or not provided or not hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8")):
                     self._send_json(
                         401,
-                        {"ok": False, "error": "unauthorized", "detail": "Valid Authorization: Bearer <token> required."},
+                        {
+                            "ok": False,
+                            "error": "unauthorized",
+                            "detail": "Valid Authorization: Bearer <token> required. Local clients use agent_remote_token / SPACEWIN_MCP_TOKEN when set, otherwise the per-user token file (~/.local/state/spacewin/agent-token).",
+                        },
                         extra={"WWW-Authenticate": 'Bearer realm="spacewin"'},
                     )
                     return False, cfg
@@ -1767,13 +2025,48 @@ def print_client_config(client: str) -> None:
     port = effective_port()
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
-    if c == "vscode":
-        out: Dict[str, Any] = {"servers": {"spacewin": {"type": "http", "url": url}}}
-    elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"spacewin": {"command": "python3", "args": [script_path]}}}
+    if c in ("claude", "stdio"):
+        # The stdio server reads the token itself; nothing to embed.
+        out: Dict[str, Any] = {"mcpServers": {"spacewin": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"spacewin": {"url": url}}}
+        # HTTP clients must authenticate on loopback too.
+        token = auth_token(create=True)
+        if not token:
+            sys.stderr.write("No Bearer token available: set agent_remote_token / SPACEWIN_MCP_TOKEN, or make the token file writable.\n")
+            sys.exit(1)
+        headers = {"Authorization": f"Bearer {token}"}
+        if c == "vscode":
+            out = {"servers": {"spacewin": {"type": "http", "url": url, "headers": headers}}}
+        else:
+            out = {"mcpServers": {"spacewin": {"url": url, "headers": headers}}}
     print(json.dumps(out, indent=2))
+
+
+def _kill_switch_reply(line: str) -> Optional[str]:
+    """JSON-RPC error line for a request received while agent_mcp_enabled = false.
+
+    With the kill switch off the daemon binds no HTTP socket, so the stdio server must refuse
+    here instead of falling back to the Named Pipe / config.toml path.
+    """
+
+    def _err(item: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(item, dict) or item.get("id") is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": item["id"],
+            "error": {"code": -32000, "message": "agent_mcp_disabled: set agent_mcp_enabled = true in ~/.config/spacewin/config.toml"},
+        }
+
+    try:
+        parsed = json.loads(line)
+    except Exception as e:
+        return json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
+    if isinstance(parsed, list):
+        replies = [r for r in (_err(i) for i in parsed) if r is not None]
+        return json.dumps(replies) if replies else None
+    reply = _err(parsed)
+    return json.dumps(reply) if reply is not None else None
 
 
 def serve_stdio() -> int:
@@ -1788,6 +2081,12 @@ def serve_stdio() -> int:
                 continue
             sys.stdout.write(body.strip() + "\n")
             sys.stdout.flush()
+            continue
+        if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
+            refused = _kill_switch_reply(line)
+            if refused is not None:
+                sys.stdout.write(refused + "\n")
+                sys.stdout.flush()
             continue
         try:
             req = json.loads(line)
@@ -1830,6 +2129,7 @@ def run_self_test() -> int:
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
     orig_tok = os.environ.get("SPACEWIN_MCP_TOKEN")
     orig_dis = os.environ.get("SPACEWIN_DISABLE_PROXY")
+    orig_tok_file = os.environ.get("SPACEWIN_MCP_TOKEN_FILE")
 
     try:
         with tempfile.TemporaryDirectory(prefix="spacewin-mcp-selftest-") as tmpdir:
@@ -1837,6 +2137,8 @@ def run_self_test() -> int:
             os.environ["SPACEWIN_CONFIG"] = str(tmp_cfg)
             os.environ["SPACEWIN_DISABLE_PROXY"] = "1"
             os.environ.pop("SPACEWIN_MCP_TOKEN", None)
+            tmp_token = Path(tmpdir) / "state" / TOKEN_FILE_NAME
+            os.environ["SPACEWIN_MCP_TOKEN_FILE"] = str(tmp_token)
 
             # Seed isolated config with a test secret to verify redaction
             seed = load_config(tmp_cfg)
@@ -1963,6 +2265,71 @@ def run_self_test() -> int:
                 )
                 assert st == 200 and "mcp-session-id" in hdrs and json.loads(body)["result"]["structuredContent"]["ok"] is True
 
+                # Default install (no agent_remote_token): loopback still needs the per-user token.
+                seed_local = load_config(tmp_cfg)
+                seed_local["settings"]["agent_remote_token"] = ""
+                save_config(seed_local, tmp_cfg)
+                assert not tmp_token.exists() and read_local_token() == ""
+                for method, path, payload in (
+                    ("GET", "/api/v1/status", None),
+                    ("GET", "/api/v1/windows", None),
+                    ("GET", "/api/v1/config", None),
+                    ("GET", "/api/v1/events?once=1", None),
+                    ("GET", "/mcp", None),
+                    ("POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'),
+                    ("POST", "/api/v1/tool/spacewin_status", b"{}"),
+                    ("DELETE", "/mcp", None),
+                ):
+                    st, hdrs, _ = _http_call(port, method, path, body=payload)
+                    assert st == 401 and "www-authenticate" in hdrs, f"unauthenticated {method} {path} -> {st}"
+                local_tok = read_local_token()
+                assert len(local_tok) == 64 and all(ch in "0123456789abcdef" for ch in local_tok), "token file not generated"
+                assert load_or_create_local_token() == local_tok and auth_token() == local_tok
+                assert [p.name for p in tmp_token.parent.iterdir()] == [TOKEN_FILE_NAME], "temporary token file left behind"
+                assert _http_call(port, "GET", "/api/v1/status", headers=auth)[0] == 401, "stale configured token accepted"
+                assert _http_call(port, "GET", "/api/v1/status", headers={"Authorization": "Bearer " + "0" * 64})[0] == 401
+                local_auth = {"Authorization": f"Bearer {local_tok}"}
+                st, _, body = _http_call(port, "GET", "/api/v1/status", headers=local_auth)
+                assert st == 200 and json.loads(body)["agent_guardrails"]["token_required"] is True
+                st, _, body = _http_call(port, "POST", "/api/v1/tool/spacewin_status", headers=local_auth, body=b"{}")
+                assert st == 200
+                st, _, body = _http_call(port, "GET", "/api/v1/config", headers=local_auth)
+                assert st == 200 and local_tok not in body
+                st, _, body = _http_call(port, "GET", "/.well-known/agent.json")
+                assert st == 200 and json.loads(body)["security"]["bearer_token_required"] is True and local_tok not in body
+                st, _, body = _http_call(port, "GET", "/openapi.json")
+                assert st == 200 and json.loads(body)["security"] == [{"bearerAuth": []}]
+
+                # A malformed token file is never accepted as a credential and gets replaced.
+                tmp_token.write_text("short", encoding="utf-8")
+                assert read_local_token() == ""
+                assert _http_call(port, "GET", "/api/v1/status", headers={"Authorization": "Bearer short"})[0] == 401
+                rotated = read_local_token()
+                assert len(rotated) == 64 and rotated != local_tok
+                if os.name == "nt":
+                    sddl = _private_file_sddl_candidates()
+                    assert sddl and sddl[0].startswith("D:P(A;;FA;;;S-1-") and sddl[0].endswith("S:(ML;;NWNRNX;;;ME)")
+
+                # --print-config embeds the header for HTTP clients and nothing for stdio clients.
+                import contextlib
+                import io
+
+                for client in ("http", "cursor", "vscode"):
+                    out_buf = io.StringIO()
+                    with contextlib.redirect_stdout(out_buf):
+                        print_client_config(client)
+                    printed = json.loads(out_buf.getvalue())
+                    entry = (printed.get("mcpServers") or printed.get("servers"))["spacewin"]
+                    assert entry["headers"] == {"Authorization": f"Bearer {rotated}"}, client
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    print_client_config("claude")
+                assert rotated not in out_buf.getvalue() and "headers" not in out_buf.getvalue()
+
+                seed_back = load_config(tmp_cfg)
+                seed_back["settings"]["agent_remote_token"] = "isolated-selftest-secret"
+                save_config(seed_back, tmp_cfg)
+
                 # Master kill switch -> 503
                 seed_off = load_config(tmp_cfg)
                 seed_off["settings"]["agent_mcp_enabled"] = False
@@ -1970,7 +2337,11 @@ def run_self_test() -> int:
                 st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
                 assert st == 503 and "agent_mcp_disabled" in body
                 assert _http_call(port, "GET", "/.well-known/agent.json")[0] == 200
-                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + Bearer 401/200 + Kill Switch 503")
+                # ... and the stdio server refuses instead of falling back to the pipe / config path.
+                refused = json.loads(_kill_switch_reply('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"spacewin_status"}}'))
+                assert refused["id"] == 7 and refused["error"]["code"] == -32000 and "agent_mcp_disabled" in refused["error"]["message"]
+                assert _kill_switch_reply('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + Kill Switch 503")
             finally:
                 server.shutdown()
                 server.server_close()
@@ -1988,6 +2359,10 @@ def run_self_test() -> int:
             os.environ.pop("SPACEWIN_DISABLE_PROXY", None)
         else:
             os.environ["SPACEWIN_DISABLE_PROXY"] = orig_dis
+        if orig_tok_file is None:
+            os.environ.pop("SPACEWIN_MCP_TOKEN_FILE", None)
+        else:
+            os.environ["SPACEWIN_MCP_TOKEN_FILE"] = orig_tok_file
 
     print("ALL SPACEWIN MCP SELF-TESTS PASSED.")
     return 0
@@ -2013,13 +2388,19 @@ def main() -> None:
         sys.exit(run_self_test())
     if args.http:
         cfg = load_config()
+        if not bool((cfg.get("settings") or {}).get("agent_mcp_enabled", True)):
+            sys.stderr.write("agent_mcp_enabled = false: refusing to start the HTTP server (no socket bound).\n")
+            sys.exit(1)
         host = args.host or effective_bind_host(cfg)
         port = args.port or effective_port(cfg)
         if not _is_loopback_ip(host) and not effective_token(cfg):
             sys.stderr.write("Refusing non-loopback bind without agent_remote_token/SPACEWIN_MCP_TOKEN; using 127.0.0.1\n")
             host = DEFAULT_BIND_HOST
+        token_source = "agent_remote_token / SPACEWIN_MCP_TOKEN" if effective_token(cfg) else f"token file {token_path()}"
+        if not auth_token(cfg, create=True):
+            token_source = "no token available: requests are refused"
         server = make_http_server(host, port)
-        sys.stderr.write(f"SpaceWin MCP HTTP server listening on http://{host}:{port}/mcp\n")
+        sys.stderr.write(f"SpaceWin MCP HTTP server listening on http://{host}:{port}/mcp (Bearer token required: {token_source})\n")
         sys.stderr.flush()
         try:
             server.serve_forever()

@@ -19,11 +19,17 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
    - Every HTTP route rejects any request containing a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`), and any request containing the browser-only `Sec-Fetch-Site:` header (`browser_request_forbidden`).
    - Remote clients must therefore address the server by IP literal or by the exact `agent_bind_host` name; other DNS aliases of the machine are refused.
    - All HTTP responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-3. **Constant-Time Bearer Authentication & Secret Redaction:**
-   - When `agent_remote_token` or `SPACEWIN_MCP_TOKEN` is set, operational routes require `Authorization: Bearer <token>` verified via constant-time comparison (`constant_time_eq` in Rust, `hmac.compare_digest` in Python).
+3. **Bearer Authentication on Every Route (Loopback Included) & Secret Redaction:**
+   - Loopback is shared by every account, session, service and sandboxed process on the machine, so a loopback peer is not trusted by itself. Every route except loopback `GET /.well-known/agent.json` and `GET /openapi.json` requires `Authorization: Bearer <token>`, verified via constant-time comparison (`constant_time_eq` in Rust, `hmac.compare_digest` in Python). Missing or wrong tokens get `401 unauthorized`.
+   - The expected token is `SPACEWIN_MCP_TOKEN` or `agent_remote_token` when set. Otherwise a random 256-bit token is generated on first run (system CSPRNG) and stored in `%USERPROFILE%\.local\state\spacewin\agent-token` (override: `SPACEWIN_MCP_TOKEN_FILE`). The file is created with a protected DACL (current user, SYSTEM, Administrators) and a Medium mandatory label with no-read-up, so other accounts and Low-integrity processes cannot read it while your own MCP clients can, even when the daemon runs elevated. A malformed token file is never accepted as a credential; it is replaced.
+   - `spacewin --mcp`, `spacewin --mcp-config`, and `mcp/spacewin_mcp.py` read the same token. The `--mcp-config` / `--print-config` output for HTTP clients contains the token: treat it as a secret. To rotate, delete the token file and run `spacewin reload` (or restart the daemon), then regenerate client configs.
+   - Only an explicitly configured token unlocks a non-loopback bind or a non-loopback peer; the auto-generated token never does.
+   - If no token can be established (no configured token and the token file cannot be created), the server refuses every non-discovery request rather than falling open.
+   - Not covered: processes running as you at Medium integrity or higher can read the token file, as they can read `config.toml`. The token separates you from other accounts, services, and Low-integrity sandboxes, not from your own programs.
    - `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically redact `agent_remote_token` as `"***REDACTED***"`.
 4. **Master Kill Switch (`agent_mcp_enabled`):**
-   - Setting `agent_mcp_enabled = false` in `~/.config/spacewin/config.toml` immediately returns `503 Service Unavailable` for `/mcp` and `/api/v1/*` without requiring a restart.
+   - Setting `agent_mcp_enabled = false` in `~/.config/spacewin/config.toml` closes the daemon's HTTP listening socket without requiring a restart (nothing is bound at startup either), and setting it back to `true` reopens it. While it is off, the discovery documents are not served and the stdio MCP servers (`spacewin --mcp`, `mcp/spacewin_mcp.py`) answer every request with a JSON-RPC `agent_mcp_disabled` error.
+   - `mcp/spacewin_mcp.py --http` refuses to start while the switch is off, and answers `503 Service Unavailable` on `/mcp` and `/api/v1/*` if it is turned off while running.
 5. **Local Named Pipe Isolation (`\\.\pipe\SpaceWin_v1`):**
    - Created with `PIPE_REJECT_REMOTE_CLIENTS`, blocking SMB/network pipe access.
 6. **Documented Win32 APIs Only:**

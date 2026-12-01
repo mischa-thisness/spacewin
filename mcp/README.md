@@ -15,28 +15,32 @@ SpaceWin ships as a **first-class, AI-agent-native Windows 11 window reframer** 
 
 ### Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies)
 
-Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**. Every HTTP request must carry `Authorization: Bearer <token>`, loopback included; `spacewin.exe --mcp-config http` prints this block with your token filled in:
 ```json
 {
   "mcpServers": {
     "spacewin": {
-      "url": "http://127.0.0.1:18439/mcp"
+      "url": "http://127.0.0.1:18439/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
 
-**VS Code (`.vscode/mcp.json`):**
+**VS Code (`.vscode/mcp.json`, printed by `spacewin.exe --mcp-config vscode`):**
 ```json
 {
   "servers": {
     "spacewin": {
       "type": "http",
-      "url": "http://127.0.0.1:18439/mcp"
+      "url": "http://127.0.0.1:18439/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
+
+The token is `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set, otherwise the auto-generated per-user token in `%USERPROFILE%\.local\state\spacewin\agent-token`. Clients set up before this requirement existed get `401 unauthorized` until their config carries the header; the stdio servers below read the token themselves and need no change.
 
 ### Option B — Stdio MCP (Claude Desktop / Offline Config Fallback)
 
@@ -69,6 +73,7 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 spacewin.exe --mcp-config http          # http | stdio | claude | cursor | antigravity | codex | vscode
 python mcp/spacewin_mcp.py --print-config vscode
 ```
+The `http`, `cursor`, `antigravity`, `codex` and `vscode` variants embed your Bearer token (generating the per-user token file if needed), so do not paste their output into shared places. The `stdio` and `claude` variants contain no secret.
 
 ---
 
@@ -111,23 +116,28 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06
 All read endpoints and tool actions are also accessible over standard HTTP on `http://127.0.0.1:18439`:
 
 ```bash
-# Discovery & OpenAPI 3.1
+# Discovery & OpenAPI 3.1 (the only routes served to loopback without a token)
 curl -s http://127.0.0.1:18439/.well-known/agent.json
 curl -s http://127.0.0.1:18439/openapi.json
 
+# Everything else needs the Bearer token
+TOKEN=$(cat ~/.local/state/spacewin/agent-token)   # PowerShell: $TOKEN = Get-Content "$env:USERPROFILE\.local\state\spacewin\agent-token"
+AUTH="Authorization: Bearer $TOKEN"
+
 # Read live status, windows, displays, and redacted config
-curl -s http://127.0.0.1:18439/api/v1/status
-curl -s "http://127.0.0.1:18439/api/v1/windows?state=tiled"
-curl -s http://127.0.0.1:18439/api/v1/displays
-curl -s http://127.0.0.1:18439/api/v1/config
+curl -s -H "$AUTH" http://127.0.0.1:18439/api/v1/status
+curl -s -H "$AUTH" "http://127.0.0.1:18439/api/v1/windows?state=tiled"
+curl -s -H "$AUTH" http://127.0.0.1:18439/api/v1/displays
+curl -s -H "$AUTH" http://127.0.0.1:18439/api/v1/config
 
 # Invoke any MCP tool over REST
 curl -s -X POST http://127.0.0.1:18439/api/v1/tool/spacewin_layout_mode \
+  -H "$AUTH" \
   -H "Content-Type: application/json" \
   -d '{"mode":"columns","inner_gap":8,"outer_gap":8}'
 
 # Subscribe to real-time SSE state updates (or add ?once=1 for a single frame)
-curl -N http://127.0.0.1:18439/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 ```
 
 ---
@@ -136,19 +146,21 @@ curl -N http://127.0.0.1:18439/api/v1/events
 
 | Setting / Env Var | Default | Description |
 |---|---|---|
-| `agent_mcp_enabled` | `true` | Master kill switch — setting `false` immediately disables `/mcp` and `/api/v1/*` (`503`) |
+| `agent_mcp_enabled` | `true` | Master kill switch — setting `false` closes the daemon's HTTP listening socket (no restart needed) and makes the stdio servers refuse requests; a running `spacewin_mcp.py --http` answers `503` and will not start while it is off |
 | `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port |
 | `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` is set |
-| `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Optional constant-time `Authorization: Bearer <token>` secret |
+| `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Your own constant-time `Authorization: Bearer <token>` secret. When empty, the per-user token file is used instead; a Bearer token is required either way, loopback included |
+| `SPACEWIN_MCP_TOKEN_FILE` | `%USERPROFILE%\.local\state\spacewin\agent-token` | Location of the auto-generated per-user token (random 256-bit, user-only ACL, created on first run) |
 
 - **Browser CSRF / DNS-Rebinding Protection:** The `Host` header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP literal, or the configured `agent_bind_host` (otherwise `403 host_not_allowed`). Any request carrying a browser `Origin:` or `Sec-Fetch-Site:` header is rejected with `403 browser_origin_forbidden` / `browser_request_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Authenticated Loopback:** Every route except loopback `GET /.well-known/agent.json` and `GET /openapi.json` answers `401 unauthorized` without the right Bearer token, so other accounts, services and Low-integrity sandboxed processes on the same machine cannot read window titles or drive tools. The daemon, `spacewin.exe --mcp`, and `spacewin_mcp.py` (stdio proxy and `--http` server) all share the same token source.
 - **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
 
 ---
 
 ## Isolated Self-Test
 
-Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, `Host` allowlist `403`, Bearer `401`/`200`, and kill switch `503` without touching your real `config.toml` or live desktop:
+Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, `Host` allowlist `403`, default loopback Bearer `401`/`200` with an isolated token file, and kill switch `503` without touching your real `config.toml` or live desktop:
 
 ```powershell
 python mcp/spacewin_mcp.py --self-test

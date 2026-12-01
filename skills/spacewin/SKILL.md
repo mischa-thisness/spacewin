@@ -10,11 +10,11 @@ Use this skill whenever the user wants to inspect, arrange, focus, swap, resize,
 ## Preferred Control Ladder
 
 1. **MCP First (Fastest & Richest):**
-   - Connect via embedded Streamable HTTP at `http://127.0.0.1:18439/mcp` (running inside `spacewin-daemon.exe`), OR stdio via `spacewin.exe --mcp` / `python mcp/spacewin_mcp.py`.
+   - Connect via embedded Streamable HTTP at `http://127.0.0.1:18439/mcp` (running inside `spacewin-daemon.exe`; every HTTP request needs the `Authorization: Bearer <token>` header that `spacewin.exe --mcp-config http` prints), OR stdio via `spacewin.exe --mcp` / `python mcp/spacewin_mcp.py`.
    - Call `spacewin_status` and `spacewin_list_windows` (or read `spacewin://status` / `spacewin://windows`) first before mutating layouts.
 2. **Local REST API / SSE (Non-MCP Agents):**
    - Inspect live OpenAPI 3.1 schema at `GET http://127.0.0.1:18439/openapi.json` and manifest at `GET http://127.0.0.1:18439/.well-known/agent.json`.
-   - Read state via `GET /api/v1/status`, `/api/v1/windows`, `/api/v1/displays`, `/api/v1/config`; stream updates via `GET /api/v1/events`; execute actions via `POST /api/v1/tool/<tool_name>`.
+   - Read state via `GET /api/v1/status`, `/api/v1/windows`, `/api/v1/displays`, `/api/v1/config`; stream updates via `GET /api/v1/events`; execute actions via `POST /api/v1/tool/<tool_name>`. All `/api/v1/*` routes require the same Bearer token (`agent_remote_token` / `SPACEWIN_MCP_TOKEN`, else the per-user file `~/.local/state/spacewin/agent-token`).
 3. **CLI Fallback:**
    - `spacewin inspect --json`, `spacewin status`, `spacewin windows`, `spacewin displays`, `spacewin tree`, `spacewin layout dwindle|columns`, `spacewin pause|resume|retile|restore|promote|rotate|balance`.
 

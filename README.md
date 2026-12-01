@@ -36,7 +36,7 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust �
   - **Universal Stdio MCP:** Native zero-Python `spacewin.exe --mcp` on Windows + zero-dependency Python 3.9+ stdlib server (`mcp/spacewin_mcp.py`, supporting stdio, `--http`, `--print-config`, and isolated `--self-test`, with Named Pipe & offline `config.toml` fallback).
   - **10 Full Read & Write Tools + 4 Live Resources + 3 Built-In Prompts:** Inspect live displays, windows, and Dwindle/Columns split trees; focus, swap, rotate, promote, float, resize ratios, route across monitors, switch layout modes/gaps, force reframes, pause/resume, and edit `[[rules]]` or `config.toml` live.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time state stream, plus repo-root [llms.txt](llms.txt) and portable [skills/spacewin/SKILL.md](skills/spacewin/SKILL.md).
-  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) by default, `Host` header allowlist plus browser `Origin:` / `Sec-Fetch-Site` rejection against CSRF and DNS rebinding (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token` / `SPACEWIN_MCP_TOKEN`), master kill switch (`agent_mcp_enabled` -> `503`), and automatic secret redaction.
+  - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) by default, `Host` header allowlist plus browser `Origin:` / `Sec-Fetch-Site` rejection against CSRF and DNS rebinding (`403`), `Cache-Control: no-store`, a constant-time Bearer token required on every route, loopback included (auto-generated per-user token file, or your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN`), master kill switch (`agent_mcp_enabled = false` closes the listening socket), and automatic secret redaction.
 - **Automatic Reframing (unlike manual FancyZones):** New windows automatically split along the focused tile's longer side (`Dwindle`) or join as siblings (`Columns`), and closing, minimizing, or floating any window immediately reflows and re-orients survivors.
 - **Zero Custom Virtual Workspaces = Zero Cloaking Bugs:** Built on 100% documented public Win32 + DWM + CCD APIs (`SetWinEventHook`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `BeginDeferWindowPos`, `QueryDisplayConfig`, `RegisterHotKey`). No undocumented COM cloaking, no `SW_HIDE` ghost windows, and no `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks.
 - **Mouse + Keyboard Hybrid UX:**
@@ -67,27 +67,32 @@ Whenever `spacewin-daemon.exe` is running, your Windows 11 desktop layout engine
 ### 1-Step MCP Connection
 
 **Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
-Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents. Every HTTP request needs an `Authorization: Bearer <token>` header, loopback included; run `spacewin.exe --mcp-config http` to print this block with your token filled in:
 ```json
 {
   "mcpServers": {
     "spacewin": {
-      "url": "http://127.0.0.1:18439/mcp"
+      "url": "http://127.0.0.1:18439/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`):
+For **VS Code** (`.vscode/mcp.json`, printed by `spacewin.exe --mcp-config vscode`):
 ```json
 {
   "servers": {
     "spacewin": {
       "type": "http",
-      "url": "http://127.0.0.1:18439/mcp"
+      "url": "http://127.0.0.1:18439/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
 ```
+The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; otherwise SpaceWin generates a random 256-bit token on first run and stores it in `%USERPROFILE%\.local\state\spacewin\agent-token`, readable only by your account. The stdio servers in Option B read it automatically, so they need no header.
+
+> **Upgrading from an earlier 0.3.0 build:** HTTP clients configured with only a `url` now get `401 unauthorized`. Re-run `spacewin.exe --mcp-config <client>` and paste the new block (or add the `headers` entry by hand). Stdio clients keep working unchanged.
 
 **Option B — Stdio MCP (Claude Desktop / Zero-Python Native / Offline Config Fallback):**
 - **Windows native (zero Python):**
@@ -98,7 +103,7 @@ For **VS Code** (`.vscode/mcp.json`):
   ```json
   { "mcpServers": { "spacewin": { "command": "python", "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"] } } }
   ```
-- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`.
+- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`. The HTTP variants embed your Bearer token, so treat their output as a secret.
 
 ### MCP Tools, Resources & Prompts
 
@@ -125,16 +130,20 @@ All tools and live state snapshots are also exposed as standard JSON HTTP endpoi
 - **Tool Control (`POST`):** `POST /api/v1/tool/<tool_name>` (e.g., `/api/v1/tool/spacewin_layout_mode`, `/api/v1/tool/spacewin_reframe`).
 
 ```bash
+# Every route except the two discovery documents needs the Bearer token
+TOKEN=$(cat ~/.local/state/spacewin/agent-token)   # PowerShell: $TOKEN = Get-Content "$env:USERPROFILE\.local\state\spacewin\agent-token"
+
 # Inspect live daemon & monitor state
-curl -s http://127.0.0.1:18439/api/v1/status
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18439/api/v1/status
 
 # Switch to Columns with 8px inner/outer gaps
 curl -s -X POST http://127.0.0.1:18439/api/v1/tool/spacewin_layout_mode \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"mode":"columns","inner_gap":8,"outer_gap":8}'
 
 # Subscribe to real-time layout & state updates (SSE)
-curl -N http://127.0.0.1:18439/api/v1/events
+curl -N -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18439/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, Bearer token auth, and isolated self-testing (`python mcp/spacewin_mcp.py --self-test`).
@@ -159,6 +168,7 @@ spacewin/
 │   ├── main.rs                    # spacewin.exe CLI, Named Pipe client & native --mcp stdio runner
 │   ├── bin/spacewin-daemon.rs     # spacewin-daemon.exe GUI tray daemon host
 │   ├── agent_server.rs            # Embedded zero-dep Streamable HTTP MCP, REST v1, OpenAPI 3.1 & SSE
+│   ├── agent_token.rs             # Per-user Bearer token file (random 256-bit, user-only ACL)
 │   ├── daemon.rs                  # 0%-idle Win32 message loop, tray, HUD, hotkeys & agent dispatch
 │   ├── engine.rs                  # Auto-reframing engine, drag-drop, min-size learning & MCP tools
 │   ├── config.rs                  # TOML config, per-monitor overrides, rules & secret redaction
@@ -269,7 +279,7 @@ show_hud = true
 agent_mcp_enabled = true
 agent_mcp_port = 18439
 agent_bind_host = "127.0.0.1"
-# agent_remote_token = ""      # Optional Bearer token (or set SPACEWIN_MCP_TOKEN)
+# agent_remote_token = ""      # Your own Bearer token (or set SPACEWIN_MCP_TOKEN); unset = auto-generated per-user token file
 
 [settings.gaps]
 inner = 0
@@ -299,12 +309,13 @@ outer = 0
 - **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log` (bounded 2 MiB rotating)
 - **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1`
 - **Embedded HTTP MCP / REST / SSE:** `http://127.0.0.1:18439` (override via `SPACEWIN_MCP_PORT`, `SPACEWIN_MCP_TOKEN`, `SPACEWIN_MCP_HOST`)
+- **HTTP Bearer Token:** `%USERPROFILE%\.local\state\spacewin\agent-token` (auto-generated, user-only ACL; override via `SPACEWIN_MCP_TOKEN_FILE`; not used when `agent_remote_token` / `SPACEWIN_MCP_TOKEN` is set)
 
 ```powershell
 spacewin inspect [--json]    # Read-only display (CCD) & window classifier audit
 spacewin check-conflicts     # Check FancyZones / Snap Assist conflicts
 spacewin --mcp               # Run native zero-Python stdio MCP server
-spacewin --mcp-config http   # Print MCP client JSON (http|stdio|claude|cursor|antigravity|codex|vscode)
+spacewin --mcp-config http   # Print MCP client JSON incl. Bearer header (http|stdio|claude|cursor|antigravity|codex|vscode)
 spacewin                     # Launch background daemon + tray + embedded MCP (:18439)
 spacewin --paused            # Launch daemon paused (toggle via Alt+Shift+P or tray)
 spacewin status | windows | displays | tree
@@ -319,8 +330,9 @@ spacewin --help              # Show all CLI subcommands
 
 - **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or authenticated private LAN/Tailscale if you opt in).
 - **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
+- **Authenticated Loopback:** Loopback is shared by every account, session and sandboxed process on the machine, so every route except `GET /.well-known/agent.json` and `GET /openapi.json` requires `Authorization: Bearer <token>`. Without a configured token, SpaceWin generates a random 256-bit per-user token in `%USERPROFILE%\.local\state\spacewin\agent-token` (protected ACL: your account, SYSTEM and Administrators; Medium integrity label with no-read-up). Delete the file and run `spacewin reload` to rotate it.
 - **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint requires the `Host` header to name the listener itself (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP, or the configured `agent_bind_host`; otherwise `403 host_not_allowed`), rejects requests carrying a browser `Origin:` or `Sec-Fetch-Site:` header (`403 browser_origin_forbidden` / `browser_request_forbidden`), and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Constant-Time Auth, Kill Switch & Secret Redaction:** Optional Bearer tokens are verified in constant time, `agent_mcp_enabled = false` immediately disables `/mcp` and `/api/v1/*` (`503`), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.
+- **Constant-Time Auth, Kill Switch & Secret Redaction:** Bearer tokens are verified in constant time, `agent_mcp_enabled = false` closes the HTTP listening socket entirely (no restart needed, and the stdio MCP servers refuse requests too), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.
 
 See [SECURITY.md](SECURITY.md) for the complete security policy.
 

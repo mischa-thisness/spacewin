@@ -7,6 +7,11 @@
 //! - `GET /api/v1/{status,windows,displays,config,events}` — Local REST API v1 + real-time SSE
 //! - `POST /api/v1/tool/<name>` — Direct REST invocation of any of the 10 MCP tools
 //!
+//! Every route except loopback `GET /.well-known/agent.json` and `GET /openapi.json` requires
+//! `Authorization: Bearer <token>`: the configured `agent_remote_token` / `SPACEWIN_MCP_TOKEN`, or
+//! the per-user token file from [`crate::agent_token`]. No socket is bound while
+//! `agent_mcp_enabled = false`.
+//!
 //! Also provides native zero-Python stdio MCP (`spacewin --mcp`) and client config generation
 //! (`spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]`).
 
@@ -22,6 +27,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::agent_token;
 use crate::config::{self, Config, RuleAction, WindowRule};
 use crate::core::LayoutMode;
 use crate::defaults;
@@ -51,18 +57,70 @@ pub struct AgentGuardrails {
     pub mcp_enabled: bool,
     pub port: u16,
     pub bind_host: String,
+    /// Explicitly configured token (`agent_remote_token` / `SPACEWIN_MCP_TOKEN`). Non-loopback
+    /// binds and non-loopback peers are only allowed when this is set.
     pub remote_token: String,
+    /// Token every non-discovery request must present, loopback included: `remote_token` when
+    /// configured, otherwise the per-user local token (see [`crate::agent_token`]). Empty means
+    /// no token could be established and every non-discovery request is refused.
+    pub auth_token: String,
 }
 
 impl AgentGuardrails {
     #[must_use]
     pub fn from_config(cfg: &Config) -> Self {
+        let remote_token = cfg.settings.effective_remote_token();
         Self {
             mcp_enabled: cfg.settings.agent_mcp_enabled,
             port: cfg.settings.effective_mcp_port(),
             bind_host: cfg.settings.effective_bind_host(),
-            remote_token: cfg.settings.effective_remote_token(),
+            auth_token: remote_token.clone(),
+            remote_token,
         }
+    }
+
+    /// Fall back to the per-user local token when no explicit token is configured.
+    #[must_use]
+    pub fn with_local_token(mut self, local_token: &str) -> Self {
+        if self.auth_token.trim().is_empty() {
+            self.auth_token = local_token.trim().to_owned();
+        }
+        self
+    }
+}
+
+/// Guardrails for the daemon's HTTP server: the configured token, or the per-user local token
+/// (generated on first use) when none is configured.
+fn daemon_guardrails(cfg: &Config) -> AgentGuardrails {
+    let guardrails = AgentGuardrails::from_config(cfg);
+    if !guardrails.mcp_enabled || !guardrails.auth_token.trim().is_empty() {
+        return guardrails;
+    }
+    let path = agent_token::token_path();
+    match agent_token::load_or_create(&path) {
+        Ok(token) => guardrails.with_local_token(&token),
+        Err(err) => {
+            sw_log!(
+                "agent token store unavailable ({err}); HTTP MCP / REST requests are refused until agent_remote_token or SPACEWIN_MCP_TOKEN is set"
+            );
+            guardrails
+        }
+    }
+}
+
+/// Token a local client (stdio proxy, `--mcp-config`) must send to the daemon's HTTP server:
+/// the configured token, else the per-user local token. `create` generates the local token
+/// when it does not exist yet, so a printed client config is valid before the daemon's first run.
+fn client_auth_token(cfg: &Config, create: bool) -> Option<String> {
+    let explicit = cfg.settings.effective_remote_token();
+    if !explicit.is_empty() {
+        return Some(explicit);
+    }
+    let path = agent_token::token_path();
+    if create {
+        agent_token::load_or_create(&path).ok()
+    } else {
+        agent_token::read_token(&path)
     }
 }
 
@@ -96,16 +154,38 @@ pub struct DaemonAgentHandle {
     pub rx: mpsc::Receiver<AgentDaemonRequest>,
     guardrails: Arc<Mutex<AgentGuardrails>>,
     state_version: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-    bound_addr: Option<SocketAddr>,
+    backend: Arc<DaemonAgentBackend>,
+    listener: ListenerSlot,
 }
 
 impl DaemonAgentHandle {
+    /// Apply reloaded config: refresh the guardrails and open or close the listening socket to
+    /// match `agent_mcp_enabled` (no socket is bound while the kill switch is off).
     pub fn update_guardrails(&self, cfg: &Config) {
+        let next = daemon_guardrails(cfg);
+        let desired = desired_bind_addr(&next);
         if let Ok(mut g) = self.guardrails.lock() {
-            *g = AgentGuardrails::from_config(cfg);
+            *g = next;
         }
+        self.reconcile_listener(desired.as_deref());
         self.bump_state();
+    }
+
+    fn reconcile_listener(&self, desired: Option<&str>) {
+        match self.listener.reconcile(desired, &self.backend) {
+            ListenerChange::Unchanged => {}
+            ListenerChange::Started(addr) => {
+                sw_log!("embedded AI Agent / MCP server listening on http://{addr}");
+            }
+            ListenerChange::Stopped(addr) => {
+                sw_log!(
+                    "agent_mcp_enabled = false: closed embedded AI Agent / MCP listener on http://{addr}"
+                );
+            }
+            ListenerChange::BindFailed(err) => {
+                sw_log!("embedded MCP HTTP server bind warning: {err}");
+            }
+        }
     }
 
     pub fn bump_state(&self) {
@@ -114,12 +194,94 @@ impl DaemonAgentHandle {
 
     #[must_use]
     pub fn bound_addr(&self) -> Option<SocketAddr> {
-        self.bound_addr
+        self.listener.bound_addr()
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.listener.stop();
     }
+}
+
+struct ActiveListener {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListenerChange {
+    Unchanged,
+    Started(SocketAddr),
+    Stopped(SocketAddr),
+    BindFailed(String),
+}
+
+/// The daemon's HTTP listener, if one is currently bound. Starting and stopping follows the
+/// `agent_mcp_enabled` kill switch; a changed port or bind host still needs a daemon restart.
+#[derive(Default)]
+struct ListenerSlot(Mutex<Option<ActiveListener>>);
+
+impl ListenerSlot {
+    fn reconcile<B: AgentBackend>(
+        &self,
+        desired: Option<&str>,
+        backend: &Arc<B>,
+    ) -> ListenerChange {
+        let Ok(mut slot) = self.0.lock() else {
+            return ListenerChange::Unchanged;
+        };
+        match (slot.take(), desired) {
+            (Some(active), None) => {
+                active.shutdown.store(true, Ordering::Release);
+                ListenerChange::Stopped(active.addr)
+            }
+            (None, Some(bind_str)) => {
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let mut bound =
+                    spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
+                if bound.is_err() {
+                    // A listener closed a moment ago may still be releasing the port.
+                    thread::sleep(Duration::from_millis(100));
+                    bound = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
+                }
+                match bound {
+                    Ok(addr) => {
+                        *slot = Some(ActiveListener { addr, shutdown });
+                        ListenerChange::Started(addr)
+                    }
+                    Err(err) => ListenerChange::BindFailed(err),
+                }
+            }
+            (current, _) => {
+                *slot = current;
+                ListenerChange::Unchanged
+            }
+        }
+    }
+
+    fn bound_addr(&self) -> Option<SocketAddr> {
+        self.0.lock().ok()?.as_ref().map(|active| active.addr)
+    }
+
+    fn stop(&self) {
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(active) = slot.take()
+        {
+            active.shutdown.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// `host:port` the daemon should listen on, or `None` while the kill switch is off.
+fn desired_bind_addr(guardrails: &AgentGuardrails) -> Option<String> {
+    if !guardrails.mcp_enabled {
+        return None;
+    }
+    let host = resolve_safe_bind_host(guardrails);
+    Some(if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", guardrails.port)
+    } else {
+        format!("{host}:{}", guardrails.port)
+    })
 }
 
 struct DaemonAgentBackend {
@@ -198,10 +360,9 @@ impl AgentBackend for DaemonAgentBackend {
 #[must_use]
 pub fn spawn_daemon_agent_server(notify_hwnd: HWND, cfg: &Config) -> DaemonAgentHandle {
     let (tx, rx) = mpsc::channel();
-    let initial_guardrails = AgentGuardrails::from_config(cfg);
+    let initial_guardrails = daemon_guardrails(cfg);
     let guardrails = Arc::new(Mutex::new(initial_guardrails.clone()));
     let state_version = Arc::new(AtomicU64::new(1));
-    let shutdown = Arc::new(AtomicBool::new(false));
 
     let backend = Arc::new(DaemonAgentBackend {
         tx,
@@ -210,33 +371,45 @@ pub fn spawn_daemon_agent_server(notify_hwnd: HWND, cfg: &Config) -> DaemonAgent
         state_version: Arc::clone(&state_version),
     });
 
-    let bind_host = resolve_safe_bind_host(&initial_guardrails);
-    let bind_str = format!("{bind_host}:{}", initial_guardrails.port);
-    let bound_addr = match spawn_http_server(&bind_str, backend, Arc::clone(&shutdown)) {
-        Ok(addr) => {
-            sw_log!(
-                "embedded AI Agent / MCP server listening on http://{addr} (mcp_enabled={}, token_auth={})",
-                initial_guardrails.mcp_enabled,
-                !initial_guardrails.remote_token.is_empty()
-            );
-            Some(addr)
-        }
-        Err(err) => {
-            sw_log!("embedded MCP HTTP server bind warning ({bind_str}): {err}");
-            None
-        }
-    };
-
-    DaemonAgentHandle {
+    let handle = DaemonAgentHandle {
         rx,
         guardrails,
         state_version,
-        shutdown,
-        bound_addr,
+        backend,
+        listener: ListenerSlot::default(),
+    };
+    if initial_guardrails.mcp_enabled {
+        sw_log!(
+            "embedded AI Agent / MCP server auth: Bearer token required on every non-discovery route ({})",
+            if !initial_guardrails.remote_token.is_empty() {
+                "agent_remote_token / SPACEWIN_MCP_TOKEN"
+            } else if !initial_guardrails.auth_token.is_empty() {
+                "per-user token file"
+            } else {
+                "no token available: requests are refused"
+            }
+        );
+    } else {
+        sw_log!("agent_mcp_enabled = false: embedded AI Agent / MCP server not started (no listening socket)");
     }
+    handle.reconcile_listener(desired_bind_addr(&initial_guardrails).as_deref());
+    handle
 }
 
 fn resolve_safe_bind_host(guardrails: &AgentGuardrails) -> String {
+    let (host, refused) = safe_bind_host(guardrails);
+    if refused {
+        sw_log!(
+            "refusing non-loopback agent_bind_host ({}) without agent_remote_token; forcing 127.0.0.1",
+            guardrails.bind_host.trim()
+        );
+    }
+    host
+}
+
+/// Host to bind, and whether a non-loopback `agent_bind_host` was refused. Only an explicitly
+/// configured token unlocks a non-loopback bind; the per-user local token never does.
+fn safe_bind_host(guardrails: &AgentGuardrails) -> (String, bool) {
     let host = guardrails.bind_host.trim();
     let is_loopback = host.is_empty()
         || host.eq_ignore_ascii_case("localhost")
@@ -244,15 +417,12 @@ fn resolve_safe_bind_host(guardrails: &AgentGuardrails) -> String {
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     if !is_loopback && guardrails.remote_token.trim().is_empty() {
-        sw_log!(
-            "refusing non-loopback agent_bind_host ({host}) without agent_remote_token; forcing 127.0.0.1"
-        );
-        return config::DEFAULT_AGENT_BIND_HOST.to_owned();
+        return (config::DEFAULT_AGENT_BIND_HOST.to_owned(), true);
     }
     if host.is_empty() {
-        config::DEFAULT_AGENT_BIND_HOST.to_owned()
+        (config::DEFAULT_AGENT_BIND_HOST.to_owned(), false)
     } else {
-        host.to_owned()
+        (host.to_owned(), false)
     }
 }
 
@@ -573,31 +743,34 @@ fn handle_tcp_connection(
 
     let route = req.path.trim_matches('/');
     let is_loopback = peer_addr.ip().is_loopback();
-    let expected_token = guardrails.remote_token.trim();
+    let expected_token = guardrails.auth_token.trim();
 
     let is_discovery_route = route == ".well-known/agent.json" || route == "openapi.json";
 
-    // 2. Network & Constant-Time Bearer Auth Guardrail
-    if expected_token.is_empty() {
-        if !is_loopback {
-            let body = json!({
-                "ok": false,
-                "error": "remote_access_forbidden",
-                "detail": "Loopback-only by default. Set agent_remote_token or SPACEWIN_MCP_TOKEN for authenticated remote access."
-            })
-            .to_string();
-            let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
-            return;
-        }
-    } else if !(is_discovery_route && is_loopback) {
+    // 2. Network & Constant-Time Bearer Auth Guardrail. Loopback is shared by every user,
+    //    session and sandboxed process on the machine, so loopback peers must authenticate too;
+    //    only the two read-only discovery documents are served to loopback without a token.
+    if !is_loopback && guardrails.remote_token.trim().is_empty() {
+        let body = json!({
+            "ok": false,
+            "error": "remote_access_forbidden",
+            "detail": "Loopback-only by default. Set agent_remote_token or SPACEWIN_MCP_TOKEN for authenticated remote access."
+        })
+        .to_string();
+        let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
+        return;
+    }
+    if !(is_discovery_route && is_loopback) {
         let provided = extract_bearer_token(&req.headers);
+        // `constant_time_eq` is false for an empty expected token, so a daemon that could not
+        // establish any token refuses every request instead of falling open.
         let authorized =
             provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()));
         if !authorized {
             let body = json!({
                 "ok": false,
                 "error": "unauthorized",
-                "detail": "Valid Authorization: Bearer <token> header required."
+                "detail": "Valid Authorization: Bearer <token> header required. Local clients use agent_remote_token / SPACEWIN_MCP_TOKEN when set, otherwise the per-user token file (~/.local/state/spacewin/agent-token); `spacewin --mcp-config` prints a ready-to-paste client config."
             })
             .to_string();
             let _ = write_http_response(
@@ -1531,7 +1704,13 @@ pub fn build_agent_manifest(guardrails: &AgentGuardrails, port: u16) -> Value {
             "browser_origin_rejected": true,
             "host_header_validated": true,
             "cache_control_no_store": true,
-            "bearer_token_required": !guardrails.remote_token.trim().is_empty(),
+            "bearer_token_required": true,
+            "bearer_token_source": if guardrails.remote_token.trim().is_empty() {
+                "per-user token file ~/.local/state/spacewin/agent-token (printed by `spacewin --mcp-config`)"
+            } else {
+                "agent_remote_token / SPACEWIN_MCP_TOKEN"
+            },
+            "unauthenticated_loopback_routes": ["/.well-known/agent.json", "/openapi.json"],
             "secret_redaction": true,
             "zero_cloud": true,
         },
@@ -1556,6 +1735,7 @@ pub fn build_openapi_schema(port: u16) -> Value {
                 "responses": {
                     "200": { "description": "JSON-RPC 2.0 response" },
                     "202": { "description": "Notification accepted" },
+                    "401": { "description": "Missing or wrong Authorization: Bearer token" },
                     "403": { "description": "Host header not allowed, or browser Origin / Sec-Fetch-Site forbidden" },
                     "503": { "description": "MCP disabled via agent_mcp_enabled=false" }
                 }
@@ -1647,10 +1827,11 @@ pub fn build_openapi_schema(port: u16) -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "Optional agent_remote_token / SPACEWIN_MCP_TOKEN Bearer secret"
+                    "description": "Required on every route except loopback GET /.well-known/agent.json and /openapi.json. The token is agent_remote_token / SPACEWIN_MCP_TOKEN when configured, otherwise the per-user token file ~/.local/state/spacewin/agent-token."
                 }
             }
         },
+        "security": [{ "bearerAuth": [] }],
         "paths": Value::Object(paths),
     })
 }
@@ -1670,12 +1851,36 @@ pub fn format_mcp_config(client: &str) -> Result<String, String> {
         .filter(|p| p.exists())
         .or_else(|| std::env::current_exe().ok())
         .map_or_else(|| "spacewin.exe".to_owned(), |p| p.to_string_lossy().into_owned());
+    let token = || {
+        client_auth_token(&cfg, true).ok_or_else(|| {
+            format!(
+                "no Bearer token available: set agent_remote_token / SPACEWIN_MCP_TOKEN, or make {} writable",
+                agent_token::token_path().display()
+            )
+        })
+    };
+    let out = build_mcp_client_config(client, &http_url, &exe_path, &token)?;
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+}
 
+/// Client config JSON for `--mcp-config`. HTTP clients must authenticate on loopback too, so
+/// their entry carries the `Authorization` header; stdio clients need nothing because
+/// `spacewin --mcp` reads the token itself (`token` is not called for them).
+fn build_mcp_client_config(
+    client: &str,
+    http_url: &str,
+    exe_path: &str,
+    token: &dyn Fn() -> Result<String, String>,
+) -> Result<Value, String> {
+    let http_headers = || -> Result<Value, String> {
+        Ok(json!({ "Authorization": format!("Bearer {}", token()?) }))
+    };
     let out = match client.trim().to_ascii_lowercase().as_str() {
         "" | "http" | "cursor" | "antigravity" | "codex" => json!({
             "mcpServers": {
                 "spacewin": {
-                    "url": http_url
+                    "url": http_url,
+                    "headers": http_headers()?
                 }
             }
         }),
@@ -1683,7 +1888,8 @@ pub fn format_mcp_config(client: &str) -> Result<String, String> {
             "servers": {
                 "spacewin": {
                     "type": "http",
-                    "url": http_url
+                    "url": http_url,
+                    "headers": http_headers()?
                 }
             }
         }),
@@ -1701,7 +1907,7 @@ pub fn format_mcp_config(client: &str) -> Result<String, String> {
             ));
         }
     };
-    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+    Ok(out)
 }
 
 /// Run SpaceWin native zero-Python stdio MCP server (`spacewin --mcp`).
@@ -1731,6 +1937,16 @@ pub fn run_stdio_mcp() -> Result<(), String> {
             continue;
         }
 
+        // With the kill switch off the daemon binds no HTTP socket, so refuse here instead of
+        // falling back to the Named Pipe / config.toml path.
+        if !StandaloneAgentBackend::load_cfg().settings.agent_mcp_enabled {
+            if let Some(reply) = kill_switch_reply(trimmed) {
+                let _ = writeln!(stdout, "{reply}");
+                let _ = stdout.flush();
+            }
+            continue;
+        }
+
         let parsed: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
@@ -1749,10 +1965,31 @@ pub fn run_stdio_mcp() -> Result<(), String> {
     Ok(())
 }
 
+/// JSON-RPC reply for a stdio request received while `agent_mcp_enabled = false`
+/// (`None` for notifications, which get no reply).
+fn kill_switch_reply(raw_json: &str) -> Option<Value> {
+    fn refuse(item: &Value) -> Option<Value> {
+        let id = item.get("id").filter(|id| !id.is_null())?;
+        Some(jsonrpc_error(
+            id.clone(),
+            -32000,
+            "agent_mcp_disabled: set agent_mcp_enabled = true in ~/.config/spacewin/config.toml",
+        ))
+    }
+    match serde_json::from_str::<Value>(raw_json) {
+        Err(e) => Some(jsonrpc_error(Value::Null, -32700, &format!("Parse error: {e}"))),
+        Ok(Value::Array(items)) => {
+            let replies: Vec<Value> = items.iter().filter_map(refuse).collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        Ok(item) => refuse(&item),
+    }
+}
+
 fn proxy_line_to_daemon_http(raw_json: &str) -> Option<(u16, String)> {
     let cfg = config::load_config(&config::config_path()).unwrap_or_default();
     let port = cfg.settings.effective_mcp_port();
-    let token = cfg.settings.effective_remote_token();
+    let token = client_auth_token(&cfg, false).unwrap_or_default();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
@@ -1833,7 +2070,8 @@ impl AgentBackend for StandaloneAgentBackend {
                             "mcp_enabled": cfg.settings.agent_mcp_enabled,
                             "port": cfg.settings.effective_mcp_port(),
                             "bind_host": cfg.settings.effective_bind_host(),
-                            "token_required": !cfg.settings.effective_remote_token().is_empty(),
+                            "token_required": true,
+                            "remote_token_configured": !cfg.settings.effective_remote_token().is_empty(),
                             "origin_csrf_protected": true,
                         },
                         "config_path": config::config_path(),
@@ -2212,15 +2450,24 @@ mod tests {
         version: AtomicU64,
     }
 
+    /// Stand-in for the per-user token file when no explicit token is configured.
+    const LOCAL_TOKEN: &str = "local-test-token-0123456789abcdef0123456789abcdef";
+
     impl MockBackend {
+        /// `token` is the explicitly configured `agent_remote_token` ("" = default install,
+        /// authenticated by the per-user local token).
         fn new(mcp_enabled: bool, token: &str) -> Self {
             Self {
-                guardrails: Mutex::new(AgentGuardrails {
-                    mcp_enabled,
-                    port: 18439,
-                    bind_host: "127.0.0.1".to_owned(),
-                    remote_token: token.to_owned(),
-                }),
+                guardrails: Mutex::new(
+                    AgentGuardrails {
+                        mcp_enabled,
+                        port: 18439,
+                        bind_host: "127.0.0.1".to_owned(),
+                        remote_token: token.to_owned(),
+                        auth_token: token.to_owned(),
+                    }
+                    .with_local_token(LOCAL_TOKEN),
+                ),
                 version: AtomicU64::new(1),
             }
         }
@@ -2286,9 +2533,17 @@ mod tests {
         body: &str,
     ) -> (u16, HashMap<String, String>, String) {
         let host = format!("127.0.0.1:{}", addr.port());
-        raw_http_with_host(addr, Some(&host), method, path, headers, body)
+        if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+            return raw_http_with_host(addr, Some(&host), method, path, headers, body);
+        }
+        // Like a local client that read the per-user token file.
+        let local_auth = format!("Bearer {LOCAL_TOKEN}");
+        let mut with_auth = headers.to_vec();
+        with_auth.push(("Authorization", &local_auth));
+        raw_http_with_host(addr, Some(&host), method, path, &with_auth, body)
     }
 
+    /// Send exactly the given headers: no default `Authorization`, caller-chosen `Host`.
     fn raw_http_with_host(
         addr: SocketAddr,
         host: Option<&str>,
@@ -2522,10 +2777,15 @@ mod tests {
         assert_eq!(hdrs.get("cache-control").map(String::as_str), Some("no-store"));
         assert!(body.contains("browser_origin_forbidden"));
 
-        // 2. Missing Bearer token -> 401
-        let (status, hdrs, _) = raw_http(addr, "GET", "/api/v1/status", &[], "");
+        // 2. Missing Bearer token -> 401; the per-user local token is not accepted once an
+        //    explicit agent_remote_token is configured.
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (status, hdrs, _) =
+            raw_http_with_host(addr, Some(&host), "GET", "/api/v1/status", &[], "");
         assert_eq!(status, 401);
         assert!(hdrs.contains_key("www-authenticate"));
+        let (status, _, _) = raw_http(addr, "GET", "/api/v1/status", &[], "");
+        assert_eq!(status, 401);
 
         // 3. Wrong Bearer token -> 401
         let (status, _, _) = raw_http(
@@ -2567,6 +2827,213 @@ mod tests {
         );
 
         shutdown.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn loopback_requires_bearer_token_by_default() {
+        // Default install: no agent_remote_token, so the per-user local token is the credential.
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", Arc::clone(&backend), Arc::clone(&shutdown))
+            .expect("spawn server");
+        let host = format!("127.0.0.1:{}", addr.port());
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let routes = [
+            ("GET", "/api/v1/status", ""),
+            ("GET", "/api/v1/windows", ""),
+            ("GET", "/api/v1/displays", ""),
+            ("GET", "/api/v1/config", ""),
+            ("GET", "/api/v1/events?once=1", ""),
+            ("GET", "/mcp", ""),
+            ("POST", "/mcp", ping),
+            ("DELETE", "/mcp", ""),
+            ("POST", "/api/v1/tool/spacewin_pause_resume", "{}"),
+            ("POST", "/api/v1/tool/spacewin_status", "{}"),
+        ];
+
+        let before = backend.state_version();
+        let wrong_scheme = format!("Basic {LOCAL_TOKEN}");
+        let truncated = format!("Bearer {}", &LOCAL_TOKEN[..LOCAL_TOKEN.len() - 1]);
+        for (method, path, body) in routes {
+            for auth in [None, Some("Bearer wrong-token"), Some(&*wrong_scheme), Some(&*truncated)] {
+                let headers: Vec<(&str, &str)> =
+                    auth.map(|a| ("Authorization", a)).into_iter().collect();
+                let (status, hdrs, resp) =
+                    raw_http_with_host(addr, Some(&host), method, path, &headers, body);
+                assert_eq!(status, 401, "{method} {path} {auth:?}");
+                assert!(hdrs.contains_key("www-authenticate"), "{method} {path}");
+                assert!(resp.contains("unauthorized"));
+                assert!(!resp.contains(LOCAL_TOKEN));
+            }
+        }
+        // None of the rejected calls reached the backend.
+        assert_eq!(backend.state_version(), before);
+
+        // The local token opens every route.
+        for (method, path, body) in routes {
+            let (status, _, _) = raw_http(addr, method, path, &[], body);
+            assert!(matches!(status, 200 | 204), "{method} {path} -> {status}");
+        }
+        assert!(backend.state_version() > before);
+
+        // Discovery documents stay readable on loopback, never contain the token, and say that
+        // a token is required.
+        let (status, _, manifest) =
+            raw_http_with_host(addr, Some(&host), "GET", "/.well-known/agent.json", &[], "");
+        assert_eq!(status, 200);
+        assert!(!manifest.contains(LOCAL_TOKEN));
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest["security"]["bearer_token_required"], true);
+        let (status, _, openapi) =
+            raw_http_with_host(addr, Some(&host), "GET", "/openapi.json", &[], "");
+        assert_eq!(status, 200);
+        let openapi: Value = serde_json::from_str(&openapi).unwrap();
+        assert_eq!(openapi["security"][0]["bearerAuth"], json!([]));
+
+        // A daemon that could not establish any token refuses everything instead of falling open.
+        backend.guardrails.lock().unwrap().auth_token.clear();
+        for auth in [None, Some("Bearer "), Some("Bearer x")] {
+            let headers: Vec<(&str, &str)> =
+                auth.map(|a| ("Authorization", a)).into_iter().collect();
+            let (status, _, _) =
+                raw_http_with_host(addr, Some(&host), "GET", "/api/v1/status", &headers, "");
+            assert_eq!(status, 401, "{auth:?}");
+        }
+
+        shutdown.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn guardrails_prefer_configured_token_over_local_token() {
+        let mut cfg = Config::default();
+        cfg.settings.agent_remote_token = "configured-secret".to_owned();
+        let explicit = AgentGuardrails::from_config(&cfg);
+        // SPACEWIN_MCP_TOKEN may be set in the environment running the tests; either way the
+        // explicit token is what authenticates and a local token never replaces it.
+        assert!(!explicit.remote_token.is_empty());
+        assert_eq!(explicit.auth_token, explicit.remote_token);
+        let kept = explicit.clone().with_local_token(LOCAL_TOKEN);
+        assert_eq!(kept.auth_token, explicit.remote_token);
+
+        let default_install = AgentGuardrails {
+            remote_token: String::new(),
+            auth_token: String::new(),
+            ..explicit
+        }
+        .with_local_token(LOCAL_TOKEN);
+        assert_eq!(default_install.auth_token, LOCAL_TOKEN);
+        // The local token never unlocks a non-loopback bind: that still needs an explicit token.
+        let lan = AgentGuardrails {
+            bind_host: "0.0.0.0".to_owned(),
+            ..default_install
+        };
+        assert_eq!(
+            safe_bind_host(&lan),
+            (config::DEFAULT_AGENT_BIND_HOST.to_owned(), true)
+        );
+        let lan_with_token = AgentGuardrails {
+            remote_token: "configured-secret".to_owned(),
+            auth_token: "configured-secret".to_owned(),
+            ..lan.clone()
+        };
+        assert_eq!(safe_bind_host(&lan_with_token), ("0.0.0.0".to_owned(), false));
+        assert_eq!(desired_bind_addr(&lan_with_token).as_deref(), Some("0.0.0.0:18439"));
+        let v6 = AgentGuardrails {
+            bind_host: "::1".to_owned(),
+            ..lan.clone()
+        };
+        assert_eq!(desired_bind_addr(&v6).as_deref(), Some("[::1]:18439"));
+        let off = AgentGuardrails {
+            mcp_enabled: false,
+            ..v6
+        };
+        assert_eq!(desired_bind_addr(&off), None);
+    }
+
+    #[test]
+    fn kill_switch_closes_and_reopens_the_listener() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let slot = ListenerSlot::default();
+        assert_eq!(slot.bound_addr(), None);
+
+        // Disabled at startup: nothing is bound.
+        assert_eq!(slot.reconcile(None, &backend), ListenerChange::Unchanged);
+        assert_eq!(slot.bound_addr(), None);
+
+        let started = slot.reconcile(Some("127.0.0.1:0"), &backend);
+        let first = slot.bound_addr().expect("listener bound when enabled");
+        assert_eq!(started, ListenerChange::Started(first));
+        assert_eq!(raw_http(first, "GET", "/api/v1/status", &[], "").0, 200);
+        // Reconciling again while enabled keeps the same socket.
+        assert_eq!(slot.reconcile(Some("127.0.0.1:0"), &backend), ListenerChange::Unchanged);
+        assert_eq!(slot.bound_addr(), Some(first));
+
+        // Kill switch off: the socket is closed, not merely answering 503.
+        assert_eq!(slot.reconcile(None, &backend), ListenerChange::Stopped(first));
+        assert_eq!(slot.bound_addr(), None);
+        let mut refused = false;
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(25));
+            if TcpStream::connect_timeout(&first, Duration::from_millis(200)).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "listener still accepting after the kill switch");
+
+        // Re-enabled: a listener comes back.
+        assert!(matches!(
+            slot.reconcile(Some("127.0.0.1:0"), &backend),
+            ListenerChange::Started(_)
+        ));
+        let second = slot.bound_addr().expect("listener rebound after re-enable");
+        assert_eq!(raw_http(second, "GET", "/api/v1/status", &[], "").0, 200);
+        slot.stop();
+        assert_eq!(slot.bound_addr(), None);
+    }
+
+    #[test]
+    fn mcp_client_config_carries_bearer_header_for_http_clients_only() {
+        let url = "http://127.0.0.1:18439/mcp";
+        let token = || Ok(LOCAL_TOKEN.to_owned());
+        let expected = json!({ "Authorization": format!("Bearer {LOCAL_TOKEN}") });
+
+        for client in ["", "http", "cursor", "antigravity", "codex", " HTTP "] {
+            let cfg = build_mcp_client_config(client, url, "spacewin.exe", &token).unwrap();
+            assert_eq!(cfg["mcpServers"]["spacewin"]["url"], url, "{client}");
+            assert_eq!(cfg["mcpServers"]["spacewin"]["headers"], expected, "{client}");
+        }
+        let vscode = build_mcp_client_config("vscode", url, "spacewin.exe", &token).unwrap();
+        assert_eq!(vscode["servers"]["spacewin"]["type"], "http");
+        assert_eq!(vscode["servers"]["spacewin"]["headers"], expected);
+
+        // Stdio clients never touch the token store and never embed the token.
+        let no_token = || -> Result<String, String> { panic!("stdio config must not need a token") };
+        for client in ["stdio", "claude"] {
+            let cfg = build_mcp_client_config(client, url, "spacewin.exe", &no_token).unwrap();
+            assert_eq!(cfg["mcpServers"]["spacewin"]["args"], json!(["--mcp"]));
+            assert!(!cfg.to_string().contains("Authorization"));
+        }
+
+        // No token available: fail loudly rather than print a config that cannot authenticate.
+        let unavailable = || Err("no Bearer token available".to_owned());
+        assert!(build_mcp_client_config("http", url, "spacewin.exe", &unavailable).is_err());
+        assert!(build_mcp_client_config("nope", url, "spacewin.exe", &token).is_err());
+    }
+
+    #[test]
+    fn stdio_kill_switch_reply_refuses_requests_and_ignores_notifications() {
+        let reply = kill_switch_reply(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("agent_mcp_disabled"));
+        assert!(kill_switch_reply(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        let batch = kill_switch_reply(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"n"}]"#,
+        )
+        .unwrap();
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        assert_eq!(kill_switch_reply("not json").unwrap()["error"]["code"], -32700);
     }
 
     #[test]
@@ -2660,8 +3127,14 @@ mod tests {
             format!("localhost:{port}"),
             format!("[::1]:{port}"),
         ] {
-            let (status, _, _) =
-                raw_http_with_host(addr, Some(&host), "GET", "/api/v1/status", &[], "");
+            let (status, _, _) = raw_http_with_host(
+                addr,
+                Some(&host),
+                "GET",
+                "/api/v1/status",
+                &[("Authorization", &format!("Bearer {LOCAL_TOKEN}"))],
+                "",
+            );
             assert_eq!(status, 200, "{host}");
         }
 

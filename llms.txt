@@ -4,7 +4,7 @@
 
 ## Quick AI Agent Connection
 
-- **Streamable HTTP MCP (embedded in `spacewin-daemon.exe`):** `http://127.0.0.1:18439/mcp`
+- **Streamable HTTP MCP (embedded in `spacewin-daemon.exe`):** `http://127.0.0.1:18439/mcp` (requires `Authorization: Bearer <token>`; `spacewin.exe --mcp-config http` prints a client config with the per-user token)
 - **Stdio MCP (Windows native, zero Python):** `spacewin.exe --mcp`
 - **Stdio MCP (cross-platform Python 3.9+ stdlib, zero deps):** `python mcp/spacewin_mcp.py`
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18439/openapi.json`

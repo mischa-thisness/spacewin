@@ -263,7 +263,8 @@ USAGE:
   spacewin config <path|init>                     Show or create config.toml
   spacewin --mcp                                  Run native zero-Python stdio MCP server
   spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
-                                                  Print ready-to-paste MCP client JSON
+                                                  Print ready-to-paste MCP client JSON (HTTP variants
+                                                  include your Bearer token: keep it private)
 
 LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:18439):
   spacewin status | windows | displays | tree     Show live daemon/window/display/tree JSON

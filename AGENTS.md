@@ -21,6 +21,7 @@ Read [README.md](README.md) and [mcp/README.md](mcp/README.md) for user-facing u
 - **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log`
 - **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1`
 - **HTTP MCP / REST / SSE:** `http://127.0.0.1:18439` (override via `SPACEWIN_MCP_PORT`, `SPACEWIN_MCP_TOKEN`, `SPACEWIN_MCP_HOST`)
+- **HTTP Bearer Token (per-user, auto-generated):** `%USERPROFILE%\.local\state\spacewin\agent-token` (override via `SPACEWIN_MCP_TOKEN_FILE`; `src/agent_token.rs`)
 
 ## Verification Commands
 ```powershell

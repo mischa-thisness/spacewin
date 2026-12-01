@@ -209,7 +209,8 @@ pub struct SettingsConfig {
     pub agent_mcp_port: u16,
     /// Bind host for embedded MCP server (default "127.0.0.1"; non-loopback requires agent_remote_token).
     pub agent_bind_host: String,
-    /// Optional Bearer token for MCP / REST authentication (override via SPACEWIN_MCP_TOKEN).
+    /// Bearer token for MCP / REST authentication (override via SPACEWIN_MCP_TOKEN). When empty,
+    /// a per-user token file generated on first run is used instead (see `agent_token`).
     pub agent_remote_token: String,
 }
 
@@ -1094,7 +1095,10 @@ ignore_monitors = []
 agent_mcp_enabled = true
 agent_mcp_port = 18439
 agent_bind_host = "127.0.0.1"
-# Optional Bearer token (leave blank for loopback-only; set a strong secret or SPACEWIN_MCP_TOKEN for authenticated access):
+# Every request needs "Authorization: Bearer <token>", loopback included. Leave this unset to use the
+# per-user token file generated on first run (~/.local/state/spacewin/agent-token); `spacewin --mcp-config`
+# prints a client config that carries it. Set a strong secret here (or SPACEWIN_MCP_TOKEN) to choose your
+# own token; that is also required before agent_bind_host may be non-loopback:
 # agent_remote_token = ""
 
 [settings.gaps]
