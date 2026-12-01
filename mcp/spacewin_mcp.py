@@ -1349,6 +1349,7 @@ def build_agent_manifest(port: int, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "security": {
             "loopback_only_default": True,
             "browser_origin_rejected": True,
+            "host_header_validated": True,
             "cache_control_no_store": True,
             "bearer_token_required": bool(effective_token(cfg)),
             "secret_redaction": True,
@@ -1410,6 +1411,71 @@ def _is_loopback_ip(ip_str: str) -> bool:
         return ip_str in ("127.0.0.1", "::1", "localhost")
 
 
+def _host_header_allowed(
+    host: Optional[str],
+    local_port: int,
+    local_ip: Optional[str],
+    bind_host: str,
+) -> bool:
+    """DNS-rebinding guard: does the request's Host header name this listener?
+
+    Accepted (the port must always equal the listening port): ``localhost`` on a loopback
+    connection, an IP literal equal to the address the connection arrived on (or any loopback
+    literal on a loopback connection), or the configured ``agent_bind_host`` name.
+    A missing or malformed header is rejected.
+    """
+    raw = (host or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        name, sep, tail = raw[1:].partition("]")
+        if not sep:
+            return False
+        try:
+            ipaddress.IPv6Address(name)
+        except ValueError:
+            return False
+        if tail.startswith(":"):
+            port = tail[1:]
+        elif not tail:
+            port = ""
+        else:
+            return False
+    elif ":" in raw:
+        name, _, port = raw.rpartition(":")
+    else:
+        name, port = raw, ""
+    if port:
+        if not (port.isascii() and port.isdigit()) or int(port) != local_port:
+            return False
+    elif local_port != 80:
+        return False
+    if not name or (not raw.startswith("[") and ":" in name):
+        return False  # an IPv6 literal is only valid in brackets
+
+    try:
+        local_addr: Optional[Any] = ipaddress.ip_address(local_ip) if local_ip else None
+    except ValueError:
+        local_addr = None
+    local_is_loopback = local_addr is None or local_addr.is_loopback
+    if name.lower() == "localhost":
+        return local_is_loopback
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return (ip.is_loopback and local_is_loopback) or (local_addr is not None and ip == local_addr)
+    bind = (bind_host or "").strip()
+    if not bind:
+        return False
+    try:
+        ipaddress.ip_address(bind)
+        return False
+    except ValueError:
+        return name.lower() == bind.lower()
+
+
 def _extract_bearer(header_val: Optional[str]) -> Optional[str]:
     if not header_val:
         return None
@@ -1464,7 +1530,31 @@ def make_http_server(
             self._send_bytes(status, "application/json; charset=utf-8", raw, extra)
 
         def _check_security(self, route: str) -> Tuple[bool, Dict[str, Any]]:
-            # 1. Browser Origin CSRF / DNS-rebinding rejection
+            cfg = load_config()
+
+            # 1a. DNS-rebinding defense: the Host header must name this listener. A rebound
+            #     same-origin GET carries "Host: attacker.example:<port>" and no Origin header.
+            try:
+                local_ip: Optional[str] = self.connection.getsockname()[0]
+            except Exception:
+                local_ip = None
+            if not _host_header_allowed(
+                self.headers.get("Host"),
+                self.server.server_address[1],
+                local_ip,
+                effective_bind_host(cfg),
+            ):
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "host_not_allowed",
+                        "detail": "The Host header must be 127.0.0.1:<port>, localhost:<port>, [::1]:<port>, the listener's own IP address, or the configured agent_bind_host.",
+                    },
+                )
+                return False, {}
+
+            # 1b. Browser Origin CSRF rejection
             if self.headers.get("Origin") is not None:
                 self._send_json(
                     403,
@@ -1476,7 +1566,19 @@ def make_http_server(
                 )
                 return False, {}
 
-            cfg = load_config()
+            # 1c. Sec-Fetch-Site is attached only by browsers (Sec-Fetch-Mode is not checked:
+            #     Node's built-in fetch sends it too).
+            if self.headers.get("Sec-Fetch-Site") is not None:
+                self._send_json(
+                    403,
+                    {
+                        "ok": False,
+                        "error": "browser_request_forbidden",
+                        "detail": "Requests carrying a browser Sec-Fetch-Site header are rejected.",
+                    },
+                )
+                return False, {}
+
             token = effective_token(cfg)
             is_loopback = _is_loopback_ip(self.client_address[0])
             is_discovery = route in (".well-known/agent.json", "openapi.json")
@@ -1805,6 +1907,32 @@ def run_self_test() -> int:
                 )
                 assert st == 403 and hdrs.get("cache-control") == "no-store" and "browser_origin_forbidden" in body
 
+                # DNS rebinding: a same-origin GET with an attacker Host and no Origin -> 403 on
+                # every route, even with a valid Bearer token; loopback spellings still pass.
+                good_auth = {"Authorization": "Bearer isolated-selftest-secret"}
+                for bad_host in (f"evil.example:{port}", "evil.example", f"127.0.0.1:{port + 1}", f"localhost.evil.example:{port}"):
+                    for path in ("/api/v1/windows", "/api/v1/config", "/api/v1/events?once=1", "/mcp", "/openapi.json", "/.well-known/agent.json"):
+                        st, hdrs, body = _http_call(port, "GET", path, headers={**good_auth, "Host": bad_host})
+                        assert st == 403 and "host_not_allowed" in body, f"{bad_host} {path} -> {st}"
+                st, _, body = _http_call(
+                    port, "POST", "/api/v1/tool/spacewin_status", headers={**good_auth, "Host": f"evil.example:{port}"}, body=b"{}"
+                )
+                assert st == 403 and "host_not_allowed" in body
+                for good_host in (f"127.0.0.1:{port}", f"localhost:{port}", f"LOCALHOST:{port}", f"[::1]:{port}"):
+                    st, _, _ = _http_call(port, "GET", "/api/v1/status", headers={**good_auth, "Host": good_host})
+                    assert st == 200, f"{good_host} -> {st}"
+                assert not _host_header_allowed(None, port, "127.0.0.1", "127.0.0.1")
+                assert not _host_header_allowed(f"::1:{port}", port, "127.0.0.1", "127.0.0.1")
+                assert not _host_header_allowed(f"localhost:{port}", port, "192.0.2.10", "0.0.0.0")
+                assert _host_header_allowed(f"192.0.2.10:{port}", port, "192.0.2.10", "0.0.0.0")
+                assert _host_header_allowed(f"Desk.Example:{port}", port, "192.0.2.10", "desk.example")
+                assert not _host_header_allowed(f"198.51.100.7:{port}", port, "192.0.2.10", "0.0.0.0")
+
+                # Browser-only Sec-Fetch-Site -> 403; Sec-Fetch-Mode alone (Node fetch) still works.
+                st, _, body = _http_call(port, "GET", "/api/v1/windows", headers={**good_auth, "Sec-Fetch-Site": "same-origin"})
+                assert st == 403 and "browser_request_forbidden" in body
+                assert _http_call(port, "GET", "/api/v1/status", headers={**good_auth, "Sec-Fetch-Mode": "cors"})[0] == 200
+
                 # Missing / wrong Bearer -> 401
                 assert _http_call(port, "GET", "/api/v1/status")[0] == 401
                 assert _http_call(port, "GET", "/api/v1/status", headers={"Authorization": "Bearer wrong"})[0] == 401
@@ -1842,7 +1970,7 @@ def run_self_test() -> int:
                 st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
                 assert st == 503 and "agent_mcp_disabled" in body
                 assert _http_call(port, "GET", "/.well-known/agent.json")[0] == 200
-                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Bearer 401/200 + Kill Switch 503")
+                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + Bearer 401/200 + Kill Switch 503")
             finally:
                 server.shutdown()
                 server.server_close()

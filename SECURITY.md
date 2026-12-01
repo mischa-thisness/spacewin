@@ -15,7 +15,9 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
    - By default, `spacewin-daemon.exe` and `mcp/spacewin_mcp.py --http` bind strictly to `127.0.0.1`.
    - Non-loopback bindings are automatically refused and downgraded to `127.0.0.1` unless a non-empty `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
 2. **Browser CSRF & DNS-Rebinding Defense:**
-   - Every HTTP route rejects any request containing a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`).
+   - Every HTTP route validates the `Host` header against an allowlist and answers anything else with `403 Forbidden` (`host_not_allowed`). Accepted values, always with the listening port: `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, an IP literal equal to the address the connection arrived on, or the configured `agent_bind_host` name. This is what stops DNS rebinding: a rebound page's same-origin `GET` carries `Host: attacker.example:<port>` and no `Origin` header.
+   - Every HTTP route rejects any request containing a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`), and any request containing the browser-only `Sec-Fetch-Site:` header (`browser_request_forbidden`).
+   - Remote clients must therefore address the server by IP literal or by the exact `agent_bind_host` name; other DNS aliases of the machine are refused.
    - All HTTP responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 3. **Constant-Time Bearer Authentication & Secret Redaction:**
    - When `agent_remote_token` or `SPACEWIN_MCP_TOKEN` is set, operational routes require `Authorization: Bearer <token>` verified via constant-time comparison (`constant_time_eq` in Rust, `hmac.compare_digest` in Python).

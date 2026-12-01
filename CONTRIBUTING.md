@@ -33,7 +33,7 @@ python mcp/spacewin_mcp.py --self-test
 1. **Zero Custom Virtual Workspaces & Public Win32 APIs Only:** Keep SpaceWin free of undocumented COM cloaking, `SW_HIDE` ghost windows, and `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks.
 2. **Zero Idle CPU & VRR/OLED Safety:** Event-driven timers must disarm cleanly when idle, and transient overlays (Action HUD, drag preview) must stay `SW_HIDE` at rest.
 3. **Lean Dependencies:** Avoid adding new crates to `Cargo.toml` unless strictly necessary. The embedded HTTP/MCP/SSE server (`src/agent_server.rs`) uses `std::net::TcpListener` + `serde_json` only, and `mcp/spacewin_mcp.py` uses Python 3.9+ stdlib only.
-4. **Security Guardrails:** Preserve loopback-only defaults, browser `Origin:` rejection (`403`), `Cache-Control: no-store`, constant-time Bearer token checks, secret redaction, and `PIPE_REJECT_REMOTE_CLIENTS`.
+4. **Security Guardrails:** Preserve loopback-only defaults, the `Host` header allowlist and browser `Origin:` / `Sec-Fetch-Site:` rejection (`403`), `Cache-Control: no-store`, constant-time Bearer token checks, secret redaction, and `PIPE_REJECT_REMOTE_CLIENTS`.
 5. **Zero Personal Data (PII):** Never commit personal hostnames, private LAN/Tailscale IPs, device serials, user home paths, or tokens. Use generic documentation examples (e.g., `Primary 4K`, `Built-in`, `127.0.0.1`).
 
 ## Pull Request Checklist

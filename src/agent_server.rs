@@ -523,7 +523,29 @@ fn handle_tcp_connection(
         }
     };
 
-    // 1. CSRF / DNS-Rebinding Defense: strictly reject any browser Origin header.
+    let guardrails = backend.current_guardrails();
+
+    // 1a. DNS-Rebinding Defense: the Host header must name this listener. After a rebinding
+    //     attack a browser sends same-origin GETs with `Host: attacker.example:<port>` and no
+    //     Origin header, so the Origin check below cannot catch them on its own.
+    let local_ip = stream.local_addr().ok().map(|a| a.ip());
+    if !host_header_allowed(
+        req.headers.get("host").map(String::as_str),
+        local_port,
+        local_ip,
+        &guardrails.bind_host,
+    ) {
+        let body = json!({
+            "ok": false,
+            "error": "host_not_allowed",
+            "detail": "The Host header must be 127.0.0.1:<port>, localhost:<port>, [::1]:<port>, the listener's own IP address, or the configured agent_bind_host (DNS-rebinding protection)."
+        })
+        .to_string();
+        let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
+        return;
+    }
+
+    // 1b. CSRF Defense: strictly reject any browser Origin header.
     if req.headers.contains_key("origin") {
         let body = json!({
             "ok": false,
@@ -535,8 +557,21 @@ fn handle_tcp_connection(
         return;
     }
 
+    // 1c. Sec-Fetch-Site is a forbidden header name that only a browser attaches, so any request
+    //     carrying it was issued by a web page or a browser navigation, never by an MCP client.
+    //     (Sec-Fetch-Mode is not used for this: Node's built-in fetch sends it too.)
+    if req.headers.contains_key("sec-fetch-site") {
+        let body = json!({
+            "ok": false,
+            "error": "browser_request_forbidden",
+            "detail": "Requests carrying a browser Sec-Fetch-Site header are rejected (CSRF / DNS-rebinding protection)."
+        })
+        .to_string();
+        let _ = write_http_response(&mut stream, 403, "application/json", body.as_bytes(), &[]);
+        return;
+    }
+
     let route = req.path.trim_matches('/');
-    let guardrails = backend.current_guardrails();
     let is_loopback = peer_addr.ip().is_loopback();
     let expected_token = guardrails.remote_token.trim();
 
@@ -855,6 +890,65 @@ fn serve_sse_stream(
             last_ping = Instant::now();
         }
     }
+}
+
+/// DNS-rebinding guard: decide whether a request's `Host` header names this listener.
+///
+/// Accepted (the port must always equal the listening port):
+/// - `localhost`, when the connection arrived on a loopback address;
+/// - an IP literal equal to the address the connection arrived on (or any loopback literal for
+///   a loopback connection), since an IP-literal origin cannot be re-pointed through DNS;
+/// - the configured `agent_bind_host` name, for authenticated remote mode.
+///
+/// A missing or malformed header is rejected.
+fn host_header_allowed(
+    host: Option<&str>,
+    local_port: u16,
+    local_ip: Option<IpAddr>,
+    bind_host: &str,
+) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let (name, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((v6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(p) => (v6, p),
+            None if tail.is_empty() => (v6, ""),
+            None => return false,
+        }
+    } else {
+        match raw.rsplit_once(':') {
+            Some((h, p)) => (h, p),
+            None => (raw, ""),
+        }
+    };
+    let port_ok = if port.is_empty() {
+        local_port == 80
+    } else {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>() == Ok(local_port)
+    };
+    // An IPv6 literal is only valid in brackets, so a bare name never contains a colon.
+    if !port_ok || name.is_empty() || (!raw.starts_with('[') && name.contains(':')) {
+        return false;
+    }
+
+    let local_is_loopback = local_ip.is_none_or(|ip| ip.is_loopback());
+    if name.eq_ignore_ascii_case("localhost") {
+        return local_is_loopback;
+    }
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return (ip.is_loopback() && local_is_loopback) || local_ip == Some(ip);
+    }
+    let bind_host = bind_host.trim();
+    !bind_host.is_empty()
+        && bind_host.parse::<IpAddr>().is_err()
+        && name.eq_ignore_ascii_case(bind_host)
 }
 
 fn extract_bearer_token(headers: &HashMap<String, String>) -> Option<&str> {
@@ -1435,6 +1529,7 @@ pub fn build_agent_manifest(guardrails: &AgentGuardrails, port: u16) -> Value {
         "security": {
             "loopback_only_default": true,
             "browser_origin_rejected": true,
+            "host_header_validated": true,
             "cache_control_no_store": true,
             "bearer_token_required": !guardrails.remote_token.trim().is_empty(),
             "secret_redaction": true,
@@ -1461,7 +1556,7 @@ pub fn build_openapi_schema(port: u16) -> Value {
                 "responses": {
                     "200": { "description": "JSON-RPC 2.0 response" },
                     "202": { "description": "Notification accepted" },
-                    "403": { "description": "Browser Origin forbidden" },
+                    "403": { "description": "Host header not allowed, or browser Origin / Sec-Fetch-Site forbidden" },
                     "503": { "description": "MCP disabled via agent_mcp_enabled=false" }
                 }
             },
@@ -2190,13 +2285,27 @@ mod tests {
         headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, HashMap<String, String>, String) {
+        let host = format!("127.0.0.1:{}", addr.port());
+        raw_http_with_host(addr, Some(&host), method, path, headers, body)
+    }
+
+    fn raw_http_with_host(
+        addr: SocketAddr,
+        host: Option<&str>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, HashMap<String, String>, String) {
         let mut stream = TcpStream::connect(addr).expect("connect test server");
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            addr.port(),
+            "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
             body.len()
         );
+        if let Some(h) = host {
+            req.push_str(&format!("Host: {h}\r\n"));
+        }
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -2456,6 +2565,117 @@ mod tests {
             serde_json::from_str::<Value>(&manifest).unwrap()["mcp_enabled"],
             false
         );
+
+        shutdown.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn host_header_allowlist_matches_listener_only() {
+        let lo = Some(IpAddr::from([127, 0, 0, 1]));
+        let lan = Some(IpAddr::from([192, 0, 2, 10]));
+
+        for ok in ["127.0.0.1:18439", "localhost:18439", "LOCALHOST:18439", "[::1]:18439"] {
+            assert!(host_header_allowed(Some(ok), 18439, lo, "127.0.0.1"), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example",
+            "evil.example:18439",
+            "127.0.0.1",
+            "127.0.0.1:80",
+            "127.0.0.1:18440",
+            "localhost",
+            "localhost.:18439",
+            "localhost.evil.example:18439",
+            "127.0.0.1.evil.example:18439",
+            "192.0.2.10:18439",
+            "[::1]",
+            "[::1]evil:18439",
+            "[evil.example]:18439",
+            "::1:18439",
+            "127.0.0.1:+18439",
+        ] {
+            assert!(!host_header_allowed(Some(bad), 18439, lo, "127.0.0.1"), "{bad}");
+        }
+        assert!(!host_header_allowed(None, 18439, lo, "127.0.0.1"));
+
+        // Port 80 is the only port a client may leave out of the Host header.
+        assert!(host_header_allowed(Some("localhost"), 80, lo, "127.0.0.1"));
+
+        // Remote mode: the listener's own IP literal and the configured bind host name pass;
+        // loopback names do not apply to a connection that arrived on a LAN address.
+        assert!(host_header_allowed(Some("192.0.2.10:18439"), 18439, lan, "0.0.0.0"));
+        assert!(host_header_allowed(Some("Desk.Example:18439"), 18439, lan, "desk.example"));
+        assert!(!host_header_allowed(Some("localhost:18439"), 18439, lan, "0.0.0.0"));
+        assert!(!host_header_allowed(Some("127.0.0.1:18439"), 18439, lan, "0.0.0.0"));
+        assert!(!host_header_allowed(Some("198.51.100.7:18439"), 18439, lan, "0.0.0.0"));
+        assert!(!host_header_allowed(Some("evil.example:18439"), 18439, lan, "desk.example"));
+    }
+
+    #[test]
+    fn dns_rebinding_host_and_sec_fetch_site_rejected() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", Arc::clone(&backend), Arc::clone(&shutdown))
+            .expect("spawn server");
+        let port = addr.port();
+
+        // A rebound same-origin GET: attacker Host, no Origin header.
+        for path in [
+            "/api/v1/windows",
+            "/api/v1/config",
+            "/api/v1/status",
+            "/api/v1/events?once=1",
+            "/mcp",
+            "/openapi.json",
+            "/.well-known/agent.json",
+        ] {
+            for host in [
+                Some(format!("evil.example:{port}")),
+                Some("evil.example".to_owned()),
+                Some(format!("127.0.0.1:{}", port.wrapping_add(1))),
+                None,
+            ] {
+                let (status, hdrs, body) =
+                    raw_http_with_host(addr, host.as_deref(), "GET", path, &[], "");
+                assert_eq!(status, 403, "{path} {host:?}");
+                assert_eq!(hdrs.get("cache-control").map(String::as_str), Some("no-store"));
+                assert!(body.contains("host_not_allowed"), "{path} {host:?}");
+            }
+        }
+        let (status, _, body) = raw_http_with_host(
+            addr,
+            Some(&format!("evil.example:{port}")),
+            "POST",
+            "/api/v1/tool/spacewin_pause_resume",
+            &[],
+            "{}",
+        );
+        assert_eq!(status, 403);
+        assert!(body.contains("host_not_allowed"));
+
+        // Every loopback spelling of this listener is still served.
+        for host in [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let (status, _, _) =
+                raw_http_with_host(addr, Some(&host), "GET", "/api/v1/status", &[], "");
+            assert_eq!(status, 200, "{host}");
+        }
+
+        // Browser-only Sec-Fetch-Site is refused even with a valid Host and no Origin.
+        for site in ["same-origin", "same-site", "cross-site", "none"] {
+            let (status, _, body) =
+                raw_http(addr, "GET", "/api/v1/windows", &[("Sec-Fetch-Site", site)], "");
+            assert_eq!(status, 403, "{site}");
+            assert!(body.contains("browser_request_forbidden"));
+        }
+        // Sec-Fetch-Mode alone is sent by non-browser fetch clients and must keep working.
+        let (status, _, _) =
+            raw_http(addr, "GET", "/api/v1/status", &[("Sec-Fetch-Mode", "cors")], "");
+        assert_eq!(status, 200);
 
         shutdown.store(true, Ordering::Release);
     }

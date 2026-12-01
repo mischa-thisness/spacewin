@@ -141,14 +141,14 @@ curl -N http://127.0.0.1:18439/api/v1/events
 | `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` is set |
 | `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Optional constant-time `Authorization: Bearer <token>` secret |
 
-- **Browser CSRF / DNS-Rebinding Protection:** Any request carrying a browser `Origin:` header is rejected with `403 browser_origin_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Browser CSRF / DNS-Rebinding Protection:** The `Host` header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP literal, or the configured `agent_bind_host` (otherwise `403 host_not_allowed`). Any request carrying a browser `Origin:` or `Sec-Fetch-Site:` header is rejected with `403 browser_origin_forbidden` / `browser_request_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
 
 ---
 
 ## Isolated Self-Test
 
-Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, Bearer `401`/`200`, and kill switch `503` without touching your real `config.toml` or live desktop:
+Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, `Host` allowlist `403`, Bearer `401`/`200`, and kill switch `503` without touching your real `config.toml` or live desktop:
 
 ```powershell
 python mcp/spacewin_mcp.py --self-test
