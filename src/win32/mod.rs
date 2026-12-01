@@ -8,6 +8,7 @@ pub mod events;
 pub mod flyout;
 pub mod hotkeys;
 pub mod hud;
+pub mod identity;
 pub mod ipc;
 pub mod preview;
 pub mod tray;

@@ -30,8 +30,14 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
 4. **Master Kill Switch (`agent_mcp_enabled`):**
    - Setting `agent_mcp_enabled = false` in `~/.config/spacewin/config.toml` closes the daemon's HTTP listening socket without requiring a restart (nothing is bound at startup either), and setting it back to `true` reopens it. While it is off, the discovery documents are not served and the stdio MCP servers (`spacewin --mcp`, `mcp/spacewin_mcp.py`) answer every request with a JSON-RPC `agent_mcp_disabled` error.
    - `mcp/spacewin_mcp.py --http` refuses to start while the switch is off, and answers `503 Service Unavailable` on `/mcp` and `/api/v1/*` if it is turned off while running.
-5. **Local Named Pipe Isolation (`\\.\pipe\SpaceWin_v1`):**
+5. **Per-User Named Pipe (`\\.\pipe\SpaceWin_v1-<user SID>-<session id>`):**
+   - The CLI pipe is authenticated by Windows identity rather than by the HTTP token. Each daemon serves a pipe named after its own user SID and session, so two accounts (fast user switching, RDP) never share a pipe.
+   - The pipe has a protected DACL with a single entry: the daemon's own user, with `FILE_GENERIC_READ | FILE_WRITE_DATA`. Other accounts and services running under other accounts cannot connect. `FILE_CREATE_PIPE_INSTANCE` is granted to nobody, so no client can register a competing server instance. A Medium mandatory label (no-write-up, no-read-up) lets a normal CLI reach an elevated daemon while keeping Low-integrity processes out. If this descriptor cannot be built or applied, the daemon serves no pipe; it never falls back to default security.
+   - The daemon creates one instance with `FILE_FLAG_FIRST_PIPE_INSTANCE` and reuses it for every client, so the name is never free while it runs and creation fails (with backoff and a log line) if something else already holds the name.
+   - Before a command runs, the daemon reads the connected client's token and rejects it unless it is the same user in the same session.
+   - Clients (`spacewin` CLI, `spacewin --mcp`, `mcp/spacewin_mcp.py`) open the pipe with exactly that access mask and `SECURITY_IDENTIFICATION`, so a server cannot act as them, and refuse to send anything unless the pipe is owned by their own user.
    - Created with `PIPE_REJECT_REMOTE_CLIENTS`, blocking SMB/network pipe access.
+   - Not covered: other processes running as you in your session can use the pipe, exactly as they can read `config.toml` and the token file. Pipe commands are not gated by `agent_mcp_enabled`.
 6. **Documented Win32 APIs Only:**
    - SpaceWin does not install `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level input hooks, kernel drivers, DLL injections, or undocumented COM virtual-desktop cloaking.
 

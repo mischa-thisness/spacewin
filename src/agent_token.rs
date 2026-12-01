@@ -18,21 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-};
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
-use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
-};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::config;
 
@@ -169,38 +163,7 @@ fn generate_token() -> Result<String, String> {
 
 /// String SID of the user this process runs as (e.g. `S-1-5-21-...`).
 fn current_user_sid_string() -> Option<String> {
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        // TOKEN_USER followed by the SID body; u64 storage keeps the buffer pointer-aligned.
-        let mut buf = [0u64; 32];
-        let mut needed = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            size_of_val(&buf) as u32,
-            &mut needed,
-        ) != 0;
-        CloseHandle(token);
-        if !ok {
-            return None;
-        }
-        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
-        let mut sid_w: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid_w) == 0 || sid_w.is_null() {
-            return None;
-        }
-        let mut len = 0usize;
-        while *sid_w.add(len) != 0 {
-            len += 1;
-        }
-        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w, len));
-        LocalFree(sid_w.cast());
-        Some(sid)
-    }
+    crate::win32::identity::current_user_sid()
 }
 
 /// Security descriptors to try, strictest first. The last resort (`None`) inherits the parent

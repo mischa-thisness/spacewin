@@ -1912,7 +1912,7 @@ fn build_mcp_client_config(
 
 /// Run SpaceWin native zero-Python stdio MCP server (`spacewin --mcp`).
 /// Proxies to live `http://127.0.0.1:<port>/mcp` when daemon HTTP is up, otherwise bridges
-/// Named Pipe `\\.\pipe\SpaceWin_v1` and falls back to standalone Win32 inspection + config.toml.
+/// the per-user Named Pipe (`ipc::pipe_name`) and falls back to standalone Win32 inspection + config.toml.
 pub fn run_stdio_mcp() -> Result<(), String> {
     let backend = StandaloneAgentBackend;
     let stdin = std::io::stdin();

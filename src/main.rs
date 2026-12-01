@@ -266,7 +266,7 @@ USAGE:
                                                   Print ready-to-paste MCP client JSON (HTTP variants
                                                   include your Bearer token: keep it private)
 
-LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:18439):
+LIVE DAEMON CONTROL (per-user Named Pipe \\.\pipe\SpaceWin_v1-<SID>-<session> & HTTP http://127.0.0.1:18439):
   spacewin status | windows | displays | tree     Show live daemon/window/display/tree JSON
   spacewin pause | resume | toggle-pause          Pause or resume automatic reframing
   spacewin retile                                 Force exact retile across all monitors

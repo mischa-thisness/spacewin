@@ -99,7 +99,7 @@ The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; othe
   ```json
   { "mcpServers": { "spacewin": { "command": "C:\\path\\to\\spacewin.exe", "args": ["--mcp"] } } }
   ```
-- **Universal Python 3.9+ stdlib** (proxies live `:18439/mcp`, bridges Named Pipe `\\.\pipe\SpaceWin_v1`, falls back to direct `config.toml` when closed):
+- **Universal Python 3.9+ stdlib** (proxies live `:18439/mcp`, bridges your per-user Named Pipe `\\.\pipe\SpaceWin_v1-<user SID>-<session id>`, falls back to direct `config.toml` when closed):
   ```json
   { "mcpServers": { "spacewin": { "command": "python", "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"] } } }
   ```
@@ -307,7 +307,7 @@ outer = 0
 - **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`)
 - **Session:** `%USERPROFILE%\.local\state\spacewin\session.json` (crash/restart-safe split ratios & pre-tiling frames)
 - **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log` (bounded 2 MiB rotating)
-- **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1`
+- **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1-<user SID>-<session id>` (one per user and session; only that user in that session can connect, and `spacewin status` prints the exact name as `pipe_name`)
 - **Embedded HTTP MCP / REST / SSE:** `http://127.0.0.1:18439` (override via `SPACEWIN_MCP_PORT`, `SPACEWIN_MCP_TOKEN`, `SPACEWIN_MCP_HOST`)
 - **HTTP Bearer Token:** `%USERPROFILE%\.local\state\spacewin\agent-token` (auto-generated, user-only ACL; override via `SPACEWIN_MCP_TOKEN_FILE`; not used when `agent_remote_token` / `SPACEWIN_MCP_TOKEN` is set)
 
@@ -329,6 +329,7 @@ spacewin --help              # Show all CLI subcommands
 ## Security Model
 
 - **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or authenticated private LAN/Tailscale if you opt in).
+- **Per-User Named Pipe:** The CLI pipe is named after your user SID and session, grants connect/read/write to your account only (no other account, no extra server instances), and the daemon re-checks each client's user and session before running a command. Clients verify that the pipe is owned by you before sending anything. See [SECURITY.md](SECURITY.md).
 - **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
 - **Authenticated Loopback:** Loopback is shared by every account, session and sandboxed process on the machine, so every route except `GET /.well-known/agent.json` and `GET /openapi.json` requires `Authorization: Bearer <token>`. Without a configured token, SpaceWin generates a random 256-bit per-user token in `%USERPROFILE%\.local\state\spacewin\agent-token` (protected ACL: your account, SYSTEM and Administrators; Medium integrity label with no-read-up). Delete the file and run `spacewin reload` to rotate it.
 - **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint requires the `Host` header to name the listener itself (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP, or the configured `agent_bind_host`; otherwise `403 host_not_allowed`), rejects requests carrying a browser `Origin:` or `Sec-Fetch-Site:` header (`403 browser_origin_forbidden` / `browser_request_forbidden`), and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.

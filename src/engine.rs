@@ -2825,7 +2825,7 @@ impl Engine {
             },
             "config_path": config::config_path(),
             "session_path": config::session_path(),
-            "pipe_name": crate::win32::ipc::PIPE_NAME,
+            "pipe_name": crate::win32::ipc::pipe_name().ok(),
         })
     }
 

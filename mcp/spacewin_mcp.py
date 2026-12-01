@@ -8,8 +8,9 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, a
      SPACEWIN_MCP_PORT). The Bearer token every HTTP request needs is SPACEWIN_MCP_TOKEN /
      agent_remote_token when set, otherwise the per-user token file
      ~/.local/state/spacewin/agent-token (override via SPACEWIN_MCP_TOKEN_FILE).
-  2. Named Pipe Bridge (Windows): Bridges directly to \\\\.\\pipe\\SpaceWin_v1 if daemon is
-     running without HTTP or on another port.
+  2. Named Pipe Bridge (Windows): Bridges directly to the current user's daemon pipe
+     \\\\.\\pipe\\SpaceWin_v1-<user SID>-<session id> if the daemon is running without HTTP or
+     on another port. The pipe is only used when it is owned by the current user.
   3. Standalone Fallback (Offline / Headless): Reads & writes ~/.config/spacewin/config.toml
      (or SPACEWIN_CONFIG) directly with full rule/config/layout management and secret redaction.
 
@@ -49,7 +50,10 @@ SERVER_NAME = "spacewin"
 SERVER_VERSION = "0.3.0"
 DEFAULT_PORT = 18439
 DEFAULT_BIND_HOST = "127.0.0.1"
-PIPE_NAME = r"\\.\pipe\SpaceWin_v1"
+PIPE_NAME_PREFIX = r"\\.\pipe\SpaceWin_v1"
+# FILE_GENERIC_READ | FILE_WRITE_DATA: what the daemon's pipe DACL grants its own user. It
+# excludes FILE_CREATE_PIPE_INSTANCE (0x4), which GENERIC_WRITE would request.
+PIPE_CLIENT_ACCESS = 0x00120089 | 0x0002
 TOKEN_FILE_NAME = "agent-token"
 SUPPORTED_PROTOCOLS = (
     "2024-11-05",
@@ -638,22 +642,139 @@ def proxy_to_daemon_http(
         return None
 
 
-def send_named_pipe(command: str, *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
-    if disable_proxy or os.name != "nt" or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in ("1", "true", "yes"):
+def _current_session_id() -> Optional[int]:
+    if os.name != "nt":
         return None
     try:
-        with open(PIPE_NAME, "r+b", buffering=0) as pipe:
-            pipe.write((command.strip() + "\n").encode("utf-8"))
-            pipe.flush()
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+        session = wintypes.DWORD(0)
+        if not kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
+            return None
+        return int(session.value)
+    except Exception:
+        return None
+
+
+def pipe_name() -> Optional[str]:
+    """Name of the current user's daemon pipe in the current session (None off Windows).
+
+    The daemon serves `\\\\.\\pipe\\SpaceWin_v1-<user SID>-<session id>`: one pipe per user and
+    session, so another account's daemon is never addressed by accident.
+    """
+    sid = _current_user_sid()
+    session = _current_session_id()
+    if not sid or session is None:
+        return None
+    return f"{PIPE_NAME_PREFIX}-{sid}-{session}"
+
+
+def _open_verified_pipe(name: str, expected_owner_sid: str) -> Optional[int]:
+    """Open the client end of `name` and return a file descriptor, or None.
+
+    - Requests PIPE_CLIENT_ACCESS: the pipe's DACL withholds FILE_CREATE_PIPE_INSTANCE, which a
+      plain open(name, "r+b") (GENERIC_WRITE) would ask for.
+    - SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: whoever serves the pipe cannot act as us.
+    - The pipe must be owned by `expected_owner_sid` (our own user). A pipe that another account
+      created under our name is closed again before anything is written to it.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    # OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    handle = kernel32.CreateFileW(name, PIPE_CLIENT_ACCESS, 0, None, 3, 0x00100000 | 0x00010000, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        return None
+    owner_ok = False
+    try:
+        owner = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        # SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION
+        if advapi32.GetSecurityInfo(handle, 6, 0x1, ctypes.byref(owner), None, None, None, ctypes.byref(sd)) == 0:
+            try:
+                sid_str = ctypes.c_void_p()
+                if owner.value and advapi32.ConvertSidToStringSidW(owner, ctypes.byref(sid_str)) and sid_str.value:
+                    try:
+                        owner_ok = ctypes.wstring_at(sid_str.value).lower() == expected_owner_sid.lower()
+                    finally:
+                        kernel32.LocalFree(sid_str)
+            finally:
+                if sd.value:
+                    kernel32.LocalFree(sd)
+        if not owner_ok:
+            return None
+        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+    finally:
+        if not owner_ok:
+            kernel32.CloseHandle(handle)
+
+
+def _pipe_roundtrip(name: str, expected_owner_sid: str, command: str) -> Optional[str]:
+    """Send one command line over a verified pipe and return the reply line (None on failure)."""
+    try:
+        fd = _open_verified_pipe(name, expected_owner_sid)
+        if fd is None:
+            return None
+        try:
+            os.write(fd, (command.strip() + "\n").encode("utf-8"))
             chunks: List[bytes] = []
             while True:
-                data = pipe.read(4096)
+                data = os.read(fd, 4096)
                 if not data:
                     break
                 chunks.append(data)
                 if b"\n" in data:
                     break
-        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        finally:
+            os.close(fd)
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return None
+
+
+def send_named_pipe(command: str, *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    if disable_proxy or os.name != "nt" or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in ("1", "true", "yes"):
+        return None
+    try:
+        name = pipe_name()
+        sid = _current_user_sid()
+        if not name or not sid:
+            return None
+        text = _pipe_roundtrip(name, sid, command)
         return json.loads(text) if text else None
     except Exception:
         return None
@@ -1078,7 +1199,7 @@ def execute_standalone_tool(
                 "origin_csrf_protected": True,
             },
             "config_path": str(config_path()),
-            "pipe_name": PIPE_NAME,
+            "pipe_name": pipe_name(),
             "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE.",
         }
 
@@ -2124,6 +2245,108 @@ def _http_call(
         return e.code, hdrs, e.read().decode("utf-8", errors="replace")
 
 
+def _self_test_named_pipe() -> None:
+    """Windows only: serve a throwaway pipe that carries the daemon's security descriptor and
+    drive it with the bridge's own client code. Never touches a real daemon pipe."""
+    import ctypes
+    from ctypes import wintypes
+
+    sid = _current_user_sid()
+    session = _current_session_id()
+    assert sid and sid.startswith("S-1-") and session is not None
+    assert pipe_name() == f"{PIPE_NAME_PREFIX}-{sid}-{session}"
+    assert PIPE_CLIENT_ACCESS & 0x4 == 0, "clients must not request FILE_CREATE_PIPE_INSTANCE"
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    kernel32.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR] + [wintypes.DWORD] * 6 + [ctypes.c_void_p]
+    kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.ConnectNamedPipe.restype = wintypes.BOOL
+    io_args = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    kernel32.ReadFile.argtypes = io_args
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = io_args
+    kernel32.WriteFile.restype = wintypes.BOOL
+    for fn in (kernel32.FlushFileBuffers, kernel32.DisconnectNamedPipe, kernel32.CloseHandle):
+        fn.argtypes = [wintypes.HANDLE]
+        fn.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    name = f"\\\\.\\pipe\\SpaceWin_selftest-{os.getpid()}-{secrets.token_hex(4)}"
+    # Same descriptor as src/win32/ipc.rs: owner = user, one ACE for that user, Medium label.
+    sddl = f"O:{sid}D:P(A;;{PIPE_CLIENT_ACCESS:#x};;;{sid})S:(ML;;NWNR;;;ME)"
+    sd = ctypes.c_void_p()
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None)
+    sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+    # PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS, one instance
+    server = kernel32.CreateNamedPipeW(name, 0x3 | 0x00080000, 0x8, 1, 8192, 8192, 0, ctypes.byref(sa))
+    kernel32.LocalFree(sd)
+    assert server is not None and server != ctypes.c_void_p(-1).value, "test pipe creation failed"
+
+    seen: List[str] = []
+
+    def serve() -> None:
+        buf = ctypes.create_string_buffer(4096)
+        n = wintypes.DWORD(0)
+        while not seen:
+            if not kernel32.ConnectNamedPipe(server, None) and ctypes.get_last_error() != 535:  # ERROR_PIPE_CONNECTED
+                kernel32.DisconnectNamedPipe(server)
+                time.sleep(0.01)
+                continue
+            if kernel32.ReadFile(server, buf, len(buf), ctypes.byref(n), None) and n.value:
+                seen.append(buf.raw[: n.value].decode("utf-8").strip())
+                reply = (json.dumps({"ok": True, "echo": seen[-1]}) + "\n").encode("utf-8")
+                kernel32.WriteFile(server, reply, len(reply), ctypes.byref(n), None)
+                kernel32.FlushFileBuffers(server)
+            kernel32.DisconnectNamedPipe(server)
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        # A client expecting another owner backs out before writing its command.
+        assert _pipe_roundtrip(name, "S-1-5-18", "quit") is None
+        # GENERIC_WRITE includes FILE_CREATE_PIPE_INSTANCE, which the DACL withholds.
+        denied = False
+        for _ in range(200):
+            try:
+                open(name, "r+b", buffering=0).close()
+                raise AssertionError("GENERIC_READ | GENERIC_WRITE open must be denied")
+            except PermissionError:
+                denied = True
+                break
+            except OSError:
+                time.sleep(0.01)
+        assert denied
+        reply = None
+        for _ in range(200):
+            reply = _pipe_roundtrip(name, sid, "status")
+            if reply:
+                break
+            time.sleep(0.01)
+        assert reply and json.loads(reply) == {"ok": True, "echo": "status"}, reply
+        t.join(timeout=2)
+        assert seen == ["status"], seen
+    finally:
+        if not t.is_alive():
+            kernel32.CloseHandle(server)
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
@@ -2192,6 +2415,12 @@ def run_self_test() -> int:
             )
             assert call_rule_rm and call_rule_rm["result"]["structuredContent"]["removed"] == 1
             print("[PASS] MCP JSON-RPC (initialize, ping, 10 tools, 4 resources, 3 prompts, isolated config/rules)")
+
+            if os.name == "nt":
+                _self_test_named_pipe()
+                print("[PASS] Named Pipe client (per-user name, restricted access mask, owner check, identification-level QoS)")
+            else:
+                assert pipe_name() is None
 
             # 3. Live ephemeral HTTP server verification (Origin CSRF 403, Bearer 401/200, Kill Switch 503, OpenAPI, SSE)
             server = make_http_server("127.0.0.1", 0, disable_proxy=True)
