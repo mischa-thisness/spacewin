@@ -139,6 +139,22 @@ pub fn open_guarded(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
+/// Open `path` for writing (created when missing) with the guarded rules, and refuse a file
+/// that has more than one name: a hard link planted in a user-writable folder resolves to the
+/// requested path, so only the link count reveals that an in-place rewrite would modify a
+/// file elsewhere (for example a system file the user cannot write themselves).
+pub fn open_for_rewrite(path: &Path) -> io::Result<File> {
+    let file = open_guarded(path, OpenOptions::new().write(true).create(true))?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(refused(path, "it has other hard links"));
+    }
+    Ok(file)
+}
+
 /// Open `path`: guarded while elevated, plain `OpenOptions::open` otherwise.
 pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     if active() {
@@ -176,7 +192,7 @@ pub fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         create_dir_all_guarded(parent)?;
     }
-    let mut file = open_guarded(path, OpenOptions::new().write(true).create(true))?;
+    let mut file = open_for_rewrite(path)?;
     file.set_len(0)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -292,6 +308,25 @@ mod tests {
         drop(direct);
         assert!(!target.join("sub").exists());
         let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_linked_file_is_not_rewritten() {
+        let dir = scratch_dir("hardlink");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere.txt");
+        fs::write(&target, b"keep").unwrap();
+        let link = dir.join("session.json");
+        if fs::hard_link(&target, &link).is_err() {
+            eprintln!("skipped: hard links unavailable on this volume");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = write_in_place(&link, b"x").expect_err("hard link must be refused");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
+        assert!(open_for_rewrite(&link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -46,8 +46,7 @@ fn log_line_guarded(path: &Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs_guard::create_dir_all(parent);
     }
-    let Ok(mut f) = fs_guard::open_guarded(path, OpenOptions::new().write(true).create(true))
-    else {
+    let Ok(mut f) = fs_guard::open_for_rewrite(path) else {
         return;
     };
     if f.metadata().is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
