@@ -4813,6 +4813,9 @@ mod tests {
             earliest_engine_deadline(false, Some(settle), Some(reconcile), None, Some(save)),
             Some(reconcile)
         );
-        assert_eq!(earliest_engine_deadline(false, None, None, None, None), None);
+        assert_eq!(
+            earliest_engine_deadline(false, None, None, None, None),
+            None
+        );
     }
 }
