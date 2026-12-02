@@ -222,8 +222,12 @@ impl LayoutTree {
     /// saved slot ID whose window is still alive to its newly assigned live ID. Leaves of
     /// saved windows that did not survive are pruned *before* renaming, so a stale saved
     /// ID can never collide with a freshly assigned live one.
-    #[must_use]
-    pub fn restore(self, map: &HashMap<SlotId, SlotId>) -> Self {
+    ///
+    /// The file is untrusted input: a tree with zero weights, repeated leaves or empty
+    /// nested splits, or one whose surviving leaves do not exactly match `map`, is rejected
+    /// so the caller can start that monitor fresh instead of panicking in later sizing code.
+    pub fn restore(self, map: &HashMap<SlotId, SlotId>) -> Result<Self, String> {
+        validate_node(&self.root, true, &mut HashSet::new())?;
         let fallback_axis = self.root_axis();
         let matched = map.keys().copied().collect::<HashSet<_>>();
         let unused_frame = Rect::new(0, 0, 0, 0);
@@ -231,9 +235,9 @@ impl LayoutTree {
             root: retain_root(self.root, &matched, fallback_axis, unused_frame, false),
         };
         tree.unwrap_single_split_root();
-        tree.dedupe_leaves();
         tree.remap_slots(map);
-        tree
+        tree.validate(&map.values().copied().collect::<Vec<_>>())?;
+        Ok(tree)
     }
 
     /// Drop every repeated leaf after its first occurrence, collapsing splits left empty
@@ -914,7 +918,7 @@ mod tests {
         let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2), SlotId(3)]);
         let map = HashMap::from([(SlotId(2), SlotId(1)), (SlotId(3), SlotId(2))]);
 
-        let tree = saved.restore(&map);
+        let tree = saved.restore(&map).expect("valid saved tree");
         assert_eq!(tree.slots(), vec![SlotId(1), SlotId(2)]);
         assert!(tree.validate(&[SlotId(1), SlotId(2)]).is_ok());
         let placements = tree.placements(output);
@@ -936,7 +940,7 @@ mod tests {
         );
         let map = HashMap::from([(SlotId(3), SlotId(1))]);
 
-        let tree = saved.restore(&map);
+        let tree = saved.restore(&map).expect("valid saved tree");
         assert_eq!(tree.slots(), vec![SlotId(1)]);
         assert!(tree.validate(&[SlotId(1)]).is_ok());
         assert_eq!(tree.placements(output), vec![(SlotId(1), output)]);
@@ -958,5 +962,49 @@ mod tests {
         assert_eq!(tree.slots(), vec![SlotId(1), SlotId(2)]);
         assert!(tree.validate(&[SlotId(1), SlotId(2)]).is_ok());
         assert_eq!(tree.placements(output).len(), 2);
+    }
+
+    /// Round-trip a tree through JSON, letting the test corrupt it the way a hand-edited,
+    /// truncated or crafted `session.json` could.
+    fn tampered(tree: &LayoutTree, edit: impl FnOnce(&mut serde_json::Value)) -> LayoutTree {
+        let mut json = serde_json::to_value(tree).unwrap();
+        edit(&mut json);
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn restore_rejects_zero_weight_children() {
+        let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2)]);
+        let saved = tampered(&saved, |json| {
+            json["root"]["Split"]["children"][0]["weight"] = 0.into();
+            json["root"]["Split"]["children"][1]["weight"] = 0.into();
+        });
+        let map = HashMap::from([(SlotId(1), SlotId(1)), (SlotId(2), SlotId(2))]);
+        assert!(saved.restore(&map).is_err());
+    }
+
+    #[test]
+    fn restore_rejects_duplicate_saved_leaves() {
+        let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2), SlotId(2)]);
+        let map = HashMap::from([(SlotId(1), SlotId(1)), (SlotId(2), SlotId(2))]);
+        assert!(saved.restore(&map).is_err());
+    }
+
+    #[test]
+    fn restore_rejects_empty_nested_splits() {
+        let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2)]);
+        let saved = tampered(&saved, |json| {
+            json["root"]["Split"]["children"][1]["node"] =
+                serde_json::json!({ "Split": { "axis": "vertical", "children": [] } });
+        });
+        let map = HashMap::from([(SlotId(1), SlotId(1))]);
+        assert!(saved.restore(&map).is_err());
+    }
+
+    #[test]
+    fn restore_rejects_matched_slots_missing_from_the_tree() {
+        let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1)]);
+        let map = HashMap::from([(SlotId(1), SlotId(1)), (SlotId(9), SlotId(2))]);
+        assert!(saved.restore(&map).is_err());
     }
 }

@@ -356,8 +356,15 @@ impl Engine {
             }
             if !slot_remap.is_empty() {
                 // Prune saved leaves whose window is gone before renaming, so a stale saved
-                // ID cannot collide with a newly assigned one and duplicate a tile.
-                let tree = saved_mon.tree.restore(&slot_remap);
+                // ID cannot collide with a newly assigned one and duplicate a tile. A tree
+                // that fails validation is dropped; reconcile then tiles that monitor fresh.
+                let tree = match saved_mon.tree.restore(&slot_remap) {
+                    Ok(tree) => tree,
+                    Err(err) => {
+                        sw_log!("session.json: discarded saved layout for monitor {mon_id}: {err}");
+                        continue;
+                    }
+                };
                 let mon_state = self.monitors.entry(mon_id).or_default();
                 mon_state.tree = tree;
                 restored_trees += 1;
