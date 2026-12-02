@@ -234,7 +234,7 @@ mod tests {
     fn compare_form_strips_prefix_and_case() {
         assert_eq!(
             normalize_for_compare(r"\\?\C:\Profiles\Someone\.config\spacewin\config.toml"),
-            normalize_for_compare(r"c:/users/someone/.config/spacewin/config.toml")
+            normalize_for_compare(r"c:/profiles/someone/.config/spacewin/config.toml")
         );
         assert_eq!(
             normalize_for_compare(r"\\?\UNC\server\share\x"),
