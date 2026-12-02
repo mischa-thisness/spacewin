@@ -2,10 +2,19 @@
 //!
 //! Local IPC peers (Named Pipe clients and servers) are authenticated by Windows identity
 //! instead of by a shared secret. SIDs are compared in their string form (`S-1-5-21-...`).
+//! [`listener_owner`] answers the same question for a loopback TCP port before a Bearer token
+//! is sent to it.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -156,6 +165,113 @@ pub fn same_sid(a: &str, b: &str) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
+/// Who owns the TCP listener that a local connection to an address would reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerOwner {
+    /// Nothing is listening there.
+    NotListening,
+    /// Every listener that could take the connection runs as the current user.
+    CurrentUser,
+    /// A listener runs as another account, or its owner cannot be determined. The PID is 0
+    /// when the listener table itself could not be read.
+    Other(u32),
+}
+
+struct ListenerRow {
+    ip: IpAddr,
+    port: u16,
+    pid: u32,
+}
+
+/// Raw `MIB_TCPTABLE_OWNER_PID` / `MIB_TCP6TABLE_OWNER_PID` listener table as `u32` words
+/// (both layouts consist of 4-byte fields only).
+fn tcp_listener_table(family: u16) -> Option<Vec<u32>> {
+    let mut bytes = 0u32;
+    for _ in 0..4 {
+        let mut buf = vec![0u32; (bytes as usize).div_ceil(4).max(1)];
+        let mut size = (buf.len() * 4) as u32;
+        let status = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(family),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match status {
+            0 => return Some(buf),
+            // The table can grow between the sizing call and the real one: leave headroom.
+            ERROR_INSUFFICIENT_BUFFER => bytes = size + 256,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn tcp_listeners() -> Option<Vec<ListenerRow>> {
+    let mut rows = Vec::new();
+
+    // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
+    let v4 = tcp_listener_table(AF_INET)?;
+    let count = *v4.first()? as usize;
+    for row in v4[1..].chunks_exact(6).take(count) {
+        rows.push(ListenerRow {
+            ip: IpAddr::V4(Ipv4Addr::from(row[1].to_ne_bytes())),
+            port: u16::from_be(row[2] as u16),
+            pid: row[5],
+        });
+    }
+
+    // MIB_TCP6ROW_OWNER_PID: local addr[16], scope, local port, remote addr[16], scope,
+    // remote port, state, pid. IPv6 may be disabled, in which case there is nothing to add.
+    if let Some(v6) = tcp_listener_table(AF_INET6) {
+        let count = v6.first().copied().unwrap_or(0) as usize;
+        for row in v6[1..].chunks_exact(14).take(count) {
+            let mut addr = [0u8; 16];
+            for (chunk, word) in addr.chunks_exact_mut(4).zip(&row[0..4]) {
+                chunk.copy_from_slice(&word.to_ne_bytes());
+            }
+            rows.push(ListenerRow {
+                ip: IpAddr::V6(Ipv6Addr::from(addr)),
+                port: u16::from_be(row[5] as u16),
+                pid: row[13],
+            });
+        }
+    }
+    Some(rows)
+}
+
+/// Find out who would answer a local TCP connection to `addr`, without connecting.
+///
+/// A listener bound to exactly `addr` takes precedence over wildcard listeners
+/// (`0.0.0.0`, and the dual-stack `::` for IPv4 targets). Used before a credential is sent to
+/// a loopback port, which any account on the machine may have bound first.
+#[must_use]
+pub fn listener_owner(addr: SocketAddr) -> ListenerOwner {
+    let (Some(me), Some(rows)) = (current_user_sid(), tcp_listeners()) else {
+        return ListenerOwner::Other(0);
+    };
+    let on_port = || rows.iter().filter(|r| r.port == addr.port());
+    let mut pids: Vec<u32> = on_port().filter(|r| r.ip == addr.ip()).map(|r| r.pid).collect();
+    if pids.is_empty() {
+        pids = on_port()
+            .filter(|r| r.ip.is_unspecified() && (r.ip.is_ipv6() || addr.is_ipv4()))
+            .map(|r| r.pid)
+            .collect();
+    }
+    if pids.is_empty() {
+        return ListenerOwner::NotListening;
+    }
+    for pid in pids {
+        if !process_user_sid(pid).is_some_and(|sid| same_sid(&sid, &me)) {
+            return ListenerOwner::Other(pid);
+        }
+    }
+    ListenerOwner::CurrentUser
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +286,33 @@ mod tests {
         assert!(same_sid(&own, &sid));
         assert!(!same_sid("", ""));
         assert!(!same_sid(&sid, "S-1-5-18"));
+    }
+
+    #[test]
+    fn own_listeners_are_recognised_and_closed_ports_are_not_listening() {
+        use std::net::TcpListener;
+
+        let exact = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = exact.local_addr().unwrap();
+        assert_eq!(listener_owner(addr), ListenerOwner::CurrentUser);
+        drop(exact);
+        assert_eq!(listener_owner(addr), ListenerOwner::NotListening);
+
+        // A wildcard listener of ours also answers loopback connections.
+        let wild = TcpListener::bind("0.0.0.0:0").expect("bind wildcard");
+        let port = wild.local_addr().unwrap().port();
+        let via_loopback = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(listener_owner(via_loopback), ListenerOwner::CurrentUser);
+        drop(wild);
+
+        // IPv6 loopback, where the stack has it.
+        if let Ok(v6) = TcpListener::bind("[::1]:0") {
+            let addr6 = v6.local_addr().unwrap();
+            assert_eq!(listener_owner(addr6), ListenerOwner::CurrentUser);
+            // An IPv6-only loopback listener does not answer the IPv4 loopback address.
+            let v4_same_port = SocketAddr::from(([127, 0, 0, 1], addr6.port()));
+            assert_ne!(listener_owner(v4_same_port), ListenerOwner::CurrentUser);
+        }
     }
 
     #[test]

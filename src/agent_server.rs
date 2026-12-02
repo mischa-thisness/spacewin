@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::windows::io::{FromRawSocket, RawSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -25,6 +26,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, INVALID_SOCKET, IPPROTO_TCP,
+    SO_EXCLUSIVEADDRUSE, SOCK_STREAM, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+    SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA,
+    WSASocketW, WSAStartup, bind, closesocket, listen, setsockopt,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::agent_token;
@@ -33,6 +40,7 @@ use crate::core::LayoutMode;
 use crate::defaults;
 use crate::sw_log;
 use crate::win32::displays::enumerate_displays;
+use crate::win32::identity::{self, ListenerOwner};
 use crate::win32::ipc;
 use crate::win32::window::snapshot_windows;
 
@@ -183,7 +191,9 @@ impl DaemonAgentHandle {
                 );
             }
             ListenerChange::BindFailed(err) => {
-                sw_log!("embedded MCP HTTP server bind warning: {err}");
+                sw_log!(
+                    "embedded MCP HTTP server NOT listening: {err}. Another process (for example another user's SpaceWin) may hold the port; set a free agent_mcp_port in config.toml. Until then `spacewin status` shows mcp_addr: null and stdio clients use the Named Pipe."
+                );
             }
         }
     }
@@ -432,8 +442,7 @@ pub fn spawn_http_server<B: AgentBackend>(
     backend: Arc<B>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<SocketAddr, String> {
-    let listener =
-        TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let listener = bind_exclusive(bind_addr)?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
@@ -500,6 +509,110 @@ pub fn spawn_http_server<B: AgentBackend>(
         .map_err(|e| format!("failed to spawn HTTP server thread: {e}"))?;
 
     Ok(local_addr)
+}
+
+/// Bind `bind_addr` (`host:port`) with `SO_EXCLUSIVEADDRUSE`.
+///
+/// Without it another socket that sets `SO_REUSEADDR` can bind the same address and port
+/// while the daemon is listening and take over its connections, Bearer tokens included.
+fn bind_exclusive(bind_addr: &str) -> Result<TcpListener, String> {
+    let addrs = bind_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let mut last_err = format!("failed to bind {bind_addr}: no address");
+    for addr in addrs {
+        match bind_exclusive_addr(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last_err = format!("failed to bind {addr}: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+fn bind_exclusive_addr(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    static WINSOCK: std::sync::Once = std::sync::Once::new();
+    // Winsock stays loaded for the life of the process, as with std's own sockets.
+    WINSOCK.call_once(|| unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        let _ = WSAStartup(0x0202, &mut data);
+    });
+
+    unsafe {
+        let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+        let sock: SOCKET = WSASocketW(
+            i32::from(family),
+            SOCK_STREAM,
+            IPPROTO_TCP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if sock == INVALID_SOCKET {
+            return Err(std::io::Error::last_os_error());
+        }
+        // From here on the listener owns the socket and closes it on every error path.
+        let fail = |sock: SOCKET| {
+            let err = std::io::Error::last_os_error();
+            closesocket(sock);
+            Err(err)
+        };
+
+        let exclusive: i32 = 1;
+        if setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const exclusive).cast(),
+            size_of::<i32>() as i32,
+        ) == SOCKET_ERROR
+        {
+            return fail(sock);
+        }
+
+        let bound = match addr {
+            SocketAddr::V4(v4) => {
+                let sa = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(v4.ip().octets()),
+                        },
+                    },
+                    sin_zero: [0; 8],
+                };
+                bind(
+                    sock,
+                    (&raw const sa).cast::<SOCKADDR>(),
+                    size_of::<SOCKADDR_IN>() as i32,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let sa = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: v6.ip().octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 {
+                        sin6_scope_id: v6.scope_id(),
+                    },
+                };
+                bind(
+                    sock,
+                    (&raw const sa).cast::<SOCKADDR>(),
+                    size_of::<SOCKADDR_IN6>() as i32,
+                )
+            }
+        };
+        if bound == SOCKET_ERROR || listen(sock, 128) == SOCKET_ERROR {
+            return fail(sock);
+        }
+        Ok(TcpListener::from_raw_socket(sock as RawSocket))
+    }
 }
 
 struct AtomicCounterGuard(Arc<AtomicUsize>);
@@ -1991,6 +2104,34 @@ fn proxy_line_to_daemon_http(raw_json: &str) -> Option<(u16, String)> {
     let port = cfg.settings.effective_mcp_port();
     let token = client_auth_token(&cfg, false).unwrap_or_default();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    proxy_line_to_http(addr, &token, raw_json)
+}
+
+/// Whether the listener on loopback `addr` may be handed the Bearer token: only when it runs
+/// as the current user. Any account can bind a loopback port first (before the daemon starts,
+/// or after it quit), and would otherwise collect the token and feed forged tool results back
+/// to the agent.
+fn daemon_listener_trusted(addr: SocketAddr) -> bool {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    match identity::listener_owner(addr) {
+        ListenerOwner::CurrentUser => true,
+        ListenerOwner::NotListening => false,
+        ListenerOwner::Other(pid) => {
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "spacewin: {addr} is held by a process of another account (pid {pid}), not by your SpaceWin daemon; not sending the agent token there. Choose a free agent_mcp_port in config.toml if another user's SpaceWin owns this port."
+                );
+            }
+            false
+        }
+    }
+}
+
+fn proxy_line_to_http(addr: SocketAddr, token: &str, raw_json: &str) -> Option<(u16, String)> {
+    if !daemon_listener_trusted(addr) {
+        return None;
+    }
+    let port = addr.port();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -2990,6 +3131,47 @@ mod tests {
         assert_eq!(raw_http(second, "GET", "/api/v1/status", &[], "").0, 200);
         slot.stop();
         assert_eq!(slot.bound_addr(), None);
+    }
+
+    #[test]
+    fn stdio_proxy_reaches_a_listener_of_the_current_user_only() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", backend, Arc::clone(&shutdown)).unwrap();
+        assert!(daemon_listener_trusted(addr));
+
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let (status, body) = proxy_line_to_http(addr, LOCAL_TOKEN, ping).expect("proxied");
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 1);
+
+        // Nothing is sent once nobody (of ours) listens on the port any more.
+        shutdown.store(true, Ordering::Release);
+        let mut closed = false;
+        for _ in 0..80 {
+            thread::sleep(Duration::from_millis(25));
+            if !daemon_listener_trusted(addr) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "listener still registered after shutdown");
+        assert!(proxy_line_to_http(addr, LOCAL_TOKEN, ping).is_none());
+    }
+
+    #[test]
+    fn listener_is_bound_exclusively() {
+        let first = bind_exclusive("127.0.0.1:0").expect("exclusive bind");
+        let addr = first.local_addr().unwrap();
+        // A second bind of the same address is refused while the first is alive, both for
+        // another exclusive socket and for a plain one.
+        assert!(bind_exclusive(&addr.to_string()).is_err());
+        assert!(TcpListener::bind(addr).is_err());
+        drop(first);
+        drop(bind_exclusive(&addr.to_string()).expect("rebind after close"));
+        // Host names resolve too.
+        drop(bind_exclusive("localhost:0").expect("bind localhost"));
+        assert!(bind_exclusive("not a host:0").is_err());
     }
 
     #[test]

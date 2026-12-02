@@ -154,13 +154,14 @@ curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 
 - **Browser CSRF / DNS-Rebinding Protection:** The `Host` header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP literal, or the configured `agent_bind_host` (otherwise `403 host_not_allowed`). Any request carrying a browser `Origin:` or `Sec-Fetch-Site:` header is rejected with `403 browser_origin_forbidden` / `browser_request_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Authenticated Loopback:** Every route except loopback `GET /.well-known/agent.json` and `GET /openapi.json` answers `401 unauthorized` without the right Bearer token, so other accounts, services and Low-integrity sandboxed processes on the same machine cannot read window titles or drive tools. The daemon, `spacewin.exe --mcp`, and `spacewin_mcp.py` (stdio proxy and `--http` server) all share the same token source.
+- **Token Goes Only to Your Own Daemon:** Before a stdio server sends the token to a loopback port, it checks that the process listening there runs as your Windows user. If another account holds the port (for example a second user's SpaceWin on a shared machine), nothing is sent, a warning is printed to stderr once, and the server falls back to your per-user Named Pipe (`\\.\pipe\SpaceWin_v1-<user SID>-<session id>`) or the offline `config.toml` path. Give each user their own `agent_mcp_port` in that case.
 - **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
 
 ---
 
 ## Isolated Self-Test
 
-Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, `Host` allowlist `403`, default loopback Bearer `401`/`200` with an isolated token file, and kill switch `503` without touching your real `config.toml` or live desktop:
+Verify the Python MCP server, HTTP/REST/OpenAPI/SSE endpoints, CSRF `403`, `Host` allowlist `403`, default loopback Bearer `401`/`200` with an isolated token file, the Named Pipe client against a throwaway pipe (Windows), exclusive port binding, the listener-owner check, and kill switch `503` without touching your real `config.toml` or live desktop:
 
 ```powershell
 python mcp/spacewin_mcp.py --self-test

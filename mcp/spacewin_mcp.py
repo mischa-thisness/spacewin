@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -393,6 +394,12 @@ def _read_local_token_settled(path: Path) -> str:
 
 
 def _current_user_sid() -> Optional[str]:
+    return _process_user_sid(None)
+
+
+def _process_user_sid(pid: Optional[int]) -> Optional[str]:
+    """String SID of the user a process runs as (None = this process). None when the process
+    or its token cannot be opened, e.g. because it belongs to another account."""
     if os.name != "nt":
         return None
     try:
@@ -402,6 +409,8 @@ def _current_user_sid() -> Optional[str]:
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         kernel32.LocalFree.restype = ctypes.c_void_p
@@ -412,9 +421,19 @@ def _current_user_sid() -> Optional[str]:
         advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
         advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
 
+        if pid is None:
+            process = kernel32.GetCurrentProcess()  # pseudo handle, never closed
+        else:
+            process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not process:
+                return None
         token = wintypes.HANDLE()
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
-            return None
+        try:
+            if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+                return None
+        finally:
+            if pid is not None:
+                kernel32.CloseHandle(process)
         try:
             buf = ctypes.create_string_buffer(256)
             needed = wintypes.DWORD(0)
@@ -608,6 +627,124 @@ def redacted_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _tcp_listeners() -> Optional[List[Tuple[str, int, int]]]:
+    """Listening TCP sockets on this machine as (ip, port, owning pid); None if unavailable."""
+    import ctypes
+    import struct
+    from ctypes import wintypes
+
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    iphlpapi.GetExtendedTcpTable.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+        wintypes.ULONG,
+        ctypes.c_int,
+        wintypes.ULONG,
+    ]
+    iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+
+    def table(family: int) -> Optional[bytes]:
+        want = 0
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(max(want, 4))
+            size = wintypes.DWORD(len(buf))
+            status = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, 3, 0)  # TCP_TABLE_OWNER_PID_LISTENER
+            if status == 0:
+                return buf.raw
+            if status != 122:  # ERROR_INSUFFICIENT_BUFFER
+                return None
+            want = size.value + 256  # the table may grow before the next call
+        return None
+
+    rows: List[Tuple[str, int, int]] = []
+    v4 = table(2)  # AF_INET
+    if v4 is None:
+        return None
+    (count,) = struct.unpack_from("<I", v4, 0)
+    for i in range(min(count, (len(v4) - 4) // 24)):
+        # MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid
+        _state, addr, port, _raddr, _rport, pid = struct.unpack_from("<I4sI4sII", v4, 4 + i * 24)
+        rows.append((str(ipaddress.IPv4Address(addr)), socket.ntohs(port & 0xFFFF), pid))
+    v6 = table(23)  # AF_INET6; absent when IPv6 is disabled
+    if v6 is not None:
+        (count,) = struct.unpack_from("<I", v6, 0)
+        for i in range(min(count, (len(v6) - 4) // 56)):
+            # MIB_TCP6ROW_OWNER_PID: local addr, scope, local port, remote addr, scope, remote port, state, pid
+            addr, _scope, port, _raddr, _rscope, _rport, _state, pid = struct.unpack_from("<16sII16sIIII", v6, 4 + i * 56)
+            rows.append((str(ipaddress.IPv6Address(addr)), socket.ntohs(port & 0xFFFF), pid))
+    return rows
+
+
+def _listener_owner(ip: str, port: int) -> Tuple[str, int]:
+    """Who would answer a local TCP connection to ip:port, without connecting.
+
+    Returns ("none", 0) when nothing listens there, ("self", 0) when every listener that could
+    take the connection runs as the current user, and ("other", pid) when one runs as another
+    account or cannot be identified (pid 0: the listener table itself was unreadable). A
+    listener bound to exactly `ip` takes precedence over wildcard listeners.
+    """
+    try:
+        me = _current_user_sid()
+        rows = _tcp_listeners()
+        target = ipaddress.ip_address(ip)
+    except Exception:
+        return "other", 0
+    if not me or rows is None:
+        return "other", 0
+    on_port = [(ipaddress.ip_address(r_ip), pid) for r_ip, r_port, pid in rows if r_port == port]
+    pids = [pid for r_ip, pid in on_port if r_ip == target]
+    if not pids:
+        pids = [pid for r_ip, pid in on_port if r_ip.is_unspecified and (r_ip.version == 6 or target.version == 4)]
+    if not pids:
+        return "none", 0
+    for pid in pids:
+        owner = _process_user_sid(pid)
+        if not owner or owner.lower() != me.lower():
+            return "other", pid
+    return "self", 0
+
+
+_foreign_listener_warned = False
+
+
+def _daemon_target_trusted(base_url: str) -> bool:
+    """May the Bearer token be sent to `base_url`?
+
+    Any account on the machine can bind a loopback port before the daemon does (or after it
+    quit) and would then receive the token and answer with forged tool results. For loopback
+    targets on Windows the listener must therefore run as the current user. Non-loopback
+    targets (an explicit SPACEWIN_MCP_URL to another machine) cannot be checked this way.
+    """
+    global _foreign_listener_warned
+    if os.name != "nt":
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except Exception:
+        return False
+    if host.lower() == "localhost":
+        candidates = ["127.0.0.1", "::1"]
+    elif _is_loopback_ip(host):
+        candidates = [host]
+    else:
+        return True
+    owners = [_listener_owner(ip, port) for ip in candidates]
+    foreign = [pid for kind, pid in owners if kind == "other"]
+    if foreign:
+        if not _foreign_listener_warned:
+            _foreign_listener_warned = True
+            sys.stderr.write(
+                f"spacewin: {host}:{port} is held by a process of another account (pid {foreign[0]}), "
+                "not by your SpaceWin daemon; not sending the agent token there. Choose a free "
+                "agent_mcp_port in config.toml if another user's SpaceWin owns this port.\n"
+            )
+        return False
+    return any(kind == "self" for kind, _ in owners)
+
+
 def proxy_to_daemon_http(
     raw_line: str,
     *,
@@ -620,6 +757,8 @@ def proxy_to_daemon_http(
     if not base_url:
         p = port_override or effective_port()
         base_url = f"http://127.0.0.1:{p}"
+    if not _daemon_target_trusted(base_url):
+        return None
     token = auth_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
@@ -1858,6 +1997,22 @@ def _extract_bearer(header_val: Optional[str]) -> Optional[str]:
     return None
 
 
+class _ExclusiveHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that nobody else can bind alongside on Windows.
+
+    http.server enables SO_REUSEADDR, which on Windows lets any other socket that also sets it
+    bind the same address and port and take over connections (and the Bearer tokens in them).
+    SO_EXCLUSIVEADDRUSE forbids that. Elsewhere SO_REUSEADDR only skips TIME_WAIT and is kept.
+    """
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def make_http_server(
     host: str,
     port: int,
@@ -2133,7 +2288,7 @@ def make_http_server(
 
             self._send_json(404, {"ok": False, "error": "not_found"})
 
-    return ThreadingHTTPServer((host, port), SpaceWinHandler)
+    return _ExclusiveHTTPServer((host, port), SpaceWinHandler)
 
 
 # ---------------------------------------------------------------------------
@@ -2428,6 +2583,28 @@ def run_self_test() -> int:
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             try:
+                if os.name == "nt":
+                    # The stdio proxy only sends the token to a loopback listener of this user,
+                    # and the listener cannot be bound a second time.
+                    assert _listener_owner("127.0.0.1", port) == ("self", 0)
+                    assert _daemon_target_trusted(f"http://127.0.0.1:{port}")
+                    assert _daemon_target_trusted(f"http://localhost:{port}/")
+                    assert _process_user_sid(os.getpid()) == _current_user_sid() and _process_user_sid(0) is None
+                    with socket.socket() as free:
+                        free.bind(("127.0.0.1", 0))
+                        closed_port = free.getsockname()[1]
+                    assert _listener_owner("127.0.0.1", closed_port) == ("none", 0)
+                    assert not _daemon_target_trusted(f"http://127.0.0.1:{closed_port}")
+                    for reuse in (False, True):
+                        with socket.socket() as squatter:
+                            if reuse:
+                                squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            try:
+                                squatter.bind(("127.0.0.1", port))
+                                raise AssertionError("second bind of the HTTP port must fail")
+                            except OSError:
+                                pass
+
                 # CSRF Origin rejection
                 st, hdrs, body = _http_call(
                     port,
@@ -2570,7 +2747,7 @@ def run_self_test() -> int:
                 refused = json.loads(_kill_switch_reply('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"spacewin_status"}}'))
                 assert refused["id"] == 7 and refused["error"]["code"] == -32000 and "agent_mcp_disabled" in refused["error"]["message"]
                 assert _kill_switch_reply('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
-                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + Kill Switch 503")
+                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503")
             finally:
                 server.shutdown()
                 server.server_close()
