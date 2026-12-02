@@ -183,7 +183,8 @@ spacewin/
 │   └── spacewin/SKILL.md          # Portable cross-agent skill definition
 ├── scripts/
 │   ├── deploy.ps1                 # Test, release build, publish staging & optional startup
-│   └── install-task.ps1           # Optional zero-UAC elevated logon task (\SpaceWin-Tray)
+│   ├── install-task.ps1           # Optional logon task (\SpaceWin-Tray); -Elevated for admin windows
+│   └── uninstall-task.ps1         # Remove the logon task and the HKCU Run entry
 ├── docs/                          # UI screenshots (tray-flyout.png, action-hud.png)
 ├── llms.txt                       # Machine-readable AI discovery index
 ├── AGENTS.md                      # Coding-agent & contributor orientation
@@ -223,10 +224,16 @@ cd spacewin
 # Optional: register HKCU Run login startup
 .\scripts\deploy.ps1 -InstallStartup -Launch
 
-# Optional (from an elevated PowerShell): register a zero-UAC elevated logon task
-# so SpaceWin can also tile Admin/elevated windows while accepting normal CLI IPC
+# Optional: start at logon through a scheduled task (\SpaceWin-Tray), normal privileges
 .\scripts\install-task.ps1 -StartNow
+
+# Optional (from an elevated PowerShell): run elevated so SpaceWin can also tile Admin windows.
+# Copies publish\*.exe to %ProgramFiles%\SpaceWin (admin-only) and registers that copy;
+# rerun after every rebuild. Remove either kind of autostart with .\scripts\uninstall-task.ps1
+.\scripts\install-task.ps1 -Elevated -StartNow
 ```
+
+> **Elevated mode:** an elevated task runs with your full admin token without a UAC prompt, so `install-task.ps1 -Elevated` refuses any executable that a non-admin process could replace, rename or plant a DLL next to. Without `-Elevated`, windows of apps running as administrator are not tiled. Upgrading from an older elevated `\SpaceWin-Tray` task: rerun `install-task.ps1` (with or without `-Elevated`) from an elevated PowerShell to replace it. See [SECURITY.md](SECURITY.md).
 
 Or build directly with Cargo:
 ```powershell

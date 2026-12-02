@@ -40,7 +40,11 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
    - Clients (`spacewin` CLI, `spacewin --mcp`, `mcp/spacewin_mcp.py`) open the pipe with exactly that access mask and `SECURITY_IDENTIFICATION`, so a server cannot act as them, and refuse to send anything unless the pipe is owned by their own user.
    - Created with `PIPE_REJECT_REMOTE_CLIENTS`, blocking SMB/network pipe access.
    - Not covered: other processes running as you in your session can use the pipe, exactly as they can read `config.toml` and the token file. Pipe commands are not gated by `agent_mcp_enabled`.
-6. **Documented Win32 APIs Only:**
+6. **Autostart Runs Unelevated by Default:**
+   - `scripts/install-task.ps1` registers the `\SpaceWin-Tray` logon task with `RunLevel Limited` unless `-Elevated` is passed; `deploy.ps1 -InstallStartup` uses the HKCU Run key, which is never elevated.
+   - `-Elevated` (Run level Highest, no UAC prompt at logon) needs an elevated PowerShell. It copies the binaries into an admin-only folder (default `%ProgramFiles%\SpaceWin`, resolved via the known-folder API) and refuses to register any executable that is a link, is owned by a non-admin, or whose file, folder or parent folders grant a non-admin SID write, delete, delete-child, `WRITE_DAC` or `WRITE_OWNER`. A daemon binary in a user-writable folder such as `publish\` would otherwise let any process running as you replace it and gain your admin token silently at the next logon.
+   - `scripts/uninstall-task.ps1` removes the task and the Run entry (and, with `-RemoveInstallDir`, the admin-only copy).
+7. **Documented Win32 APIs Only:**
    - SpaceWin does not install `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level input hooks, kernel drivers, DLL injections, or undocumented COM virtual-desktop cloaking.
 
 ## Reporting a Vulnerability
