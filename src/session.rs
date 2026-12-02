@@ -71,8 +71,22 @@ pub struct SessionState {
 
 pub fn load_session(path: &Path) -> Option<SessionState> {
     let raw = fs_guard::read_to_string(path).ok()?;
-    let state: SessionState = serde_json::from_str(&raw).ok()?;
+    if raw.trim().is_empty() {
+        // `clear_session` empties the file when elevated: that is "no session", not damage.
+        return None;
+    }
+    let state: SessionState = match serde_json::from_str(&raw) {
+        Ok(state) => state,
+        Err(err) => {
+            crate::sw_log!("session.json is unreadable, starting without it: {err}");
+            return None;
+        }
+    };
     if state.version != SESSION_VERSION {
+        crate::sw_log!(
+            "session.json has version {}, expected {SESSION_VERSION}; starting without it",
+            state.version
+        );
         return None;
     }
     Some(state)

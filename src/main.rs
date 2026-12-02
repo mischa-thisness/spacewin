@@ -16,6 +16,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 fn main() -> ExitCode {
+    spacewin::log::install_panic_hook("spacewin");
     enable_per_monitor_v2();
     let args: Vec<String> = std::env::args().skip(1).collect();
 

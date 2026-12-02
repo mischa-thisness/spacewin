@@ -312,8 +312,8 @@ outer = 0
 ## CLI & State Paths
 
 - **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`)
-- **Session:** `%USERPROFILE%\.local\state\spacewin\session.json` (crash/restart-safe split ratios & pre-tiling frames)
-- **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log` (bounded 2 MiB rotating)
+- **Session:** `%USERPROFILE%\.local\state\spacewin\session.json` (crash/restart-safe split ratios & pre-tiling frames; a saved monitor layout that fails validation is logged and that monitor starts fresh)
+- **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log` (bounded 2 MiB rotating; panics in either binary are logged here with location and backtrace)
 - **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1-<user SID>-<session id>` (one per user and session; only that user in that session can connect, and `spacewin status` prints the exact name as `pipe_name`)
 - **Embedded HTTP MCP / REST / SSE:** `http://127.0.0.1:18439` (override via `SPACEWIN_MCP_PORT`, `SPACEWIN_MCP_TOKEN`, `SPACEWIN_MCP_HOST`)
 - **HTTP Bearer Token:** `%USERPROFILE%\.local\state\spacewin\agent-token` (auto-generated, user-only ACL; override via `SPACEWIN_MCP_TOKEN_FILE`; not used when `agent_remote_token` / `SPACEWIN_MCP_TOKEN` is set)

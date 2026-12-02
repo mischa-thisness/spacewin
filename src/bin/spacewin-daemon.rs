@@ -12,6 +12,7 @@ use spacewin::sw_log;
 use spacewin::win32::dpi::enable_per_monitor_v2;
 
 fn main() -> ExitCode {
+    spacewin::log::install_panic_hook("spacewin-daemon");
     enable_per_monitor_v2();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
