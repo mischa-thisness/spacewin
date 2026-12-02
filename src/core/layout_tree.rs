@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::{Axis, Direction, LayoutMode, Rect, SlotId};
-use retain::{extract, retain_root};
+use retain::{collapse, extract, retain_root};
 pub use sizing::Minimums;
 
 /// The smallest cell a split gives a tile, before the inner gap.
@@ -106,9 +106,14 @@ impl LayoutTree {
         mut shown: Option<&Self>,
     ) -> bool {
         let retained = slots.iter().copied().collect::<HashSet<_>>();
-        let existing = self.slots().into_iter().collect::<HashSet<_>>();
-        if existing == retained && existing.len() == slots.len() {
+        let current = self.slots();
+        let existing = current.iter().copied().collect::<HashSet<_>>();
+        let duplicated = existing.len() != current.len();
+        if !duplicated && existing == retained && existing.len() == slots.len() {
             return false;
+        }
+        if duplicated {
+            self.dedupe_leaves();
         }
         if !existing.is_subset(&retained) {
             shown = None;
@@ -211,6 +216,34 @@ impl LayoutTree {
     /// Remap leaf slot IDs in place (used for rotation and session restoration).
     pub fn remap_slots(&mut self, map: &HashMap<SlotId, SlotId>) {
         remap_node(&mut self.root, map);
+    }
+
+    /// Rebuild a tree loaded from `session.json` for the live session. `map` sends each
+    /// saved slot ID whose window is still alive to its newly assigned live ID. Leaves of
+    /// saved windows that did not survive are pruned *before* renaming, so a stale saved
+    /// ID can never collide with a freshly assigned live one.
+    #[must_use]
+    pub fn restore(self, map: &HashMap<SlotId, SlotId>) -> Self {
+        let fallback_axis = self.root_axis();
+        let matched = map.keys().copied().collect::<HashSet<_>>();
+        let unused_frame = Rect::new(0, 0, 0, 0);
+        let mut tree = Self {
+            root: retain_root(self.root, &matched, fallback_axis, unused_frame, false),
+        };
+        tree.unwrap_single_split_root();
+        tree.dedupe_leaves();
+        tree.remap_slots(map);
+        tree
+    }
+
+    /// Drop every repeated leaf after its first occurrence, collapsing splits left empty
+    /// or with a single child. A healthy tree never repeats a slot; this repairs one that does.
+    fn dedupe_leaves(&mut self) {
+        let mut seen = HashSet::new();
+        if let Node::Split { children, .. } = &mut self.root {
+            *children = dedupe_children(std::mem::take(children), &mut seen);
+        }
+        self.unwrap_single_split_root();
     }
 
     pub fn create_implicit_split(&mut self, slot: SlotId, direction: Direction) -> bool {
@@ -680,6 +713,29 @@ fn swap_slots(node: &mut Node, first: SlotId, second: SlotId) {
     }
 }
 
+fn dedupe_children(children: Vec<Child>, seen: &mut HashSet<SlotId>) -> Vec<Child> {
+    children
+        .into_iter()
+        .filter_map(|child| {
+            dedupe_node(child.node, seen).map(|node| Child {
+                weight: child.weight,
+                node,
+            })
+        })
+        .collect()
+}
+
+fn dedupe_node(node: Node, seen: &mut HashSet<SlotId>) -> Option<Node> {
+    match node {
+        Node::Leaf(slot) => seen.insert(slot).then_some(Node::Leaf(slot)),
+        Node::Split {
+            axis,
+            auto_axis,
+            children,
+        } => collapse(axis, auto_axis, dedupe_children(children, seen)),
+    }
+}
+
 fn remap_node(node: &mut Node, map: &HashMap<SlotId, SlotId>) {
     match node {
         Node::Leaf(slot) => {
@@ -849,5 +905,58 @@ mod tests {
         let p_eq = tree.placements(output);
         assert_eq!(p_eq[0].1.width, 1000);
         assert_eq!(p_eq[1].1.width, 1000);
+    }
+
+    #[test]
+    fn restore_prunes_stale_saved_leaves_before_remapping() {
+        let output = Rect::new(0, 0, 3000, 1000);
+        // Saved leaves {1: closed window, 2: B, 3: C}; B and C get fresh live IDs 1 and 2.
+        let saved = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2), SlotId(3)]);
+        let map = HashMap::from([(SlotId(2), SlotId(1)), (SlotId(3), SlotId(2))]);
+
+        let tree = saved.restore(&map);
+        assert_eq!(tree.slots(), vec![SlotId(1), SlotId(2)]);
+        assert!(tree.validate(&[SlotId(1), SlotId(2)]).is_ok());
+        let placements = tree.placements(output);
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0], (SlotId(1), Rect::new(0, 0, 1500, 1000)));
+        assert_eq!(placements[1], (SlotId(2), Rect::new(1500, 0, 1500, 1000)));
+    }
+
+    #[test]
+    fn restore_collapses_splits_emptied_by_pruning() {
+        let output = Rect::new(0, 0, 2000, 1000);
+        let mut saved = LayoutTree::default();
+        saved.sync_near(
+            Axis::Horizontal,
+            &[SlotId(1), SlotId(2), SlotId(3)],
+            None,
+            LayoutMode::Dwindle,
+            output,
+        );
+        let map = HashMap::from([(SlotId(3), SlotId(1))]);
+
+        let tree = saved.restore(&map);
+        assert_eq!(tree.slots(), vec![SlotId(1)]);
+        assert!(tree.validate(&[SlotId(1)]).is_ok());
+        assert_eq!(tree.placements(output), vec![(SlotId(1), output)]);
+    }
+
+    #[test]
+    fn sync_prunes_duplicate_leaves_even_when_the_slot_set_is_unchanged() {
+        let output = Rect::new(0, 0, 3000, 1000);
+        let mut tree = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(1), SlotId(2)]);
+        assert!(tree.validate(&[SlotId(1), SlotId(2)]).is_err());
+
+        assert!(tree.sync_near(
+            Axis::Horizontal,
+            &[SlotId(1), SlotId(2)],
+            None,
+            LayoutMode::Columns,
+            output,
+        ));
+        assert_eq!(tree.slots(), vec![SlotId(1), SlotId(2)]);
+        assert!(tree.validate(&[SlotId(1), SlotId(2)]).is_ok());
+        assert_eq!(tree.placements(output).len(), 2);
     }
 }

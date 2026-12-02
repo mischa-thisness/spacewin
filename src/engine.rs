@@ -340,21 +340,24 @@ impl Engine {
         }
 
         let mut restored_trees = 0usize;
+        // A live window belongs to at most one monitor tree, even if the file lists it twice.
+        let mut claimed_hwnds: HashSet<u32> = HashSet::new();
         for (mon_id, saved_mon) in saved.monitors {
             let mut slot_remap: HashMap<SlotId, SlotId> = HashMap::new();
-            let mut matched_slots: Vec<SlotId> = Vec::new();
             for s in &saved_mon.slots {
                 if let Some(w) = live_by_hwnd.get(&s.sig.hwnd)
                     && s.sig.matches_live(w.hwnd, &w.exe, w.launched_at)
+                    && !slot_remap.contains_key(&SlotId(s.slot_id))
+                    && claimed_hwnds.insert(w.hwnd)
                 {
                     let new_slot = self.ensure_slot(w.hwnd, &mon_id);
                     slot_remap.insert(SlotId(s.slot_id), new_slot);
-                    matched_slots.push(new_slot);
                 }
             }
-            if !matched_slots.is_empty() {
-                let mut tree = saved_mon.tree;
-                tree.remap_slots(&slot_remap);
+            if !slot_remap.is_empty() {
+                // Prune saved leaves whose window is gone before renaming, so a stale saved
+                // ID cannot collide with a newly assigned one and duplicate a tile.
+                let tree = saved_mon.tree.restore(&slot_remap);
                 let mon_state = self.monitors.entry(mon_id).or_default();
                 mon_state.tree = tree;
                 restored_trees += 1;
