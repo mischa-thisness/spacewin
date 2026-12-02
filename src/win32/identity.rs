@@ -22,10 +22,10 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION,
     TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenSessionId, TokenUser,
 };
-use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 /// String form of a SID, or `None` when it cannot be converted.
 ///
