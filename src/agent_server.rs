@@ -241,7 +241,7 @@ impl ListenerSlot {
         };
         match (slot.take(), desired) {
             (Some(active), None) => {
-                active.shutdown.store(true, Ordering::Release);
+                stop_http_server(&active.shutdown, active.addr);
                 ListenerChange::Stopped(active.addr)
             }
             (None, Some(bind_str)) => {
@@ -276,7 +276,7 @@ impl ListenerSlot {
         if let Ok(mut slot) = self.0.lock()
             && let Some(active) = slot.take()
         {
-            active.shutdown.store(true, Ordering::Release);
+            stop_http_server(&active.shutdown, active.addr);
         }
     }
 }
@@ -446,7 +446,9 @@ pub fn spawn_http_server<B: AgentBackend>(
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
-    let _ = listener.set_nonblocking(true);
+    // Blocking accept: the thread sleeps in the kernel until a client connects, so an idle
+    // daemon takes no timer wakeups. `stop_http_server` unblocks it with a throwaway connect.
+    let _ = listener.set_nonblocking(false);
 
     let session_id = Arc::new(format!(
         "spacewin-{:x}-{:x}",
@@ -463,6 +465,7 @@ pub fn spawn_http_server<B: AgentBackend>(
         .spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
+                    Ok(_) if shutdown.load(Ordering::Acquire) => break,
                     Ok((stream, peer_addr)) => {
                         if active_workers.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_WORKERS {
                             active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -497,10 +500,9 @@ pub fn spawn_http_server<B: AgentBackend>(
                                 );
                             });
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
                     Err(_) => {
+                        // Transient accept failure (for example a reset before accept):
+                        // back off briefly so a persistent error cannot spin the thread.
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -509,6 +511,21 @@ pub fn spawn_http_server<B: AgentBackend>(
         .map_err(|e| format!("failed to spawn HTTP server thread: {e}"))?;
 
     Ok(local_addr)
+}
+
+/// Stop a server started by [`spawn_http_server`]: set its shutdown flag, then wake the
+/// blocking `accept()` with a throwaway loopback connection so the thread exits and closes
+/// the listening socket. If the wake connect fails, the thread exits on the next connection.
+pub fn stop_http_server(shutdown: &AtomicBool, addr: SocketAddr) {
+    shutdown.store(true, Ordering::Release);
+    let mut wake = addr;
+    if wake.ip().is_unspecified() {
+        wake.set_ip(match wake {
+            SocketAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        });
+    }
+    let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
 }
 
 /// Bind `bind_addr` (`host:port`) with `SO_EXCLUSIVEADDRUSE`.
@@ -2893,7 +2910,7 @@ mod tests {
         assert!(hdrs["content-type"].starts_with("text/event-stream"));
         assert!(sse_body.contains("event: status"));
 
-        shutdown.store(true, Ordering::Release);
+        stop_http_server(&shutdown, addr);
     }
 
     #[test]
@@ -2967,7 +2984,7 @@ mod tests {
             false
         );
 
-        shutdown.store(true, Ordering::Release);
+        stop_http_server(&shutdown, addr);
     }
 
     #[test]
@@ -3041,7 +3058,7 @@ mod tests {
             assert_eq!(status, 401, "{auth:?}");
         }
 
-        shutdown.store(true, Ordering::Release);
+        stop_http_server(&shutdown, addr);
     }
 
     #[test]
@@ -3146,7 +3163,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 1);
 
         // Nothing is sent once nobody (of ours) listens on the port any more.
-        shutdown.store(true, Ordering::Release);
+        stop_http_server(&shutdown, addr);
         let mut closed = false;
         for _ in 0..80 {
             thread::sleep(Duration::from_millis(25));
@@ -3332,6 +3349,6 @@ mod tests {
             raw_http(addr, "GET", "/api/v1/status", &[("Sec-Fetch-Mode", "cors")], "");
         assert_eq!(status, 200);
 
-        shutdown.store(true, Ordering::Release);
+        stop_http_server(&shutdown, addr);
     }
 }
