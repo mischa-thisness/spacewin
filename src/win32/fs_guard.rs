@@ -130,21 +130,18 @@ pub fn verify_opened(file: &File, path: &Path) -> io::Result<()> {
 
 /// Open `path` with the guarded rules regardless of elevation. Do not pass `truncate(true)`:
 /// the file is verified only after it is opened, so truncate through the returned handle.
+///
+/// A file with more than one name is refused for reads as well as writes: a hard link planted
+/// in a user-writable folder resolves to the requested path, so only the link count reveals
+/// that the handle reaches a file elsewhere. Writing would modify that file (for example a
+/// system file the user cannot write); reading would let its contents surface in parse errors
+/// that end up in the user-readable log or an agent reply.
 pub fn open_guarded(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     check_no_reparse(path)?;
     let mut opts = opts.clone();
     opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = opts.open(path)?;
     verify_opened(&file, path)?;
-    Ok(file)
-}
-
-/// Open `path` for writing (created when missing) with the guarded rules, and refuse a file
-/// that has more than one name: a hard link planted in a user-writable folder resolves to the
-/// requested path, so only the link count reveals that an in-place rewrite would modify a
-/// file elsewhere (for example a system file the user cannot write themselves).
-pub fn open_for_rewrite(path: &Path) -> io::Result<File> {
-    let file = open_guarded(path, OpenOptions::new().write(true).create(true))?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
@@ -153,6 +150,11 @@ pub fn open_for_rewrite(path: &Path) -> io::Result<File> {
         return Err(refused(path, "it has other hard links"));
     }
     Ok(file)
+}
+
+/// Open `path` for writing (created when missing) with the guarded rules.
+pub fn open_for_rewrite(path: &Path) -> io::Result<File> {
+    open_guarded(path, OpenOptions::new().write(true).create(true))
 }
 
 /// Open `path`: guarded while elevated, plain `OpenOptions::open` otherwise.
@@ -231,7 +233,7 @@ mod tests {
     #[test]
     fn compare_form_strips_prefix_and_case() {
         assert_eq!(
-            normalize_for_compare(r"\\?\C:\Users\Someone\.config\spacewin\config.toml"),
+            normalize_for_compare(r"\\?\C:\Profiles\Someone\.config\spacewin\config.toml"),
             normalize_for_compare(r"c:/users/someone/.config/spacewin/config.toml")
         );
         assert_eq!(
@@ -240,7 +242,7 @@ mod tests {
         );
         assert_ne!(
             normalize_for_compare(r"\\?\C:\Windows\System32\x.dll"),
-            normalize_for_compare(r"C:\Users\Someone\.local\state\spacewin\session.json")
+            normalize_for_compare(r"C:\Profiles\Someone\.local\state\spacewin\session.json")
         );
     }
 
@@ -326,6 +328,10 @@ mod tests {
         let err = write_in_place(&link, b"x").expect_err("hard link must be refused");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
         assert!(open_for_rewrite(&link).is_err());
+        // Reads are refused too, so the linked file's contents never reach a parse error.
+        let err = open_guarded(&link, OpenOptions::new().read(true))
+            .expect_err("hard-linked read must be refused");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         let _ = fs::remove_dir_all(&dir);
     }
