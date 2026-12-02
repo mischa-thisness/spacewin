@@ -47,6 +47,31 @@ const SELF_APPLY_GRACE: Duration = Duration::from_millis(160);
 const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(28);
 const MIN_TOLERANCE: i32 = 2;
 
+/// Earliest of the engine's one-shot debounce deadlines that `tick()` will actually service.
+///
+/// While paused, `tick()` returns before it services (and clears) the reconcile, settle and
+/// display-settle deadlines, so arming a timer for them would make an already-past deadline
+/// re-arm the 16 ms timer forever. They stay recorded and are serviced once the engine resumes;
+/// only the session save, which `tick()` flushes even while paused, is honoured.
+fn earliest_engine_deadline(
+    paused: bool,
+    reconcile_due: Option<Instant>,
+    settle_due: Option<Instant>,
+    display_settle_until: Option<Instant>,
+    session_save_due: Option<Instant>,
+) -> Option<Instant> {
+    let engine_deadlines = if paused {
+        [None, None, None]
+    } else {
+        [reconcile_due, settle_due, display_settle_until]
+    };
+    engine_deadlines
+        .into_iter()
+        .chain([session_save_due])
+        .flatten()
+        .min()
+}
+
 #[derive(Clone, Debug, Default)]
 struct MonitorState {
     tree: LayoutTree,
@@ -433,21 +458,13 @@ impl Engine {
         if self.active_gesture.is_some() {
             return Some(Instant::now() + Duration::from_millis(16));
         }
-        let mut earliest: Option<Instant> = None;
-        for candidate in [
+        let mut earliest = earliest_engine_deadline(
+            self.paused,
             self.reconcile_due,
             self.settle_due,
             self.display_settle_until,
             self.session_save_due,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            earliest = Some(match earliest {
-                Some(prev) if prev <= candidate => prev,
-                _ => candidate,
-            });
-        }
+        );
         if !self.paused && self.config.settings.focus_follows_mouse {
             let hover_tick = Instant::now() + Duration::from_millis(220);
             earliest = Some(match earliest {
@@ -4756,4 +4773,46 @@ fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str) -> Option
                     "built-in" | "builtin" | "built-in display" | "internal"
                 ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_engine_ignores_pending_reconcile_and_settle_deadlines() {
+        let past = Instant::now() - Duration::from_millis(500);
+        // A topology change or display wake while paused leaves these in the past.
+        assert_eq!(
+            earliest_engine_deadline(true, Some(past), Some(past), Some(past), None),
+            None
+        );
+    }
+
+    #[test]
+    fn paused_engine_still_flushes_session_save() {
+        let past = Instant::now() - Duration::from_millis(500);
+        let save = Instant::now() + SESSION_SAVE_DEBOUNCE;
+        assert_eq!(
+            earliest_engine_deadline(true, Some(past), Some(past), Some(past), Some(save)),
+            Some(save)
+        );
+    }
+
+    #[test]
+    fn running_engine_wakes_for_earliest_deadline() {
+        let now = Instant::now();
+        let reconcile = now + RECONCILE_DEBOUNCE;
+        let settle = now + DISPLAY_SETTLE_DEBOUNCE;
+        let save = now + SESSION_SAVE_DEBOUNCE;
+        assert_eq!(
+            earliest_engine_deadline(false, Some(settle), None, Some(settle), Some(save)),
+            Some(settle)
+        );
+        assert_eq!(
+            earliest_engine_deadline(false, Some(settle), Some(reconcile), None, Some(save)),
+            Some(reconcile)
+        );
+        assert_eq!(earliest_engine_deadline(false, None, None, None, None), None);
+    }
 }
