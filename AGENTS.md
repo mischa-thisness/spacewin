@@ -16,7 +16,7 @@ Read [README.md](README.md) and [mcp/README.md](mcp/README.md) for user-facing u
   - Portable skill (`skills/spacewin/SKILL.md`) and machine index (`llms.txt`).
 
 ## Runtime State & Config Paths (Never Commit Personal State)
-- **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`)
+- **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`; path overrides are ignored by an elevated process, and all profile file I/O goes through `src/win32/fs_guard.rs`, which refuses links and avoids rename/delete while elevated)
 - **Session:** `%USERPROFILE%\.local\state\spacewin\session.json`
 - **Log:** `%USERPROFILE%\.local\state\spacewin\spacewin.log`
 - **Named Pipe IPC:** `\\.\pipe\SpaceWin_v1-<user SID>-<session id>` (`ipc::pipe_name()`; user-only DACL, clients must open with `ipc::PIPE_CLIENT_ACCESS`, never `GENERIC_WRITE`; identity helpers in `src/win32/identity.rs`)

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config;
 use crate::core::{LayoutTree, Rect};
+use crate::win32::fs_guard;
 
 pub const SESSION_VERSION: u32 = 1;
 
@@ -69,7 +70,7 @@ pub struct SessionState {
 }
 
 pub fn load_session(path: &Path) -> Option<SessionState> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = fs_guard::read_to_string(path).ok()?;
     let state: SessionState = serde_json::from_str(&raw).ok()?;
     if state.version != SESSION_VERSION {
         return None;
@@ -80,6 +81,11 @@ pub fn load_session(path: &Path) -> Option<SessionState> {
 pub fn save_session(path: &Path, state: &SessionState) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("failed to serialize session: {e}"))?;
+    if fs_guard::active() {
+        // Elevated: no tmp-file rename in the user-writable state folder (see fs_guard).
+        return fs_guard::write_in_place(path, &json)
+            .map_err(|e| format!("failed to save {}: {e}", path.display()));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
@@ -99,6 +105,14 @@ pub fn save_session(path: &Path, state: &SessionState) -> Result<(), String> {
 
 pub fn clear_session() {
     let p = config::session_path();
+    if fs_guard::active() {
+        // Elevated: empty the verified file instead of deleting by path. An empty session
+        // fails to parse and loads as "no session".
+        if fs::symlink_metadata(&p).is_ok() {
+            let _ = fs_guard::write_in_place(&p, b"");
+        }
+        return;
+    }
     let _ = fs::remove_file(p);
 }
 

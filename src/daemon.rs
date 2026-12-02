@@ -30,6 +30,7 @@ use crate::sw_log;
 use crate::win32::config_watch::{WM_CONFIG_CHANGED, spawn_config_watcher};
 use crate::win32::events::{WM_WINEVENT_WAKE, WinEventHooks, drain_win_events};
 use crate::win32::flyout::{FlyoutAction, FlyoutTab, FlyoutWindow, WM_FLYOUT_ACTION};
+use crate::win32::fs_guard;
 use crate::win32::hotkeys::HotkeyRegistry;
 use crate::win32::hud::{ActionHud, HudGlyph, HudTone};
 use crate::win32::ipc::{IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
@@ -146,6 +147,11 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
     let (reg_ok, reg_errs) = hotkeys.register_all(hwnd, &bindings);
     let hotkey_conflicts = reg_errs.len();
     sw_log!("registered {reg_ok} global hotkeys ({hotkey_conflicts} conflicts)");
+    if fs_guard::active() {
+        sw_log!(
+            "running elevated: SPACEWIN_CONFIG / SPACEWIN_MCP_TOKEN_FILE / USERPROFILE overrides are ignored, linked profile paths are refused, tray Open items use notepad.exe"
+        );
+    }
     for err in &reg_errs {
         sw_log!("hotkey warning: {err}");
     }
@@ -670,7 +676,7 @@ fn handle_flyout_action(state: &mut DaemonState, action: FlyoutAction) {
         FlyoutAction::OpenConfig => {
             let p = config::config_path();
             let _ = config::ensure_default_config(&p);
-            open_shell_path(&p.to_string_lossy());
+            open_shell_path(&p);
         }
         FlyoutAction::ReloadConfig => {
             let reply = state.engine.execute_command("reload", &mut state.preview);
@@ -685,7 +691,7 @@ fn handle_flyout_action(state: &mut DaemonState, action: FlyoutAction) {
         }
         FlyoutAction::OpenLog => {
             let p = config::log_path();
-            open_shell_path(&p.to_string_lossy());
+            open_shell_path(&p);
         }
         FlyoutAction::Quit => {
             let reply = state.engine.execute_command("quit", &mut state.preview);
@@ -731,12 +737,12 @@ fn handle_tray_menu_command(state: &mut DaemonState, cmd_id: u32) {
         CMD_OPEN_CONFIG => {
             let p = config::config_path();
             let _ = config::ensure_default_config(&p);
-            open_shell_path(&p.to_string_lossy());
+            open_shell_path(&p);
             None
         }
         CMD_OPEN_LOG => {
             let p = config::log_path();
-            open_shell_path(&p.to_string_lossy());
+            open_shell_path(&p);
             None
         }
         _ => None,
@@ -854,9 +860,17 @@ fn sync_timer_and_tray(state: &mut DaemonState) {
     }
 }
 
-fn open_shell_path(path: &str) {
+fn open_shell_path(path: &std::path::Path) {
+    if fs_guard::active() {
+        open_in_notepad(path);
+        return;
+    }
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let target: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let _ = ShellExecuteW(
             std::ptr::null_mut(),
@@ -866,5 +880,22 @@ fn open_shell_path(path: &str) {
             std::ptr::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Elevated: `ShellExecuteW("open")` would run whatever handler the user's (user-writable)
+/// HKCU file associations name, with the admin token. Open the file in the system Notepad
+/// instead, located through the API rather than the environment or the search path.
+fn open_in_notepad(path: &std::path::Path) {
+    if let Err(err) = fs_guard::check_no_reparse(path) {
+        sw_log!("not opening {}: {err}", path.display());
+        return;
+    }
+    let Some(notepad) = fs_guard::system_dir().map(|d| d.join("notepad.exe")) else {
+        sw_log!("not opening {}: system directory unavailable", path.display());
+        return;
+    };
+    if let Err(err) = std::process::Command::new(&notepad).arg(path).spawn() {
+        sw_log!("failed to start {}: {err}", notepad.display());
     }
 }

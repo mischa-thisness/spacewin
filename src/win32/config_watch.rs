@@ -30,7 +30,7 @@ pub fn spawn_config_watcher(notify_hwnd: HWND, config_file: PathBuf) {
     let _ = thread::Builder::new()
         .name("spacewin-config-watch".into())
         .spawn(move || {
-            let _ = fs::create_dir_all(&dir);
+            let _ = crate::win32::fs_guard::create_dir_all(&dir);
             let dir_w: Vec<u16> = dir
                 .to_string_lossy()
                 .encode_utf16()

@@ -19,9 +19,10 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
-    TOKEN_USER, TokenSessionId, TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenSessionId, TokenUser,
 };
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -113,6 +114,46 @@ pub fn current_user_sid() -> Option<String> {
 pub fn current_session_id() -> Option<u32> {
     static SESSION: OnceLock<Option<u32>> = OnceLock::new();
     *SESSION.get_or_init(|| with_process_token(unsafe { GetCurrentProcess() }, token_session_id))
+}
+
+/// Whether this process runs with an elevated (full administrator) token.
+#[must_use]
+pub fn current_process_is_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        with_process_token(unsafe { GetCurrentProcess() }, |token| {
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut needed = 0u32;
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&raw mut elevation).cast(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut needed,
+                ) != 0
+            };
+            ok.then_some(elevation.TokenIsElevated != 0)
+        })
+        // If the token cannot be queried, assume elevated: the guarded paths stay correct.
+        .unwrap_or(true)
+    })
+}
+
+/// Profile folder of the user this process runs as, from the process token rather than the
+/// `USERPROFILE` environment variable (which the user can override).
+#[must_use]
+pub fn current_profile_dir() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    with_process_token(unsafe { GetCurrentProcess() }, |token| {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (end > 0).then(|| std::ffi::OsString::from_wide(&buf[..end]).into())
+    })
 }
 
 /// User SID a process runs as, or `None` when the process or its token cannot be opened

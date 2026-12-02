@@ -233,7 +233,7 @@ cd spacewin
 .\scripts\install-task.ps1 -Elevated -StartNow
 ```
 
-> **Elevated mode:** an elevated task runs with your full admin token without a UAC prompt, so `install-task.ps1 -Elevated` refuses any executable that a non-admin process could replace, rename or plant a DLL next to. Without `-Elevated`, windows of apps running as administrator are not tiled. Upgrading from an older elevated `\SpaceWin-Tray` task: rerun `install-task.ps1` (with or without `-Elevated`) from an elevated PowerShell to replace it. See [SECURITY.md](SECURITY.md).
+> **Elevated mode:** an elevated task runs with your full admin token without a UAC prompt, so `install-task.ps1 -Elevated` refuses any executable that a non-admin process could replace, rename or plant a DLL next to. The elevated daemon also ignores `SPACEWIN_CONFIG` / `SPACEWIN_MCP_TOKEN_FILE`, refuses junctioned or symlinked config and state paths, and opens config.toml and the log in Notepad rather than through file associations. Without `-Elevated`, windows of apps running as administrator are not tiled. Upgrading from an older elevated `\SpaceWin-Tray` task: rerun `install-task.ps1` (with or without `-Elevated`) from an elevated PowerShell to replace it. See [SECURITY.md](SECURITY.md).
 
 Or build directly with Cargo:
 ```powershell

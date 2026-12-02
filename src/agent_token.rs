@@ -9,6 +9,9 @@
 //! Medium mandatory label with no-read-up, so other accounts and Low-integrity processes cannot
 //! read it, while the user's own Medium-integrity MCP clients can, even when the daemon runs
 //! elevated. `spacewin --mcp`, `spacewin --mcp-config` and `mcp/spacewin_mcp.py` read the same file.
+//!
+//! An elevated process ignores `SPACEWIN_MCP_TOKEN_FILE` and creates or rewrites the file only
+//! through handles checked by [`crate::win32::fs_guard`] (no temporary file, hard link or delete).
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -26,9 +29,12 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+};
 
 use crate::config;
+use crate::win32::fs_guard;
 
 /// File name of the per-user token inside the SpaceWin state directory.
 pub const TOKEN_FILE_NAME: &str = "agent-token";
@@ -37,10 +43,12 @@ const TOKEN_BYTES: usize = 32;
 const MIN_TOKEN_CHARS: usize = 32;
 const MAX_TOKEN_CHARS: usize = 512;
 
-/// Path of the per-user token file (`SPACEWIN_MCP_TOKEN_FILE` overrides the default location).
+/// Path of the per-user token file (`SPACEWIN_MCP_TOKEN_FILE` overrides the default location,
+/// except in an elevated process).
 #[must_use]
 pub fn token_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("SPACEWIN_MCP_TOKEN_FILE")
+    if !fs_guard::active()
+        && let Ok(explicit) = std::env::var("SPACEWIN_MCP_TOKEN_FILE")
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit.trim());
@@ -53,7 +61,7 @@ pub fn token_path() -> PathBuf {
 #[must_use]
 pub fn read_token(path: &Path) -> Option<String> {
     let mut raw = String::new();
-    File::open(path)
+    fs_guard::open(path, File::options().read(true))
         .ok()?
         .take(MAX_TOKEN_CHARS as u64 + 16)
         .read_to_string(&mut raw)
@@ -77,6 +85,9 @@ fn is_well_formed(token: &str) -> bool {
 pub fn load_or_create(path: &Path) -> Result<String, String> {
     if let Some(token) = read_token_settled(path) {
         return Ok(token);
+    }
+    if fs_guard::active() {
+        return create_guarded(path);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -121,6 +132,27 @@ pub fn load_or_create(path: &Path) -> Result<String, String> {
             Ok(()) => Ok(token),
             Err(err) => read_token_settled(path).ok_or(err),
         },
+    }
+}
+
+/// Elevated variant of the create path: the state folder is user-writable, so never delete,
+/// hard-link or rename there. A malformed file is rewritten in place through a verified handle;
+/// a missing one is created directly (`CREATE_NEW`, final link not followed, handle verified).
+fn create_guarded(path: &Path) -> Result<String, String> {
+    if let Some(parent) = path.parent() {
+        fs_guard::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let token = generate_token()?;
+    if fs::symlink_metadata(path).is_ok() {
+        fs_guard::write_in_place(path, token.as_bytes())
+            .map_err(|e| format!("failed to replace malformed {}: {e}", path.display()))?;
+        return Ok(token);
+    }
+    fs_guard::check_no_reparse(path).map_err(|e| e.to_string())?;
+    match write_private_file(path, token.as_bytes()) {
+        Ok(()) => Ok(token),
+        Err(err) => read_token_settled(path).ok_or(err),
     }
 }
 
@@ -228,7 +260,8 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 0,
                 sa_ptr,
                 CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
+                // A link planted at the name makes CREATE_NEW fail instead of being followed.
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
         };
@@ -246,11 +279,19 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         let mut file = unsafe { File::from_raw_handle(handle.cast()) };
+        let elevated = fs_guard::active();
+        if elevated {
+            // A parent folder swapped for a junction after the check shows up here.
+            fs_guard::verify_opened(&file, path)
+                .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        }
         return file
             .write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|e| {
-                let _ = fs::remove_file(path);
+                if !elevated {
+                    let _ = fs::remove_file(path);
+                }
                 format!("failed to write {}: {e}", path.display())
             });
     }

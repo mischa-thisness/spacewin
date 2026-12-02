@@ -12,6 +12,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::core::{LayoutMode, Spacing};
 use crate::defaults;
+use crate::win32::fs_guard;
 
 pub const DEFAULT_AGENT_MCP_PORT: u16 = 18439;
 pub const DEFAULT_AGENT_BIND_HOST: &str = "127.0.0.1";
@@ -569,32 +570,48 @@ impl Config {
     }
 }
 
+/// `SPACEWIN_CONFIG`, unless this process is elevated: an elevated process must not let the
+/// (user-writable) environment pick the files it creates and opens.
+fn config_override() -> Option<PathBuf> {
+    if fs_guard::active() {
+        return None;
+    }
+    std::env::var("SPACEWIN_CONFIG").ok().map(PathBuf::from)
+}
+
+/// The user's profile folder: `USERPROFILE`, or the token's profile folder when elevated.
+fn profile_dir() -> Option<PathBuf> {
+    if fs_guard::active() {
+        return crate::win32::identity::current_profile_dir();
+    }
+    std::env::var("USERPROFILE").ok().map(PathBuf::from)
+}
+
 #[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("SPACEWIN_CONFIG") {
-        let p = PathBuf::from(explicit);
-        if let Some(parent) = p.parent() {
-            return parent.to_path_buf();
-        }
+    if let Some(p) = config_override()
+        && let Some(parent) = p.parent()
+    {
+        return parent.to_path_buf();
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join(".config").join("spacewin");
+    if let Some(profile) = profile_dir() {
+        return profile.join(".config").join("spacewin");
     }
     PathBuf::from(".")
 }
 
 #[must_use]
 pub fn config_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("SPACEWIN_CONFIG") {
-        return PathBuf::from(explicit);
+    if let Some(explicit) = config_override() {
+        return explicit;
     }
     config_dir().join("config.toml")
 }
 
 #[must_use]
 pub fn state_dir() -> PathBuf {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile)
+    if let Some(profile) = profile_dir() {
+        return profile
             .join(".local")
             .join("state")
             .join("spacewin");
@@ -617,7 +634,7 @@ pub fn ensure_default_config(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        fs_guard::create_dir_all(parent)
             .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
     }
     write_atomic(path, DEFAULT_CONFIG_TOML.as_bytes())?;
@@ -625,7 +642,7 @@ pub fn ensure_default_config(path: &Path) -> Result<bool, String> {
 }
 
 pub fn load_config(path: &Path) -> Result<Config, String> {
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let cfg: Config =
         toml::from_str(&raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
@@ -648,7 +665,7 @@ pub fn load_or_create_config(path: &Path) -> Result<Config, String> {
 /// Returns `Ok(true)` if added, `Ok(false)` if an identical rule already exists.
 pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let existing = load_config(path)?;
     if existing.rules.iter().any(|r| {
@@ -690,7 +707,7 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
 /// Remove the user `[[rules]]` entry at `index` cleanly without disturbing comments.
 pub fn remove_rule_at(path: &Path, index: usize) -> Result<bool, String> {
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut doc = raw
         .parse::<DocumentMut>()
@@ -723,7 +740,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
     }
 
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut doc = raw
         .parse::<DocumentMut>()
@@ -833,7 +850,7 @@ pub fn remove_window_rules(
     }
 
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut doc = raw
         .parse::<DocumentMut>()
@@ -903,7 +920,7 @@ pub fn upsert_monitor_override(
     ignore: Option<bool>,
 ) -> Result<(), String> {
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut doc = raw
         .parse::<DocumentMut>()
@@ -954,7 +971,7 @@ pub fn upsert_monitor_override(
 /// hotkey overrides, `[[monitors]]`, or `[[rules]]`.
 pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), String> {
     let _ = ensure_default_config(path)?;
-    let raw = fs::read_to_string(path)
+    let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut doc = raw
         .parse::<DocumentMut>()
@@ -1015,6 +1032,13 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if fs_guard::active() {
+        // Elevated: a tmp-file rename in a user-writable folder could be redirected by a
+        // planted junction, so rewrite the verified file in place instead.
+        return fs_guard::write_in_place(path, bytes)
+            .map(|()| LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed))
+            .map_err(|e| format!("failed to save {}: {e}", path.display()));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;

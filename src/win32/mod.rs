@@ -6,6 +6,7 @@ pub mod displays;
 pub mod dpi;
 pub mod events;
 pub mod flyout;
+pub mod fs_guard;
 pub mod hotkeys;
 pub mod hud;
 pub mod identity;
