@@ -4922,6 +4922,26 @@ mod tests {
     }
 
     #[test]
+    fn standalone_writers_refuse_a_schema_invalid_config_and_leave_it_untouched() {
+        // The gate in front of the standalone layout_mode / config set writers.
+        let dir = std::env::temp_dir().join(format!("spacewin-standalone-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let raw = "version = 1
+[settings]
+inner_gap = \"x\"
+layout = \"colums\"
+";
+        std::fs::write(&path, raw).expect("seed");
+        let err = load_config_for_write(&path).expect_err("invalid config must not load");
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["error"], "config_invalid");
+        assert_eq!(std::fs::read(&path).expect("read"), raw.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn kill_switch_closes_and_reopens_the_listener() {
         let backend = Arc::new(MockBackend::new(true, ""));
         let slot = ListenerSlot::default();
