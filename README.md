@@ -343,6 +343,8 @@ spacewin --help              # Show all CLI subcommands
 - **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint requires the `Host` header to name the listener itself (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP, or the configured `agent_bind_host`; otherwise `403 host_not_allowed`), rejects requests carrying a browser `Origin:` or `Sec-Fetch-Site:` header (`403 browser_origin_forbidden` / `browser_request_forbidden`), and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth, Kill Switch & Secret Redaction:** Bearer tokens are verified in constant time, `agent_mcp_enabled = false` closes the HTTP listening socket entirely (no restart needed, and the stdio MCP servers refuse requests too), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.
 
+- **Data Minimisation:** Agent responses carry no window titles (unless `agent_expose_titles = true`), no process IDs and no absolute profile paths; `session.json` is deleted on quit and on Windows logoff when `restore_on_quit = true`. No telemetry.
+
 See [SECURITY.md](SECURITY.md) for the complete security policy.
 
 ---

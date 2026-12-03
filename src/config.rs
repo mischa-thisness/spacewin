@@ -568,7 +568,7 @@ impl Config {
             );
             obj.insert(
                 "config_path".to_owned(),
-                serde_json::json!(config_path().to_string_lossy().to_string()),
+                serde_json::json!(display_path(&config_path())),
             );
         }
         val
@@ -590,6 +590,31 @@ fn profile_dir() -> Option<PathBuf> {
         return crate::win32::identity::current_profile_dir();
     }
     std::env::var("USERPROFILE").ok().map(PathBuf::from)
+}
+
+/// `path` as shown in status and config responses that leave the process (MCP, REST, the
+/// pipe): the profile folder becomes `%USERPROFILE%`, so the Windows user name is not
+/// disclosed, and a path outside the profile is reduced to `...\<file name>`.
+#[must_use]
+pub fn display_path(path: &Path) -> String {
+    display_path_under(path, profile_dir().as_deref())
+}
+
+fn display_path_under(path: &Path, profile: Option<&Path>) -> String {
+    if let Some(profile) = profile
+        && !profile.as_os_str().is_empty()
+        && let Ok(rest) = path.strip_prefix(profile)
+    {
+        return if rest.as_os_str().is_empty() {
+            "%USERPROFILE%".to_owned()
+        } else {
+            format!("%USERPROFILE%\\{}", rest.display())
+        };
+    }
+    match path.file_name() {
+        Some(name) => format!("...\\{}", name.to_string_lossy()),
+        None => "...".to_owned(),
+    }
 }
 
 #[must_use]
@@ -1289,6 +1314,26 @@ monitor = "Built-in"
             LayoutMode::Dwindle
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_paths_hide_the_profile_folder() {
+        let profile = Path::new(r"C:\Profiles\sample-user");
+        assert_eq!(
+            display_path_under(
+                &profile.join(".config").join("spacewin").join("config.toml"),
+                Some(profile)
+            ),
+            r"%USERPROFILE%\.config\spacewin\config.toml"
+        );
+        assert_eq!(
+            display_path_under(Path::new(r"D:\elsewhere\cfg\config.toml"), Some(profile)),
+            r"...\config.toml"
+        );
+        assert_eq!(
+            display_path_under(Path::new(r"D:\x\session.json"), None),
+            r"...\session.json"
+        );
     }
 
     #[test]

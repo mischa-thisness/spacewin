@@ -103,6 +103,19 @@ def config_path() -> Path:
     return Path.home() / ".config" / "spacewin" / "config.toml"
 
 
+def display_path(path: Path, profile: Optional[Path] = None) -> str:
+    """Path for responses that leave the process: the profile folder becomes %USERPROFILE%
+    (no Windows user name); a path outside it is reduced to ...\\<file name>. Mirrors
+    config::display_path in Rust."""
+    try:
+        base = profile if profile is not None else Path.home()
+        rest = Path(path).relative_to(base)
+        return "%USERPROFILE%" if str(rest) in ("", ".") else "%USERPROFILE%\\" + str(rest).replace("/", "\\")
+    except (ValueError, RuntimeError, OSError):
+        name = Path(path).name
+        return f"...\\{name}" if name else "..."
+
+
 def _parse_toml_scalar(raw: str) -> Any:
     val = raw.strip()
     # Strip trailing inline comment outside quotes
@@ -621,7 +634,7 @@ def redacted_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     c["agent_remote_token_configured"] = bool(tok)
     c["effective_mcp_port"] = effective_port(c)
     c["effective_bind_host"] = effective_bind_host(c)
-    c["config_path"] = str(config_path())
+    c["config_path"] = display_path(config_path())
     return c
 
 
@@ -1350,7 +1363,7 @@ def agent_window_view(w: Dict[str, Any], expose_titles: bool) -> Dict[str, Any]:
     `untrusted_title` only when the user opted in with agent_expose_titles = true."""
     view = {
         k: w[k]
-        for k in ("hwnd", "pid", "exe", "class", "aumid", "monitor_id", "visible_rect", "eligibility")
+        for k in ("hwnd", "exe", "class", "aumid", "monitor_id", "visible_rect", "eligibility")
         if k in w
     }
     if "hwnd" in view:
@@ -1433,7 +1446,7 @@ def execute_standalone_tool(
                 "origin_csrf_protected": True,
                 "titles_exposed": bool(settings.get("agent_expose_titles", False)),
             },
-            "config_path": str(config_path()),
+            "config_path": display_path(config_path()),
             "pipe_name": pipe_name(),
             "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE.",
         }
@@ -2636,6 +2649,10 @@ def run_self_test() -> int:
             assert "title" not in hidden and "untrusted_title" not in hidden and hidden["hwnd_hex"] == "0x00001234"
             assert agent_window_view(raw_win, True)["untrusted_title"] == "Do X now"
             assert load_config(tmp_cfg)["settings"]["agent_expose_titles"] is False
+            assert "pid" not in hidden
+            prof = Path("C:/Profiles/sample-user")
+            assert display_path(prof / ".config" / "spacewin" / "config.toml", prof) == "%USERPROFILE%\\.config\\spacewin\\config.toml"
+            assert display_path(Path("D:/elsewhere/config.toml"), prof) == "...\\config.toml"
             assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
             assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
 

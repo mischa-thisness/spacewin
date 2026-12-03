@@ -494,7 +494,10 @@ unsafe extern "system" fn daemon_wnd_proc(
                     state.flyout.hide();
                     state.hud.hide();
                     if state.engine.config.settings.restore_on_quit {
+                        // Same as `quit`: frames are back, so drop the saved session rather
+                        // than leaving window and executable history behind on disk.
                         let _ = state.engine.restore_original_frames();
+                        state.engine.discard_session();
                     } else {
                         state.engine.flush_session();
                     }

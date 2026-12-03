@@ -385,6 +385,13 @@ impl Engine {
         }
     }
 
+    /// Delete the saved session (window handles, executables, launch times) and cancel any
+    /// pending save, used when frames were restored so nothing should be rehydrated.
+    pub fn discard_session(&mut self) {
+        self.session_save_due = None;
+        session::clear_session();
+    }
+
     pub fn flush_session(&mut self) {
         self.session_save_due = None;
         let mut monitors = HashMap::new();
@@ -1927,7 +1934,7 @@ impl Engine {
                 if self.config.settings.restore_on_quit {
                     let count = self.restore_original_frames();
                     sw_log!("restored {count} window(s) on quit");
-                    session::clear_session();
+                    self.discard_session();
                 } else {
                     self.flush_session();
                 }
@@ -2852,8 +2859,8 @@ impl Engine {
                 "origin_csrf_protected": true,
                 "titles_exposed": self.config.settings.agent_expose_titles,
             },
-            "config_path": config::config_path(),
-            "session_path": config::session_path(),
+            "config_path": config::display_path(&config::config_path()),
+            "session_path": config::display_path(&config::session_path()),
             "pipe_name": crate::win32::ipc::pipe_name().ok(),
         })
     }
@@ -2944,7 +2951,6 @@ impl Engine {
             let mut item = serde_json::json!({
                 "hwnd": w.hwnd,
                 "hwnd_hex": format!("{:#010x}", w.hwnd),
-                "pid": w.pid,
                 "exe": w.exe,
                 "class": w.class,
                 "aumid": w.aumid,

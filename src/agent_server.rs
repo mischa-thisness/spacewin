@@ -2354,7 +2354,7 @@ impl AgentBackend for StandaloneAgentBackend {
                             "origin_csrf_protected": true,
                             "titles_exposed": cfg.settings.agent_expose_titles,
                         },
-                        "config_path": config::config_path(),
+                        "config_path": config::display_path(&config::config_path()),
                         "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE."
                     }),
                 )
@@ -2374,7 +2374,6 @@ impl AgentBackend for StandaloneAgentBackend {
                         let mut item = json!({
                             "hwnd": w.hwnd,
                             "hwnd_hex": format!("{:#010x}", w.hwnd),
-                            "pid": w.pid,
                             "exe": w.exe,
                             "class": w.class,
                             "monitor_id": w.monitor_id,
