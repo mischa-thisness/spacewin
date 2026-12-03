@@ -850,7 +850,8 @@ def _daemon_target_trusted(base_url: str) -> bool:
     Any account on the machine can bind a loopback port before the daemon does (or after it
     quit) and would then receive the token and answer with forged tool results. For loopback
     targets on Windows the listener must therefore run as the current user. Non-loopback
-    targets (an explicit SPACEWIN_MCP_URL to another machine) cannot be checked this way.
+    targets (an explicit SPACEWIN_MCP_URL to another machine, accepted by daemon_url_problem
+    only with SPACEWIN_MCP_URL_ALLOW_REMOTE=1 and https://) cannot be checked this way.
     """
     global _foreign_listener_warned
     if os.name != "nt":
@@ -881,40 +882,123 @@ def _daemon_target_trusted(base_url: str) -> bool:
     return any(kind == "self" for kind, _ in owners)
 
 
+_TRUTHY = ("1", "true", "yes")
+# Opt-in for a SPACEWIN_MCP_URL that names another machine (https:// only).
+ALLOW_REMOTE_URL_ENV = "SPACEWIN_MCP_URL_ALLOW_REMOTE"
+_bad_url_warned = False
+
+
+def daemon_url_problem(url: str) -> Optional[str]:
+    """Why `url` may not receive the Bearer token, or None when it may.
+
+    Accepted: http:// or https:// to 127.0.0.1 / localhost / [::1] (any loopback literal).
+    Another host additionally needs SPACEWIN_MCP_URL_ALLOW_REMOTE=1 and https://, so the
+    token never crosses the network in cleartext.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").strip()
+        _ = parts.port  # raises ValueError for a malformed port
+    except ValueError:
+        return "is not a valid URL"
+    if parts.scheme not in ("http", "https"):
+        return "must start with http:// or https://"
+    if not host:
+        return "has no host"
+    if parts.username is not None or parts.password is not None:
+        return "must not contain user credentials"
+    if parts.query or parts.fragment:
+        return "must not contain a query or fragment"
+    if host.lower() == "localhost" or _is_loopback_ip(host):
+        return None
+    if os.environ.get(ALLOW_REMOTE_URL_ENV, "").strip().lower() not in _TRUTHY:
+        return f"names a non-loopback host; set {ALLOW_REMOTE_URL_ENV}=1 to allow it"
+    if parts.scheme != "https":
+        return "must use https:// for a non-loopback host (the Bearer token would cross the network in cleartext)"
+    return None
+
+
+def daemon_base_url(port_override: Optional[int] = None) -> Optional[str]:
+    """Base URL of the daemon's HTTP listener, or None when SPACEWIN_MCP_URL is refused."""
+    global _bad_url_warned
+    explicit = os.environ.get("SPACEWIN_MCP_URL", "").strip().rstrip("/")
+    if not explicit:
+        return f"http://127.0.0.1:{port_override or effective_port()}"
+    problem = daemon_url_problem(explicit)
+    if problem is None:
+        return explicit
+    if not _bad_url_warned:
+        _bad_url_warned = True
+        sys.stderr.write(f"spacewin: ignoring SPACEWIN_MCP_URL: it {problem}; not sending the agent token there.\n")
+    return None
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the request (and its Authorization header) to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+# Every call to a SpaceWin listener goes through this opener: no HTTP_PROXY / system proxy
+# (urllib has no implicit loopback bypass, so the token would reach the proxy) and no redirects.
+_DAEMON_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
+
+DAEMON_READ_TIMEOUT_S = 8.0
+
+
+def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str]) -> Optional[Tuple[int, str]]:
+    """POST to the daemon without proxies or redirects; None when it cannot be reached."""
+    import http.client
+
+    parts = urllib.parse.urlsplit(base_url)
+    host = parts.hostname or ""
+    if parts.scheme == "https":
+        import ssl
+
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, parts.port or 443, timeout=DAEMON_READ_TIMEOUT_S, context=ssl.create_default_context()
+        )
+    else:
+        conn = http.client.HTTPConnection(host, parts.port or 80, timeout=DAEMON_READ_TIMEOUT_S)
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            return None
+        # Same Host value urllib would send (the daemon checks it against its allowlist).
+        conn.request("POST", (parts.path or "") + path, body=body, headers={"Host": parts.netloc, **headers})
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
 def proxy_to_daemon_http(
     raw_line: str,
     *,
     disable_proxy: bool = False,
     port_override: Optional[int] = None,
 ) -> Optional[Tuple[int, str]]:
-    if disable_proxy or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in ("1", "true", "yes"):
+    if disable_proxy or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in _TRUTHY:
         return None
-    base_url = os.environ.get("SPACEWIN_MCP_URL", "").strip().rstrip("/")
-    if not base_url:
-        p = port_override or effective_port()
-        base_url = f"http://127.0.0.1:{p}"
-    if not _daemon_target_trusted(base_url):
+    base_url = daemon_base_url(port_override)
+    if base_url is None or not _daemon_target_trusted(base_url):
         return None
     token = auth_token()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        f"{base_url}/mcp",
-        data=raw_line.encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 401, 403, 503):
-            return e.code, body
-        return None
+        result = _daemon_post(base_url, "/mcp", raw_line.encode("utf-8"), headers)
     except Exception:
         return None
+    if result is None:
+        return None
+    status, body = result
+    if 200 <= status < 300 or status in (400, 401, 403, 503):
+        return status, body
+    return None
 
 
 def _current_session_id() -> Optional[int]:
@@ -2732,7 +2816,7 @@ def _http_call(
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with _DAEMON_OPENER.open(req, timeout=5.0) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
@@ -2842,6 +2926,72 @@ def _self_test_named_pipe() -> None:
             kernel32.CloseHandle(server)
 
 
+def _self_test_daemon_transport() -> None:
+    """SPACEWIN_MCP_URL validation, and daemon calls that ignore proxies and refuse redirects."""
+    for ok_url in ("http://127.0.0.1:18439", "http://localhost:1", "https://[::1]:2", "http://127.0.0.2:3/base"):
+        assert daemon_url_problem(ok_url) is None, ok_url
+    saved = {k: os.environ.get(k) for k in (ALLOW_REMOTE_URL_ENV, "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+    try:
+        os.environ.pop(ALLOW_REMOTE_URL_ENV, None)
+        for bad_url in (
+            "https://example.invalid",
+            "http://10.0.0.5:18439",
+            "ftp://127.0.0.1:1",
+            "file:///etc/passwd",
+            "http://user:pw@127.0.0.1:1",
+            "http://127.0.0.1:1/?x=1",
+            "http://127.0.0.1:99999",
+            "127.0.0.1:18439",
+        ):
+            assert daemon_url_problem(bad_url) is not None, bad_url
+        os.environ[ALLOW_REMOTE_URL_ENV] = "1"
+        assert daemon_url_problem("https://example.invalid:18439") is None
+        assert daemon_url_problem("http://example.invalid:18439") is not None, "token over plain http to a remote host"
+
+        assert not any(getattr(h, "proxies", None) for h in _DAEMON_OPENER.handlers), "daemon opener uses a proxy"
+        seen: List[Tuple[str, Optional[str]]] = []
+
+        class _Redirector(BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(302 if self.path.endswith("/mcp") else 200)
+                self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            # A proxy that does not exist: any call routed through it would fail.
+            for k in ("HTTP_PROXY", "http_proxy"):
+                os.environ[k] = "http://127.0.0.1:9"
+            for k in ("NO_PROXY", "no_proxy"):
+                os.environ.pop(k, None)
+            res = _daemon_post(f"http://127.0.0.1:{port}", "/mcp", b"{}", {"Authorization": "Bearer selftest"})
+            assert res is not None and res[0] == 302, res
+            st, _, _ = _http_call(port, "GET", "/x/mcp", headers={"Authorization": "Bearer selftest"})
+            assert st == 302, st
+            assert [p for p, _ in seen] == ["/mcp", "/x/mcp"], f"redirect followed: {seen}"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
@@ -2886,6 +3036,7 @@ def run_self_test() -> int:
             prof = Path("C:/Profiles/sample-user")
             assert display_path(prof / ".config" / "spacewin" / "config.toml", prof) == "%USERPROFILE%\\.config\\spacewin\\config.toml"
             assert display_path(Path("D:/elsewhere/config.toml"), prof) == "...\\config.toml"
+            _self_test_daemon_transport()
             assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
             assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
 
