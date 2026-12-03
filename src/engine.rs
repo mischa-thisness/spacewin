@@ -33,8 +33,8 @@ use crate::win32::hud::{HudGlyph, HudTone};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::window::{
     ProcessCache, WindowEligibility, WindowInfo, get_extended_frame_bounds, get_window_rect,
-    hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_own_process_hwnd,
-    is_shell_hwnd, snapshot_windows_cached,
+    hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_foreign_top_level_window,
+    is_own_process_hwnd, is_shell_hwnd, snapshot_windows_cached,
 };
 
 const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -3091,9 +3091,54 @@ impl Engine {
         })
     }
 
+    /// Resolve an agent's window target for a read-only diagnostic (any window may be named).
     fn resolve_agent_target_hwnd(&mut self, args: &serde_json::Value) -> Option<u32> {
+        self.resolve_agent_target(args, false).ok()
+    }
+
+    /// Resolve an agent's window target for an action that moves, resizes, floats or focuses it.
+    /// Only windows SpaceWin manages (tiled or floating) or would manage are accepted, so an
+    /// agent cannot push dialogs, child controls, the taskbar or windows SpaceWin ignores around,
+    /// including higher-integrity windows when the daemon runs elevated.
+    fn resolve_agent_action_target(
+        &mut self,
+        args: &serde_json::Value,
+    ) -> Result<u32, serde_json::Value> {
+        self.resolve_agent_target(args, true)
+    }
+
+    /// May an agent act on this window? It must be a live top-level window of another process
+    /// that is tiled, manually floated, or classified `Tileable` / `RuleFloat`.
+    fn agent_may_act_on(&self, hwnd: u32) -> bool {
+        if !is_foreign_top_level_window(hwnd) {
+            return false;
+        }
+        if self.hwnd_to_slot.contains_key(&hwnd) || self.manual_floats.contains(&hwnd) {
+            return true;
+        }
+        inspect_single_window(hwnd, &self.config, &self.displays)
+            .is_some_and(|w| agent_actionable_eligibility(&w.eligibility))
+    }
+
+    fn resolve_agent_target(
+        &mut self,
+        args: &serde_json::Value,
+        actionable_only: bool,
+    ) -> Result<u32, serde_json::Value> {
+        let not_found = || serde_json::json!({ "ok": false, "error": "window_not_found" });
+        let not_managed = |hwnd: u32| {
+            serde_json::json!({
+                "ok": false,
+                "error": "window_not_managed",
+                "hwnd": hwnd,
+                "hint": "Agents can only act on top-level windows SpaceWin tiles or floats (state tiled or floating in spacewin_list_windows).",
+            })
+        };
         if let Some(h) = parse_hwnd_arg(args.get("hwnd")) {
-            return Some(h);
+            if actionable_only && !self.agent_may_act_on(h) {
+                return Err(not_managed(h));
+            }
+            return Ok(h);
         }
         let app_q = args
             .get("app")
@@ -3108,6 +3153,7 @@ impl Engine {
             .filter(|s| !s.is_empty());
         if app_q.is_some() || title_q.is_some() {
             let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+            let mut first_unmanaged = None;
             for w in &live {
                 let exe_ok = app_q.as_deref().is_none_or(|q| {
                     w.exe.to_ascii_lowercase().contains(q)
@@ -3118,13 +3164,28 @@ impl Engine {
                 let title_ok = title_q
                     .as_deref()
                     .is_none_or(|q| w.title.to_ascii_lowercase().contains(q));
-                if exe_ok && title_ok {
-                    return Some(w.hwnd);
+                if !(exe_ok && title_ok) {
+                    continue;
                 }
+                // Snapshot entries are already foreign top-level windows.
+                if !actionable_only
+                    || self.hwnd_to_slot.contains_key(&w.hwnd)
+                    || self.manual_floats.contains(&w.hwnd)
+                    || agent_actionable_eligibility(&w.eligibility)
+                {
+                    return Ok(w.hwnd);
+                }
+                first_unmanaged.get_or_insert(w.hwnd);
             }
-            return None;
+            return Err(first_unmanaged.map_or_else(not_found, not_managed));
         }
-        self.target_hwnd()
+        let Some(h) = self.target_hwnd() else {
+            return Err(not_found());
+        };
+        if actionable_only && !self.agent_may_act_on(h) {
+            return Err(not_managed(h));
+        }
+        Ok(h)
     }
 
     fn resolve_monitor_id(&self, query: Option<&str>) -> Option<String> {
@@ -3236,12 +3297,9 @@ impl Engine {
 
         if op == "focus" {
             if explicit_hwnd.is_some() || has_app_query {
-                let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
-                    return (
-                        false,
-                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
-                        false,
-                    );
+                let hwnd = match self.resolve_agent_action_target(args) {
+                    Ok(hwnd) => hwnd,
+                    Err(err) => return (false, err, false),
                 };
                 let msg = self.focus_specific_hwnd(hwnd);
                 let ok = msg.starts_with("Focused");
@@ -3309,23 +3367,17 @@ impl Engine {
         if op == "swap" || op == "move" {
             // Direct two-window swap when both hwnd/app and target_hwnd are specified.
             if let Some(second_hwnd) = target_hwnd_arg {
-                let Some(first_hwnd) = self.resolve_agent_target_hwnd(args) else {
-                    return (
-                        false,
-                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
-                        false,
-                    );
+                let first_hwnd = match self.resolve_agent_action_target(args) {
+                    Ok(hwnd) => hwnd,
+                    Err(err) => return (false, err, false),
                 };
                 return self.swap_two_hwnds(first_hwnd, second_hwnd);
             }
 
             if explicit_hwnd.is_some() || has_app_query {
-                let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
-                    return (
-                        false,
-                        serde_json::json!({ "ok": false, "error": "window_not_found" }),
-                        false,
-                    );
+                let hwnd = match self.resolve_agent_action_target(args) {
+                    Ok(hwnd) => hwnd,
+                    Err(err) => return (false, err, false),
                 };
                 if dir_raw.is_none() {
                     // Swap currently focused window with the resolved app/hwnd!
@@ -3557,12 +3609,17 @@ impl Engine {
             .trim()
             .to_ascii_lowercase();
 
-        let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
-            return (
-                false,
-                serde_json::json!({ "ok": false, "error": "window_not_found" }),
-                false,
-            );
+        // close_excluded_check is a read-only diagnostic and may inspect any window; every other
+        // action changes a window and is limited to windows SpaceWin manages.
+        let target = if action == "close_excluded_check" {
+            self.resolve_agent_target_hwnd(args)
+                .ok_or_else(|| serde_json::json!({ "ok": false, "error": "window_not_found" }))
+        } else {
+            self.resolve_agent_action_target(args)
+        };
+        let hwnd = match target {
+            Ok(hwnd) => hwnd,
+            Err(err) => return (false, err, false),
         };
 
         match action.as_str() {
@@ -4665,6 +4722,14 @@ fn opt_trimmed_str(val: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Window classes an agent may act on when SpaceWin is not already tiling or floating them.
+fn agent_actionable_eligibility(eligibility: &WindowEligibility) -> bool {
+    matches!(
+        eligibility,
+        WindowEligibility::Tileable | WindowEligibility::RuleFloat
+    )
+}
+
 fn parse_hwnd_arg(val: Option<&serde_json::Value>) -> Option<u32> {
     let v = val?;
     if let Some(n) = v.as_u64() {
@@ -4834,5 +4899,24 @@ mod tests {
             earliest_engine_deadline(false, None, None, None, None),
             None
         );
+    }
+
+    #[test]
+    fn agents_may_only_target_tileable_or_rule_floated_windows() {
+        assert!(agent_actionable_eligibility(&WindowEligibility::Tileable));
+        assert!(agent_actionable_eligibility(&WindowEligibility::RuleFloat));
+        assert!(!agent_actionable_eligibility(&WindowEligibility::RuleIgnore));
+        assert!(!agent_actionable_eligibility(&WindowEligibility::Fullscreen));
+        assert!(!agent_actionable_eligibility(
+            &WindowEligibility::StyleFiltered {
+                reason: "owned-popup".into()
+            }
+        ));
+    }
+
+    #[test]
+    fn null_and_stale_handles_are_not_foreign_top_level_windows() {
+        assert!(!is_foreign_top_level_window(0));
+        assert!(!is_foreign_top_level_window(0x7FFF_FFF0));
     }
 }

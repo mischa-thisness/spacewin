@@ -61,6 +61,24 @@ pub fn is_own_process_hwnd(hwnd_id: u32) -> bool {
     }
 }
 
+/// True when `hwnd_id` is a live top-level window (its own `GA_ROOT`) owned by another process.
+/// Child controls, destroyed handles and SpaceWin's own windows all return false.
+#[must_use]
+pub fn is_foreign_top_level_window(hwnd_id: u32) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid != 0 && pid != GetCurrentProcessId()
+    }
+}
+
 /// Returns true if `hwnd_id` is a Windows shell surface (taskbar, desktop, notification overflow).
 #[must_use]
 pub fn is_shell_hwnd(hwnd_id: u32) -> bool {
