@@ -142,6 +142,8 @@ curl -s -X POST http://127.0.0.1:18439/api/v1/tool/spacewin_layout_mode \
 curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 ```
 
+`python mcp/spacewin_mcp.py --http` serves the same routes. While a daemon listens on the configured port (another port than the one `--http` binds), it forwards `POST /mcp` and the `/api/v1/*` calls to it, so MCP and REST clients see the same live results; when the daemon is unreachable or refuses the bridge (`401`/`403`), it answers through the Named Pipe or `config.toml` instead. Its SSE stream stays open like the daemon's: it polls the status every second and sends a new `status` frame when it changes, `: ping` every 15 s while idle, and a final `event: disabled` when the kill switch is turned off (at most 8 streams, `503 too_many_sse_clients` beyond that).
+
 ---
 
 ## Security Guardrails & Environment Variables

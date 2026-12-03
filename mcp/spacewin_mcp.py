@@ -1543,6 +1543,13 @@ _daemon_probe_lock = threading.Lock()
 
 def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str]) -> Optional[Tuple[int, str]]:
     """POST to the daemon without proxies or redirects; None when it cannot be reached."""
+    return _daemon_request(base_url, "POST", path, body, headers)
+
+
+def _daemon_request(
+    base_url: str, method: str, path: str, body: Optional[bytes], headers: Dict[str, str]
+) -> Optional[Tuple[int, str]]:
+    """One request to the daemon without proxies or redirects; None when it cannot be reached."""
     import http.client
 
     parts = urllib.parse.urlsplit(base_url)
@@ -1563,7 +1570,7 @@ def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str])
         if conn.sock is not None:
             conn.sock.settimeout(DAEMON_READ_TIMEOUT_S)
         # Same Host value urllib would send (the daemon checks it against its allowlist).
-        conn.request("POST", (parts.path or "") + path, body=body, headers={"Host": parts.netloc, **headers})
+        conn.request(method, (parts.path or "") + path, body=body, headers={"Host": parts.netloc, **headers})
         resp = conn.getresponse()
         return resp.status, resp.read().decode("utf-8", errors="replace")
     finally:
@@ -1596,14 +1603,17 @@ def _targets_own_listener(base_url: str, own_address: Tuple[Any, ...]) -> bool:
     return (host == "localhost" or _is_loopback_ip(host)) and (own_host == "localhost" or _is_loopback_ip(own_host))
 
 
-def proxy_to_daemon_http(
-    raw_line: str,
+def _forward_to_daemon(
+    method: str,
+    path: str,
+    body: Optional[bytes],
     *,
     disable_proxy: bool = False,
     port_override: Optional[int] = None,
     own_address: Optional[Tuple[Any, ...]] = None,
 ) -> Optional[Tuple[int, str]]:
-    """Forward one JSON-RPC message to the daemon; None means "handle it here".
+    """Send one request to the daemon's HTTP listener: (status, body) of whatever it answered,
+    or None when it is disabled, refused, unreachable or the exchange failed.
 
     `own_address` is the calling --http server's bound address: a daemon URL that points back
     at that server is never used.
@@ -1624,11 +1634,13 @@ def proxy_to_daemon_http(
         if not _daemon_target_trusted(base_url):
             return None
         token = auth_token()
-        headers = {"Content-Type": "application/json", "Accept": "application/json", PROXY_HOP_HEADER: "1"}
+        headers = {"Accept": "application/json", PROXY_HOP_HEADER: "1"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            result = _daemon_post(base_url, "/mcp", raw_line.encode("utf-8"), headers)
+            result = _daemon_request(base_url, method, path, body, headers)
         except Exception:
             # Connected, but the exchange failed: fall back for this message only.
             reached = True
@@ -1636,13 +1648,46 @@ def proxy_to_daemon_http(
         if result is None:
             return None
         reached = True
-        status, body = result
-        if 200 <= status < 300 or status in (400, 401, 403, 503):
-            return status, body
-        return None
+        return result
     finally:
         with _daemon_probe_lock:
             _daemon_probe_retry_at = 0.0 if reached else time.monotonic() + DAEMON_PROBE_BACKOFF_S
+
+
+def proxy_to_daemon_http(
+    raw_line: str,
+    *,
+    disable_proxy: bool = False,
+    port_override: Optional[int] = None,
+    own_address: Optional[Tuple[Any, ...]] = None,
+) -> Optional[Tuple[int, str]]:
+    """Forward one JSON-RPC message to the daemon's /mcp; None means "handle it here"."""
+    result = _forward_to_daemon(
+        "POST", "/mcp", raw_line.encode("utf-8"), disable_proxy=disable_proxy, port_override=port_override, own_address=own_address
+    )
+    if result is not None and (200 <= result[0] < 300 or result[0] in (400, 401, 403, 503)):
+        return result
+    return None
+
+
+def proxy_rest_to_daemon(
+    method: str,
+    path: str,
+    body: Optional[bytes] = None,
+    *,
+    disable_proxy: bool = False,
+    own_address: Optional[Tuple[Any, ...]] = None,
+) -> Optional[Tuple[int, str]]:
+    """Forward a REST v1 call (`path` with its query) to the daemon; None means "handle it here".
+
+    The daemon's answer is relayed unless it refused the bridge itself (401 / 403: a token or
+    Host problem between bridge and daemon, not the client's) or failed (5xx); then the call is
+    answered locally, through the Named Pipe or config.toml, as before.
+    """
+    result = _forward_to_daemon(method, path, body, disable_proxy=disable_proxy, own_address=own_address)
+    if result is None or result[0] in (401, 403) or result[0] >= 500:
+        return None
+    return result
 
 
 def _current_session_id() -> Optional[int]:
@@ -3154,6 +3199,10 @@ HTTP_MAX_HANDLER_THREADS = 32
 HTTP_SOCKET_TIMEOUT_S = 5.0
 HTTP_REQUEST_DEADLINE_S = 10.0
 MAX_JSONRPC_BATCH = 16
+# Concurrent GET /api/v1/events streams, and how often each one polls for a changed status.
+MAX_SSE_CLIENTS = 8
+SSE_POLL_INTERVAL_S = 1.0
+SSE_PING_INTERVAL_S = 15.0
 _SERVER_BUSY_BODY = b'{"ok":false,"error":"server_busy"}'
 _SERVER_BUSY_RESPONSE = (
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
@@ -3176,7 +3225,18 @@ class _ExclusiveHTTPServer(ThreadingHTTPServer):
         # At most HTTP_MAX_HANDLER_THREADS connections are served at once (one thread each);
         # further connections get 503 instead of another thread.
         self._slots = threading.BoundedSemaphore(HTTP_MAX_HANDLER_THREADS)
+        self.sse_slots = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+        # Set by shutdown() / server_close(), so open SSE streams end with the server.
+        self.stopping = threading.Event()
         super().__init__(*args, **kwargs)
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.stopping.set()
+        super().server_close()
 
     def server_bind(self) -> None:
         if os.name == "nt":
@@ -3408,6 +3468,81 @@ def make_http_server(
             self._request_received()
             return body
 
+        def _relay_to_daemon(self, body: Optional[bytes]) -> bool:
+            """Answer a REST v1 call with the live daemon's reply, as POST /mcp does.
+
+            False when this server must answer itself: the request was already forwarded once
+            (hop header), proxying is off, or the daemon is unreachable or refused the bridge.
+            """
+            if self.headers.get(PROXY_HOP_HEADER) is not None:
+                return False
+            relayed = proxy_rest_to_daemon(
+                self.command, self.path, body, disable_proxy=disable_proxy, own_address=self.server.server_address
+            )
+            if relayed is None:
+                return False
+            st, text = relayed
+            self._send_bytes(st, "application/json; charset=utf-8", text.encode("utf-8"))
+            return True
+
+        def _status_snapshot(self) -> Any:
+            relayed = None if self.headers.get(PROXY_HOP_HEADER) is not None else proxy_rest_to_daemon(
+                "GET", "/api/v1/status", disable_proxy=disable_proxy, own_address=self.server.server_address
+            )
+            if relayed is not None and relayed[0] == 200:
+                try:
+                    return json.loads(relayed[1])
+                except ValueError:
+                    pass
+            return execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)[1]
+
+        def _serve_events(self, once: bool) -> None:
+            """SSE: one status frame, then a new frame whenever the status changes (polled every
+            SSE_POLL_INTERVAL_S), ": ping" comments while idle, and a final "disabled" event when
+            the kill switch is turned off. Ends when the client goes away or the server stops."""
+            slots = self.server.sse_slots
+            if not once and not slots.acquire(blocking=False):
+                self._send_json(503, {"ok": False, "error": "too_many_sse_clients"})
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close" if once else "keep-alive")
+                self.end_headers()
+                self.close_connection = True
+                snap = self._status_snapshot()
+                self.wfile.write(f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                if once:
+                    return
+                last = json.dumps(snap, sort_keys=True)
+                last_sent = time.monotonic()
+                stopping = self.server.stopping
+                while not stopping.wait(SSE_POLL_INTERVAL_S):
+                    if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
+                        self.wfile.write(b'event: disabled\ndata: {"ok":false,"error":"agent_mcp_disabled"}\n\n')
+                        self.wfile.flush()
+                        return
+                    snap = self._status_snapshot()
+                    cur = json.dumps(snap, sort_keys=True)
+                    if cur != last:
+                        last = cur
+                        self.wfile.write(f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
+                    elif time.monotonic() - last_sent >= SSE_PING_INTERVAL_S:
+                        self.wfile.write(b": ping\n\n")
+                    else:
+                        continue
+                    self.wfile.flush()
+                    last_sent = time.monotonic()
+            except Exception:  # noqa: BLE001 - the client went away
+                pass
+            finally:
+                if not once:
+                    slots.release()
+
         def do_GET(self) -> None:  # noqa: N802
             self._request_received()
             parsed = urllib.parse.urlsplit(self.path)
@@ -3437,6 +3572,8 @@ def make_http_server(
                     extra={"Mcp-Session-Id": session_id},
                 )
                 return
+            if route in ("api/v1/status", "api/v1/windows", "api/v1/displays", "api/v1/config") and self._relay_to_daemon(None):
+                return
             if route == "api/v1/status":
                 _, data = execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
                 self._send_json(200, data)
@@ -3457,23 +3594,7 @@ def make_http_server(
                 return
             if route == "api/v1/events":
                 once = any(v.lower() in ("1", "true") for v in qs.get("once", []))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Connection", "close" if once else "keep-alive")
-                self.end_headers()
-                _, snap = execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
-                try:
-                    self.wfile.write(f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                    if not once:
-                        for _ in range(4):
-                            time.sleep(15)
-                            self.wfile.write(b": ping\n\n")
-                            self.wfile.flush()
-                except Exception:
-                    pass
+                self._serve_events(once)
                 return
             self._send_json(404, {"ok": False, "error": "not_found", "path": parsed.path})
 
@@ -3569,6 +3690,8 @@ def make_http_server(
                     return
                 if not isinstance(args, dict):
                     self._send_json(400, {"ok": False, "error": "arguments_must_be_object"})
+                    return
+                if self._relay_to_daemon(body if body.strip() else b"{}"):
                     return
                 try:
                     t_ok, payload = execute_standalone_tool(tool_name, args, disable_proxy=disable_proxy)
@@ -4036,6 +4159,10 @@ def _self_test_http_proxying(tmp_cfg: Path) -> None:
     server.RequestHandlerClass = _Counting
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stub = _StubDaemon()
+    # Proxying is on here, so keep the local fallback away from a real daemon's pipe and CLI.
+    real_pipe, real_inspect = globals()["send_named_pipe"], globals()["run_cli_inspect"]
+    globals()["send_named_pipe"] = lambda *_a, **_k: None
+    globals()["run_cli_inspect"] = lambda *_a, **_k: None
     try:
         os.environ.pop("SPACEWIN_DISABLE_PROXY", None)
         with _daemon_probe_lock:
@@ -4086,7 +4213,80 @@ def _self_test_http_proxying(tmp_cfg: Path) -> None:
         assert json.loads(stdio_reply_line('{"jsonrpc":"2.0","id":7,"method":"ping"}') or "") == parse_err
         assert proxied_reply("{", 401, "") == json.dumps(_rpc_error(None, -32001, "HTTP 401: no response body"))
         assert proxied_reply('{"jsonrpc":"2.0","id":1}', 202, "") is None
+
+        # REST v1 calls reach the daemon too, with their query string and the hop header.
+        stub.status, stub.body = 200, '{"ok":true,"source":"stub"}'
+        n = len(stub.seen)
+        st, _, body = _http_call(port, "GET", "/api/v1/windows?state=tiled", headers=auth)
+        assert st == 200 and json.loads(body)["source"] == "stub", (st, body)
+        assert stub.seen[n]["method"] == "GET" and stub.seen[n]["path"] == "/api/v1/windows?state=tiled", stub.seen[n]
+        assert stub.seen[n]["headers"].get(PROXY_HOP_HEADER) == "1"
+        st, _, body = _http_call(port, "POST", "/api/v1/tool/spacewin_status", headers=auth, body=b"")
+        assert st == 200 and json.loads(body)["source"] == "stub", (st, body)
+        assert stub.seen[-1]["method"] == "POST" and stub.seen[-1]["path"] == "/api/v1/tool/spacewin_status" and stub.seen[-1]["body"] == "{}"
+        stub.status, stub.body = 404, '{"ok":false,"error":"unknown_tool"}'
+        st, _, body = _http_call(port, "POST", "/api/v1/tool/nope", headers=auth, body=b"{}")
+        assert st == 404 and json.loads(body)["error"] == "unknown_tool", (st, body)
+        # A daemon that refuses the bridge itself leaves the call to this server, and so does
+        # a request that was already forwarded once.
+        n = len(stub.seen)
+        stub.status, stub.body = 401, '{"ok":false,"error":"unauthorized"}'
+        st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
+        assert st == 200 and json.loads(body)["ok"] is True and "source" not in json.loads(body), (st, body)
+        stub.status, stub.body = 200, '{"ok":true,"source":"stub"}'
+        st, _, body = _http_call(port, "GET", "/api/v1/status", headers={**auth, PROXY_HOP_HEADER: "1"})
+        assert st == 200 and "source" not in json.loads(body) and len(stub.seen) == n + 1, (st, body)
+
+        # SSE stays open and emits a frame whenever the status changes, then a final "disabled"
+        # event when the kill switch is turned off.
+        def read_until(sock: socket.socket, needle: bytes, buf: bytes) -> bytes:
+            deadline = time.monotonic() + 5.0
+            while needle not in buf:
+                assert time.monotonic() < deadline, (needle, buf)
+                chunk = sock.recv(4096)
+                assert chunk, (needle, buf)
+                buf += chunk
+            return buf
+
+        saved_poll = SSE_POLL_INTERVAL_S
+        globals()["SSE_POLL_INTERVAL_S"] = 0.05
+        try:
+            stub.body = '{"ok":true,"n":1}'
+            sse_req = (
+                f"GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                "Authorization: Bearer isolated-selftest-secret\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sse:
+                sse.sendall(sse_req)
+                buf = read_until(sse, b'"n": 1', b"")
+                assert buf.startswith(b"HTTP/1.1 200") and b"text/event-stream" in buf, buf
+                time.sleep(0.3)  # several polls with no change: no new frame
+                stub.body = '{"ok":true,"n":2}'
+                buf = read_until(sse, b'"n": 2', buf)
+                assert buf.count(b"event: status") == 2, buf
+                off = load_config(tmp_cfg)
+                off["settings"]["agent_mcp_enabled"] = False
+                save_config(off, tmp_cfg)
+                buf = read_until(sse, b"event: disabled", buf)
+                deadline = time.monotonic() + 5.0
+                while sse.recv(4096):
+                    assert time.monotonic() < deadline, "SSE stream not closed after disabled"
+            on = load_config(tmp_cfg)
+            on["settings"]["agent_mcp_enabled"] = True
+            save_config(on, tmp_cfg)
+            # Streams beyond MAX_SSE_CLIENTS are refused instead of holding handler threads.
+            saved_sse = server.sse_slots  # type: ignore[attr-defined]
+            server.sse_slots = threading.BoundedSemaphore(1)  # type: ignore[attr-defined]
+            assert server.sse_slots.acquire(blocking=False)  # type: ignore[attr-defined]
+            try:
+                st, _, body = _http_call(port, "GET", "/api/v1/events", headers=auth)
+                assert st == 503 and "too_many_sse_clients" in body, (st, body)
+            finally:
+                server.sse_slots = saved_sse  # type: ignore[attr-defined]
+        finally:
+            globals()["SSE_POLL_INTERVAL_S"] = saved_poll
     finally:
+        globals()["send_named_pipe"], globals()["run_cli_inspect"] = real_pipe, real_inspect
         stub.close()
         server.shutdown()
         server.server_close()
