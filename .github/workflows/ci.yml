@@ -19,6 +19,8 @@ env:
   # Explicit toolchain so CI is reproducible and new clippy lints arrive by a reviewed bump.
   # Keep it at or above Cargo.toml's rust-version.
   RUST_TOOLCHAIN: "1.100.0"
+  # Incremental artifacts only bloat the cache on a fresh runner.
+  CARGO_INCREMENTAL: "0"
 
 # Third-party actions are pinned to full commit SHAs (version in the comment);
 # .github/dependabot.yml proposes updates for them.
@@ -48,13 +50,21 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run Rust unit tests
-        run: cargo test --locked
-
+      # Clippy first: lint failures surface before the test build.
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Run Rust unit tests
+        run: cargo test --locked
+
+      # Pull requests check that the release profile and build.rs still build, without
+      # thin LTO and codegen-units=1. Pushes to main build exactly what ships.
+      - name: Build release binaries (PR, no LTO)
+        if: github.event_name == 'pull_request'
+        run: cargo build --release --locked --config profile.release.lto=false --config profile.release.codegen-units=16
+
       - name: Build release binaries
+        if: github.event_name != 'pull_request'
         run: cargo build --release --locked
 
       - name: Verify Python MCP syntax & isolated self-test
@@ -65,8 +75,7 @@ jobs:
       - name: Zero-PII & secret hygiene check
         shell: python
         run: |
-          import pathlib, re, sys
-          root = pathlib.Path(".")
+          import pathlib, re, subprocess, sys
           patterns = [
               r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\",
               r"/Users/[A-Za-z0-9._-]+/",
@@ -76,13 +85,15 @@ jobs:
               r"BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY",
           ]
           rx = re.compile("|".join(patterns))
-          skip_dirs = {".git", "target", "publish", "__pycache__"}
           skip_exts = {".png", ".jpg", ".ico", ".exe", ".dll", ".pdb"}
+          # Scan tracked files only, so the restored target/ cache is never walked.
+          listed = subprocess.run(
+              ["git", "ls-files", "-z"], check=True, capture_output=True
+          ).stdout.decode("utf-8").split("\0")
           hits = []
-          for p in root.rglob("*"):
+          for name in filter(None, listed):
+              p = pathlib.Path(name)
               if not p.is_file():
-                  continue
-              if any(part in skip_dirs for part in p.parts):
                   continue
               if p.suffix.lower() in skip_exts or p.name == "ci.yml":
                   continue

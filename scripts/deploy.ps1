@@ -1,11 +1,15 @@
 <#
 .SYNOPSIS
     Build SpaceWin (CLI + GUI tray daemon) in release mode, stage to publish\, and optionally install startup.
+.PARAMETER SkipTests
+    Skip the debug `cargo test --locked` run before the release build (for example right after
+    the tests already passed locally or in CI).
 #>
 param(
     [switch]$InstallStartup,
     [switch]$Launch,
-    [switch]$Paused
+    [switch]$Paused,
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,9 +91,13 @@ function Get-TrayTask {
 Push-Location $RepoRoot
 try {
     $ErrorActionPreference = 'Continue'
-    Write-Host "[SpaceWin] Running unit tests..."
-    cargo test --locked
-    if ($LASTEXITCODE -ne 0) { throw "cargo test --locked failed" }
+    if ($SkipTests) {
+        Write-Host "[SpaceWin] Skipping unit tests (-SkipTests)."
+    } else {
+        Write-Host "[SpaceWin] Running unit tests..."
+        cargo test --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo test --locked failed" }
+    }
 
     Write-Host "[SpaceWin] Building release binaries..."
     cargo build --release --locked

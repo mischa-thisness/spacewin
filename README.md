@@ -224,6 +224,9 @@ cd spacewin
 # Optional: register HKCU Run login startup
 .\scripts\deploy.ps1 -InstallStartup -Launch
 
+# Optional: skip the debug test run when the tests already passed
+.\scripts\deploy.ps1 -SkipTests
+
 # Optional: start at logon through a scheduled task (\SpaceWin-Tray), normal privileges
 .\scripts\install-task.ps1 -StartNow
 
