@@ -116,7 +116,7 @@ pub fn default_rule_for(
         return Some(RuleAction::Float);
     }
 
-    let title_l = title.to_ascii_lowercase();
+    let title_l = title.to_lowercase();
 
     // Browser / media Picture-in-Picture overlays always float.
     if title_l == "picture-in-picture" || title_l == "picture in picture" {
@@ -140,7 +140,7 @@ pub fn default_rule_for(
 
     // UWP Calculator / Snipping Tool / Quick Settings via AUMID (even when wrapped in ApplicationFrameHost).
     if let Some(id) = aumid {
-        let id_l = id.to_ascii_lowercase();
+        let id_l = id.to_lowercase();
         if id_l.contains("windowscalculator")
             || id_l.contains("screensketch")
             || id_l.contains("windowsalarms")

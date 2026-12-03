@@ -2968,7 +2968,7 @@ impl Engine {
             if let Some(eq) = exe_q.as_deref()
                 && !eq.is_empty()
                 && !w.exe.to_ascii_lowercase().contains(eq)
-                && !w.title.to_ascii_lowercase().contains(eq)
+                && !config::contains_ignore_case(&w.title, eq)
             {
                 continue;
             }
@@ -3197,7 +3197,7 @@ impl Engine {
                 });
                 let title_ok = title_q
                     .as_deref()
-                    .is_none_or(|q| w.title.to_ascii_lowercase().contains(q));
+                    .is_none_or(|q| config::contains_ignore_case(&w.title, q));
                 if !(exe_ok && title_ok) {
                     continue;
                 }

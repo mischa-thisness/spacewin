@@ -63,6 +63,25 @@ fn record_self_write(path: &Path, before: FileStamp) {
         Some((before, after));
 }
 
+/// Case-insensitive substring test for window titles, AUMIDs and other text that may be
+/// non-ASCII: `"übersicht"` matches `"Übersicht"`. ASCII-only inputs take a cheaper path. The one
+/// place title and AUMID matching lowercases text, so a later cache can live here.
+#[must_use]
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase());
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Case-insensitive equality with the same (Unicode) folding as `contains_ignore_case`.
+#[must_use]
+pub fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
@@ -109,21 +128,16 @@ impl WindowRule {
         {
             return false;
         }
-        if let Some(needle) = &self.title_contains {
-            let title_lower = title.to_ascii_lowercase();
-            let needle_lower = needle.to_ascii_lowercase();
-            if !title_lower.contains(&needle_lower) {
-                return false;
-            }
+        if let Some(needle) = &self.title_contains
+            && !contains_ignore_case(title, needle)
+        {
+            return false;
         }
         if let Some(rule_aumid) = &self.aumid {
             let Some(actual) = aumid else {
                 return false;
             };
-            if !actual
-                .to_ascii_lowercase()
-                .contains(&rule_aumid.to_ascii_lowercase())
-            {
+            if !contains_ignore_case(actual, rule_aumid) {
                 return false;
             }
         }
@@ -1066,7 +1080,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
 
     let opt_eq_ci = |a: Option<&str>, b: Option<&str>| match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.trim().eq_ignore_ascii_case(y.trim()),
+        (Some(x), Some(y)) => eq_ignore_case(x.trim(), y.trim()),
         _ => false,
     };
     let opt_eq_exact = |a: Option<&str>, b: Option<&str>| match (a, b) {
@@ -1191,7 +1205,7 @@ pub fn remove_window_rules(
                 && !tbl
                     .get("title_contains")
                     .and_then(Item::as_str)
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case(want_title.trim()))
+                    .is_some_and(|t| eq_ignore_case(t.trim(), want_title.trim()))
             {
                 continue;
             }
@@ -1697,6 +1711,30 @@ inner = 6
         assert_eq!(map.len(), DEFAULT_HOTKEYS.len() - 1 + 2);
         // Two user spellings of one new chord are both kept (registration reports the second).
         assert!(map.contains_key("ctrl+alt+x") && map.contains_key("alt+ctrl+x"));
+    }
+
+    #[test]
+    fn title_and_aumid_rules_ignore_case_beyond_ascii() {
+        let rule = WindowRule {
+            exe: None,
+            class: None,
+            title_contains: Some("übersicht".into()),
+            aumid: None,
+            action: Some(RuleAction::Float),
+            monitor: None,
+        };
+        assert!(rule.matches("a.exe", "C", "Übersicht – Projekt", None));
+        assert!(!rule.matches("a.exe", "C", "Overview", None));
+        let aumid_rule = WindowRule {
+            title_contains: None,
+            aumid: Some("ПРИЛОЖЕНИЕ".into()),
+            ..rule.clone()
+        };
+        assert!(aumid_rule.matches("a.exe", "C", "", Some("Vendor.приложение_1")));
+        assert!(contains_ignore_case("Inbox - Mail", "MAIL"));
+        assert!(contains_ignore_case("anything", ""));
+        assert!(eq_ignore_case("ÉTÉ", "été"));
+        assert!(!eq_ignore_case("été", "ete"));
     }
 
     #[test]
