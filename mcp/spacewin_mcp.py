@@ -2382,6 +2382,7 @@ def _execute_standalone_tool(
                 "titles_exposed": bool(settings.get("agent_expose_titles", False)),
             },
             "config_path": display_path(config_path()),
+            "config_warnings": [f"unknown key `{k}` is ignored" for k in config_unknown_keys(cfg)],
             "pipe_name": pipe_name(),
             "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE.",
         }

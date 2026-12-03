@@ -2926,6 +2926,7 @@ impl AgentBackend for StandaloneAgentBackend {
                             "titles_exposed": cfg.settings.agent_expose_titles,
                         },
                         "config_path": config::display_path(&config::config_path()),
+                        "config_warnings": cfg.warnings,
                         "hint": "Start `spacewin` daemon for live automatic reframing, split trees, and real-time SSE."
                     }),
                 )
