@@ -840,13 +840,25 @@ pub fn load_or_create_config(path: &Path) -> Result<Config, String> {
     load_config(path)
 }
 
-/// Append a `[[rules]]` float entry for `exe` without disturbing comments or formatting.
-/// Returns `Ok(true)` if added, `Ok(false)` if an identical rule already exists.
-pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
+/// Read `config.toml` for a comment-preserving edit, creating the default file if missing.
+/// Refuses a file that does not load (invalid TOML, schema or version) so an edit never builds
+/// on a broken config, and never stores values a caller filled in from defaults over it.
+fn read_for_edit(path: &Path) -> Result<(Config, DocumentMut), String> {
     let _ = ensure_default_config(path)?;
     let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let existing = load_config(path)?;
+    let cfg = parse_config(&raw, path)
+        .map_err(|e| format!("{e}; not changing it, fix the file by hand first"))?;
+    let doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    Ok((cfg, doc))
+}
+
+/// Append a `[[rules]]` float entry for `exe` without disturbing comments or formatting.
+/// Returns `Ok(true)` if added, `Ok(false)` if an identical rule already exists.
+pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
+    let (existing, mut doc) = read_for_edit(path)?;
     if existing.rules.iter().any(|r| {
         r.action == Some(RuleAction::Float)
             && r.class.is_none()
@@ -859,10 +871,6 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
     }) {
         return Ok(false);
     }
-
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
 
     let mut rule_table = Table::new();
     rule_table.insert("exe", value(exe.to_ascii_lowercase()));
@@ -885,12 +893,7 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
 
 /// Remove the user `[[rules]]` entry at `index` cleanly without disturbing comments.
 pub fn remove_rule_at(path: &Path, index: usize) -> Result<bool, String> {
-    let _ = ensure_default_config(path)?;
-    let raw = fs_guard::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    let (_, mut doc) = read_for_edit(path)?;
     let removed = match doc.get_mut("rules") {
         Some(Item::ArrayOfTables(arr)) if index < arr.len() => {
             arr.remove(index);
@@ -918,12 +921,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
         return Err("rule must specify action (float|tile|ignore) and/or monitor".into());
     }
 
-    let _ = ensure_default_config(path)?;
-    let raw = fs_guard::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    let (_, mut doc) = read_for_edit(path)?;
 
     let opt_eq_ci = |a: Option<&str>, b: Option<&str>| match (a, b) {
         (None, None) => true,
@@ -1028,12 +1026,7 @@ pub fn remove_window_rules(
         return Err("specify index or at least one matcher (exe, class, title_contains)".into());
     }
 
-    let _ = ensure_default_config(path)?;
-    let raw = fs_guard::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    let (_, mut doc) = read_for_edit(path)?;
 
     let target_action = action.map(|a| match a {
         RuleAction::Float => "float",
@@ -1098,12 +1091,7 @@ pub fn upsert_monitor_override(
     layout: Option<LayoutMode>,
     ignore: Option<bool>,
 ) -> Result<(), String> {
-    let _ = ensure_default_config(path)?;
-    let raw = fs_guard::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    let (_, mut doc) = read_for_edit(path)?;
 
     let needle = match_name.trim().to_ascii_lowercase();
     let arr = match doc.get_mut("monitors") {
@@ -1149,12 +1137,7 @@ pub fn upsert_monitor_override(
 /// Persist user-editable `[settings]` fields back into `config.toml` without disturbing comments,
 /// hotkey overrides, `[[monitors]]`, or `[[rules]]`.
 pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), String> {
-    let _ = ensure_default_config(path)?;
-    let raw = fs_guard::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut doc = raw
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    let (_, mut doc) = read_for_edit(path)?;
 
     if !doc.contains_key("settings") || !doc["settings"].is_table() {
         doc["settings"] = Item::Table(Table::new());
@@ -1544,6 +1527,42 @@ action = "float"
         });
         let raw = toml::to_string(&cfg).expect("serialize");
         assert!(unknown_keys(&raw).is_empty(), "{:?}", unknown_keys(&raw));
+    }
+
+    #[test]
+    fn writers_refuse_a_config_that_does_not_load() {
+        let dir = std::env::temp_dir().join(format!("spacewin-invalid-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        for raw in [
+            "version = 1
+[settings]
+layout = \"colums\"
+agent_remote_token = \"placeholder-token\"
+",
+            "version = 2
+[settings]
+agent_remote_token = \"placeholder-token\"
+",
+        ] {
+            fs::write(&path, raw).expect("seed");
+            assert!(load_config(&path).is_err());
+            assert!(save_settings(&path, &SettingsConfig::default()).is_err());
+            assert!(append_float_rule(&path, "a.exe").is_err());
+            assert!(upsert_monitor_override(&path, "m", Some(LayoutMode::Columns), None).is_err());
+            let rule = WindowRule {
+                exe: Some("a.exe".into()),
+                class: None,
+                title_contains: None,
+                aumid: None,
+                action: Some(RuleAction::Float),
+                monitor: None,
+            };
+            assert!(upsert_window_rule(&path, &rule).is_err());
+            assert_eq!(fs::read_to_string(&path).expect("read"), raw, "file was changed");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

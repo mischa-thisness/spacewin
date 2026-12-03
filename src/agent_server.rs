@@ -3210,9 +3210,26 @@ fn standalone_rules_tool(args: &Value) -> (bool, Value) {
     }
 }
 
+/// Load config.toml for a standalone write. A file that does not load is reported, never
+/// replaced by defaults: `save_settings` would otherwise reset every setting and blank
+/// `agent_remote_token`.
+fn load_config_for_write(path: &std::path::Path) -> Result<config::Config, Value> {
+    config::load_or_create_config(path).map_err(|e| {
+        json!({
+            "ok": false,
+            "error": "config_invalid",
+            "detail": e,
+            "hint": "config.toml does not load; fix it by hand (nothing was written).",
+        })
+    })
+}
+
 fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
     let path = config::config_path();
-    let mut cfg = config::load_or_create_config(&path).unwrap_or_default();
+    let mut cfg = match load_config_for_write(&path) {
+        Ok(cfg) => cfg,
+        Err(e) => return (false, e),
+    };
     if let Some(mode_s) = args.get("mode").and_then(Value::as_str) {
         if mode_s.eq_ignore_ascii_case("toggle") {
             cfg.settings.layout = cfg.settings.layout.toggle();
@@ -3270,7 +3287,10 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
             if !protected.is_empty() {
                 return (false, protected_settings_error(&protected));
             }
-            let mut cfg = config::load_or_create_config(&path).unwrap_or_default();
+            let mut cfg = match load_config_for_write(&path) {
+                Ok(cfg) => cfg,
+                Err(e) => return (false, e),
+            };
             if let Some(v) = src.get("single_window_max_width").and_then(Value::as_i64) {
                 cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
             }
