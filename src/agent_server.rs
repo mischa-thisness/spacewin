@@ -2558,9 +2558,23 @@ impl StandaloneAgentBackend {
     }
 }
 
+/// Refusal returned by the standalone backend while `agent_mcp_enabled = false`.
+fn kill_switch_tool_error() -> Value {
+    json!({
+        "ok": false,
+        "error": "agent_mcp_disabled",
+        "hint": "Set agent_mcp_enabled = true in ~/.config/spacewin/config.toml to re-enable agent control."
+    })
+}
+
 impl AgentBackend for StandaloneAgentBackend {
     fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value) {
         let cfg = Self::load_cfg();
+        // The stdio loop already refuses requests while the kill switch is off; checking again
+        // here keeps every other caller of this backend (pipe commands, config writes) behind it.
+        if !cfg.settings.agent_mcp_enabled {
+            return (false, kill_switch_tool_error());
+        }
         match tool_name {
             "spacewin_status" => {
                 if let Some(pipe_reply) = Self::try_pipe("status")
@@ -2739,6 +2753,9 @@ impl AgentBackend for StandaloneAgentBackend {
     }
 
     fn read_resource(&self, uri: &str) -> Result<Value, String> {
+        if !Self::load_cfg().settings.agent_mcp_enabled {
+            return Err("agent_mcp_disabled".to_owned());
+        }
         match uri {
             "spacewin://status" => Ok(self.dispatch_tool("spacewin_status", json!({})).1),
             "spacewin://windows" => Ok(self.dispatch_tool("spacewin_list_windows", json!({})).1),

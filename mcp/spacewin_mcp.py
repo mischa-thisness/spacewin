@@ -1519,6 +1519,14 @@ def execute_standalone_tool(
 ) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config()
     settings = cfg["settings"]
+    # serve_stdio and --http already refuse requests while the kill switch is off; checking
+    # here too keeps every caller of the standalone tools (pipe commands, config writes) behind it.
+    if not bool(settings.get("agent_mcp_enabled", True)):
+        return False, {
+            "ok": False,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agent_mcp_enabled = true in ~/.config/spacewin/config.toml to re-enable agent control.",
+        }
 
     if name == "spacewin_status":
         pipe = send_named_pipe("status", disable_proxy=disable_proxy)
@@ -1940,6 +1948,8 @@ def execute_standalone_tool(
 
 
 def read_standalone_resource(uri: str, *, disable_proxy: bool = False) -> Tuple[bool, Any]:
+    if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
+        return False, {"ok": False, "error": "agent_mcp_disabled"}
     if uri == "spacewin://status":
         return execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)
     if uri == "spacewin://windows":
@@ -3041,6 +3051,11 @@ def run_self_test() -> int:
                 refused = json.loads(_kill_switch_reply('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"spacewin_status"}}'))
                 assert refused["id"] == 7 and refused["error"]["code"] == -32000 and "agent_mcp_disabled" in refused["error"]["message"]
                 assert _kill_switch_reply('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+                # ... and no other caller of the standalone tools gets past it either, nor re-enables it.
+                off_call = execute_standalone_tool("spacewin_config", {"action": "set", "settings": {"agent_mcp_enabled": True}}, disable_proxy=True)
+                assert off_call[0] is False and off_call[1]["error"] == "agent_mcp_disabled"
+                assert read_standalone_resource("spacewin://config", disable_proxy=True)[0] is False
+                assert load_config(tmp_cfg)["settings"]["agent_mcp_enabled"] is False
                 print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503")
             finally:
                 server.shutdown()
