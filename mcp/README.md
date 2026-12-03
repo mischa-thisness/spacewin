@@ -166,6 +166,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 - **Window Titles Are Untrusted:** Any web page, email subject or file name can choose a window title, so titles are a prompt-injection channel. They are left out of `spacewin_list_windows`, `spacewin_layout_tree`, `close_excluded_check` and `spacewin://windows` unless `agent_expose_titles = true`, and are then returned only as sanitised `untrusted_title`. The MCP `instructions` tell clients to treat all window text as data. Targeting by `title_contains` still works either way.
 - **Minimal Window Data:** Window objects carry handle, executable, class, AUMID, geometry and state; no process IDs, and titles only when opted in. `config_path` / `session_path` are reported as `%USERPROFILE%\...` so responses do not contain the Windows user name. See SECURITY.md for what SpaceWin stores on disk and for how long.
 - **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
+- **Safe Offline Config Writes:** When `spacewin_mcp.py` writes `config.toml` itself (daemon not running), strings are written as valid TOML (emoji and other non-ASCII text stay literal), the result is parsed before it replaces the file, and a `config.toml` that cannot be read or parsed is never overwritten: the tool answers `config_write_refused` and your rules stay on disk until you fix the file by hand.
 
 ---
 

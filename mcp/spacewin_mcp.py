@@ -211,6 +211,31 @@ def parse_toml(text: str) -> Dict[str, Any]:
     return _fallback_parse_toml(text)
 
 
+_TOML_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+
+
+def _toml_str(val: str) -> str:
+    """TOML basic string. Unlike json.dumps, non-ASCII stays literal: a JSON surrogate-pair
+    escape such as \\ud83d is not a Unicode scalar value, and TOML parsers reject it."""
+    out = ['"']
+    for ch in val:
+        code = ord(ch)
+        if ch in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[ch])
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04X}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append("\uFFFD")  # lone surrogate: cannot be written as UTF-8 or TOML
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+class ConfigWriteError(Exception):
+    """save_config refused to write config.toml; the file on disk is unchanged."""
+
+
 def _toml_val(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
@@ -219,10 +244,10 @@ def _toml_val(val: Any) -> str:
     if isinstance(val, float):
         return str(val)
     if isinstance(val, str):
-        return json.dumps(val)
+        return _toml_str(val)
     if isinstance(val, list):
         return "[" + ", ".join(_toml_val(item) for item in val) + "]"
-    return json.dumps(str(val))
+    return _toml_str(str(val))
 
 
 def dump_config_toml(cfg: Dict[str, Any]) -> str:
@@ -283,7 +308,7 @@ def dump_config_toml(cfg: Dict[str, Any]) -> str:
     if bindings:
         lines.extend(["", "[hotkeys.bindings]"])
         for chord, cmd in sorted(bindings.items()):
-            lines.append(f"{json.dumps(str(chord))} = {json.dumps(str(cmd))}")
+            lines.append(f"{_toml_str(str(chord))} = {_toml_str(str(cmd))}")
 
     for mon in monitors:
         lines.extend(["", "[[monitors]]"])
@@ -370,10 +395,30 @@ def raw_config_disables_agents(text: str) -> bool:
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Rewrite config.toml from `cfg`. Raises ConfigWriteError, writing nothing, when the
+    current file cannot be read or parsed (load_config then returned defaults, so writing
+    would replace the user's rules and settings) or when the new text would not parse."""
     p = path or config_path()
+    if p.exists():
+        try:
+            existing = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise ConfigWriteError(f"{display_path(p)} could not be read ({type(e).__name__}); not overwriting it") from e
+        if tomllib is not None:
+            try:
+                tomllib.loads(existing)
+            except tomllib.TOMLDecodeError as e:
+                raise ConfigWriteError(
+                    f"{display_path(p)} is not valid TOML ({e}); fix it by hand first. Not overwriting it, so its rules and settings are kept"
+                ) from e
+    content = dump_config_toml(cfg)
+    if tomllib is not None:
+        try:
+            tomllib.loads(content)
+        except tomllib.TOMLDecodeError as e:
+            raise ConfigWriteError(f"refusing to write a config.toml that would not parse ({e})") from e
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".toml.tmp")
-    content = dump_config_toml(cfg)
     tmp.write_text(content, encoding="utf-8")
     os.replace(tmp, p)
 
@@ -1739,7 +1784,10 @@ def execute_standalone_tool(
     disable_proxy: bool = False,
 ) -> Tuple[bool, Dict[str, Any]]:
     summary = audit_summary(name, args if isinstance(args, dict) else {})
-    ok, payload = _execute_standalone_tool(name, args, disable_proxy=disable_proxy)
+    try:
+        ok, payload = _execute_standalone_tool(name, args, disable_proxy=disable_proxy)
+    except ConfigWriteError as e:
+        ok, payload = False, {"ok": False, "error": "config_write_refused", "hint": str(e)}
     if summary is not None:
         peer = getattr(_AUDIT_PEER, "desc", None) or f"transport=python-stdio pid={os.getpid()} user=self"
         audit_log(f"audit: {peer} {summary} ok={str(bool(ok)).lower()}")
@@ -3114,6 +3162,46 @@ def _self_test_cli_lookup(tmpdir: Path) -> None:
         os.chdir(old_cwd)
 
 
+def _self_test_toml_writer(tmpdir: Path) -> None:
+    """Strings with emoji, controls and quotes round-trip as TOML; a broken file is not overwritten."""
+    nasty = "Chat \U0001F600 \"q\" back\\slash tab\t nl\n bel\x07 del\x7f lone\ud83d end"
+    cfg = load_config(tmpdir / "absent.toml")
+    cfg["rules"] = [{"exe": "app.exe", "title_contains": nasty, "action": "float"}]
+    cfg["hotkeys"]["bindings"] = {"win+\U0001F600": "focus \"left\""}
+    text = dump_config_toml(cfg)
+    assert "\\ud83d" not in text.lower() and "\U0001F600" in text, "surrogate escape or escaped emoji in TOML"
+    if tomllib is not None:
+        parsed = tomllib.loads(text)
+        assert parsed["rules"][0]["title_contains"] == nasty.replace("\ud83d", "\uFFFD"), parsed["rules"][0]
+        assert parsed["hotkeys"]["bindings"] == {"win+\U0001F600": "focus \"left\""}
+    assert _fallback_parse_toml(text)["rules"][0]["title_contains"] == nasty.replace("\ud83d", "\uFFFD")
+    good = tmpdir / "roundtrip.toml"
+    save_config(cfg, good)
+    assert load_config(good)["rules"][0]["title_contains"] == nasty.replace("\ud83d", "\uFFFD")
+
+    if tomllib is not None:
+        broken = tmpdir / "broken.toml"
+        broken_text = '[settings]\nlayout = "columns"\n[[rules]]\nexe = "keep.exe\n'
+        broken.write_text(broken_text, encoding="utf-8")
+        try:
+            save_config(load_config(broken), broken)
+            raise AssertionError("save_config overwrote a config.toml that does not parse")
+        except ConfigWriteError:
+            pass
+        assert broken.read_text(encoding="utf-8") == broken_text
+        saved = os.environ.get("SPACEWIN_CONFIG")
+        os.environ["SPACEWIN_CONFIG"] = str(broken)
+        try:
+            ok, payload = execute_standalone_tool("spacewin_config", {"action": "set", "settings": {"show_hud": False}}, disable_proxy=True)
+        finally:
+            if saved is None:
+                os.environ.pop("SPACEWIN_CONFIG", None)
+            else:
+                os.environ["SPACEWIN_CONFIG"] = saved
+        assert ok is False and payload["error"] == "config_write_refused", payload
+        assert broken.read_text(encoding="utf-8") == broken_text
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
@@ -3161,6 +3249,7 @@ def run_self_test() -> int:
             _self_test_daemon_transport()
             _self_test_bridge_caching(tmp_cfg)
             _self_test_cli_lookup(Path(tmpdir))
+            _self_test_toml_writer(Path(tmpdir))
             assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
             assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
 
