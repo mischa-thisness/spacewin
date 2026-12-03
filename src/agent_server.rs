@@ -1,7 +1,7 @@
 //! Embedded zero-dependency AI Agent server for SpaceWin v0.3.0.
 //!
 //! Exposes directly inside `spacewin-daemon.exe` (default `http://127.0.0.1:18439`):
-//! - `POST/GET/DELETE /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (protocol versions `2024-11-05`..`2026-01-26`)
+//! - `POST/GET/DELETE /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (protocol versions `2024-11-05`..`2025-11-25`)
 //! - `GET /openapi.json` — OpenAPI 3.1.0 schema
 //! - `GET /.well-known/agent.json` — Machine-readable agent discovery manifest
 //! - `GET /api/v1/{status,windows,displays,config,events}` — Local REST API v1 + real-time SSE
@@ -53,7 +53,6 @@ pub const SUPPORTED_PROTOCOLS: &[&str] = &[
     "2025-03-26",
     "2025-06-18",
     "2025-11-25",
-    "2026-01-26",
 ];
 pub const WM_AGENT_WAKE: u32 = WM_APP + 15;
 
@@ -3722,6 +3721,27 @@ mod tests {
             let parsed: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(parsed["result"]["protocolVersion"], *ver);
             assert_eq!(parsed["result"]["serverInfo"]["name"], "spacewin");
+        }
+        // Only published handshake revisions are advertised; others fall back to 2025-11-25.
+        assert_eq!(SUPPORTED_PROTOCOLS.last(), Some(&"2025-11-25"));
+        for ver in ["2026-01-26", "2026-07-28", "1999-01-01"] {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": ver }
+            })
+            .to_string();
+            let (status, _, body) = raw_http(
+                addr,
+                "POST",
+                "/mcp",
+                &[("Content-Type", "application/json")],
+                &payload,
+            );
+            assert_eq!(status, 200);
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["result"]["protocolVersion"], "2025-11-25", "{ver}");
         }
 
         // 2. notifications/initialized -> 202 Accepted
