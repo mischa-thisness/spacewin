@@ -3518,10 +3518,14 @@ def make_http_server(
                 )
                 if proxied is not None:
                     st, resp_txt = proxied
-                    if st == 202 or not resp_txt.strip():
+                    out = proxied_reply(body.decode("utf-8", errors="replace"), st, resp_txt)
+                    if out is None:
                         self._send_bytes(202, "", b"", extra)
                     else:
-                        self._send_bytes(st, "application/json; charset=utf-8", resp_txt.encode("utf-8"), extra)
+                        # A daemon refusal (401/403/503) is not this client's fault: it gets a
+                        # JSON-RPC error with HTTP 200, not the daemon's status.
+                        code = st if out == resp_txt.strip() else 200
+                        self._send_bytes(code, "application/json; charset=utf-8", out.encode("utf-8"), extra)
                     return
                 try:
                     parsed = json.loads(body.decode("utf-8"))
@@ -3637,14 +3641,50 @@ def _kill_switch_reply(line: str) -> Optional[str]:
     return json.dumps(reply) if reply is not None else None
 
 
-def _request_ids(line: str) -> List[Any]:
-    """Ids of the requests (not notifications) in one raw JSON-RPC line; [None] if unparsable."""
+def _errors_for_requests(line: str, code: int, message: str) -> Optional[str]:
+    """One JSON-RPC error per request (not notification) in the raw line `line`, shaped like
+    the line (a batch gets an array); an unparsable line gets one error with id null."""
     try:
         parsed = json.loads(line)
     except Exception:
-        return [None]
+        return json.dumps(_rpc_error(None, code, message))
     items = parsed if isinstance(parsed, list) else [parsed]
-    return [i.get("id") for i in items if isinstance(i, dict) and "id" in i and not str(i.get("method", "")).startswith("notifications/")]
+    errors = [
+        _rpc_error(i.get("id"), code, message)
+        for i in items
+        if isinstance(i, dict) and "id" in i and not str(i.get("method", "")).startswith("notifications/")
+    ]
+    if not errors:
+        return None
+    return json.dumps(errors if isinstance(parsed, list) else errors[0])
+
+
+def proxied_reply(request_line: str, status: int, body: str) -> Optional[str]:
+    """The reply to hand the client for the daemon's (status, body) answer to `request_line`
+    (None: nothing to send).
+
+    2xx replies and JSON-RPC bodies (the daemon's own -32700 / -32600 errors on 400) pass
+    through. Any other error status (401 unauthorized, 403 forbidden, 503 agent_mcp_disabled or
+    server busy) carries {"ok": false, "error": ...} with no JSON-RPC id, which a client cannot
+    match to its pending request; each request in the line gets a -32001 error naming the status
+    instead. Notifications get nothing. Mirrors proxied_reply_line in src/agent_server.rs.
+    """
+    text = body.strip()
+    if 200 <= status < 300:
+        return text if status != 202 and text else None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, list) or (isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0"):
+        return text
+    fields = parsed if isinstance(parsed, dict) else {}
+    reason = fields.get("error") if isinstance(fields.get("error"), str) else (text[:200] or "no response body")
+    message = f"HTTP {status}: {reason}"
+    hint = fields.get("hint") or fields.get("detail")
+    if isinstance(hint, str) and hint:
+        message += f" ({hint})"
+    return _errors_for_requests(request_line, -32001, message)
 
 
 def stdio_reply_line(line: str) -> Optional[str]:
@@ -3652,10 +3692,7 @@ def stdio_reply_line(line: str) -> Optional[str]:
     try:
         proxied = proxy_to_daemon_http(line)
         if proxied is not None:
-            status, body = proxied
-            if status == 202 or not body.strip():
-                return None
-            return body.strip()
+            return proxied_reply(line, *proxied)
         if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
             return _kill_switch_reply(line)
         try:
@@ -3665,10 +3702,7 @@ def stdio_reply_line(line: str) -> Optional[str]:
         resp = dispatch_rpc_message(req)
         return json.dumps(resp) if resp is not None else None
     except Exception as e:  # noqa: BLE001 - keep serving the next line
-        errors = [_rpc_error(rid, -32603, f"Internal error: {type(e).__name__}: {e}") for rid in _request_ids(line)]
-        if not errors:
-            return None
-        return json.dumps(errors if line.lstrip().startswith("[") else errors[0])
+        return _errors_for_requests(line, -32603, f"Internal error: {type(e).__name__}: {e}")
 
 
 def serve_stdio() -> int:
@@ -4027,6 +4061,31 @@ def _self_test_http_proxying(tmp_cfg: Path) -> None:
             port, "POST", "/mcp", headers={**auth, PROXY_HOP_HEADER: "1"}, body=b'{"jsonrpc":"2.0","id":3,"method":"ping"}'
         )
         assert st == 200 and json.loads(body)["result"] == {} and len(stub.seen) == 1, (st, body, stub.seen)
+
+        # The stdio bridge relays the daemon's JSON-RPC replies unchanged ...
+        assert json.loads(stdio_reply_line('{"jsonrpc":"2.0","id":4,"method":"ping"}') or "")["result"] == {"stub": True}
+        # ... but turns its non-JSON-RPC refusals into errors carrying the request id.
+        for status, refusal, needle in (
+            (401, {"ok": False, "error": "unauthorized", "detail": "Valid Authorization required"}, "HTTP 401: unauthorized"),
+            (403, {"ok": False, "error": "host_not_allowed"}, "HTTP 403: host_not_allowed"),
+            (503, {"ok": False, "error": "agent_mcp_disabled"}, "HTTP 503: agent_mcp_disabled"),
+        ):
+            stub.status, stub.body = status, json.dumps(refusal)
+            r = json.loads(stdio_reply_line('{"jsonrpc":"2.0","id":"r5","method":"tools/list"}') or "")
+            assert r["id"] == "r5" and r["error"]["code"] == -32001 and r["error"]["message"].startswith(needle), r
+            assert stdio_reply_line('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+            batch = json.loads(stdio_reply_line('[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]') or "")
+            assert [x["id"] for x in batch] == [1, 2] and all(x["error"]["code"] == -32001 for x in batch), batch
+            # The --http server answers its own (authenticated) client with the same error.
+            st, _, body = _http_call(port, "POST", "/mcp", headers=auth, body=b'{"jsonrpc":"2.0","id":6,"method":"ping"}')
+            r = json.loads(body)
+            assert st == 200 and r["id"] == 6 and r["error"]["code"] == -32001 and needle in r["error"]["message"], (st, body)
+        # The daemon's own JSON-RPC error on 400 passes through as it is.
+        parse_err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        stub.status, stub.body = 400, json.dumps(parse_err)
+        assert json.loads(stdio_reply_line('{"jsonrpc":"2.0","id":7,"method":"ping"}') or "") == parse_err
+        assert proxied_reply("{", 401, "") == json.dumps(_rpc_error(None, -32001, "HTTP 401: no response body"))
+        assert proxied_reply('{"jsonrpc":"2.0","id":1}', 202, "") is None
     finally:
         stub.close()
         server.shutdown()
@@ -4289,6 +4348,15 @@ def _self_test_fallback_reader() -> None:
 
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
+    if sys.flags.optimize or not __debug__:
+        # The checks are assert statements, which -O / PYTHONOPTIMIZE strips: refuse to "pass".
+        sys.stderr.write("--self-test needs assertions: run it without -O and with PYTHONOPTIMIZE unset.\n")
+        return 2
+    cargo_toml = Path(__file__).resolve().parent.parent / "Cargo.toml"
+    if tomllib is not None and cargo_toml.is_file():
+        # In a source checkout the bridge must report the same version as the Rust binaries.
+        crate_version = tomllib.loads(cargo_toml.read_text(encoding="utf-8")).get("package", {}).get("version")
+        assert crate_version == SERVER_VERSION, f"SERVER_VERSION {SERVER_VERSION} != Cargo.toml {crate_version}"
     if tomllib is None:
         # Python 3.9/3.10: the bridge only reads an existing config.toml (edits need tomllib to be
         # checked), so the tool-level write tests below do not apply. Check the reader and refusal.
@@ -4753,7 +4821,7 @@ def run_self_test() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SpaceWin Universal Stdio & HTTP MCP Server (v0.3.0)")
+    parser = argparse.ArgumentParser(description=f"SpaceWin Universal Stdio & HTTP MCP Server (v{SERVER_VERSION})")
     parser.add_argument(
         "--print-config",
         choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],

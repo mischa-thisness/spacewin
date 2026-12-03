@@ -2641,11 +2641,10 @@ pub fn run_stdio_mcp() -> Result<(), String> {
         }
 
         if let Some((status, body)) = proxy_line_to_daemon_http(trimmed) {
-            if status == 202 || body.trim().is_empty() {
-                continue;
+            if let Some(reply) = proxied_reply_line(trimmed, status, &body) {
+                let _ = writeln!(stdout, "{reply}");
+                let _ = stdout.flush();
             }
-            let _ = writeln!(stdout, "{}", body.trim());
-            let _ = stdout.flush();
             continue;
         }
 
@@ -2675,6 +2674,60 @@ pub fn run_stdio_mcp() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The stdout line for the daemon's `(status, body)` answer to the stdio line `request`
+/// (`None`: nothing to print).
+///
+/// 2xx replies and JSON-RPC bodies (the daemon's own -32700 / -32600 errors on 400) pass
+/// through. Any other error status (401 unauthorized, 403 forbidden, 503 server busy, ...)
+/// carries `{"ok":false,"error":...}` with no JSON-RPC id, which a client cannot match to its
+/// pending request; each request in the line gets a -32001 error naming the status instead.
+/// Notifications get nothing. Mirrored by `proxied_reply` in mcp/spacewin_mcp.py.
+fn proxied_reply_line(request: &str, status: u16, body: &str) -> Option<String> {
+    let text = body.trim();
+    if (200..300).contains(&status) {
+        return (status != 202 && !text.is_empty()).then(|| text.to_string());
+    }
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    if let Some(v) = &parsed
+        && (v.is_array() || v.get("jsonrpc").and_then(Value::as_str) == Some("2.0"))
+    {
+        return Some(text.to_string());
+    }
+    let field = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let reason = field("error").unwrap_or_else(|| {
+        if text.is_empty() {
+            "no response body".to_string()
+        } else {
+            text.chars().take(200).collect()
+        }
+    });
+    let mut message = format!("HTTP {status}: {reason}");
+    if let Some(hint) = field("hint").or_else(|| field("detail")) {
+        message.push_str(" (");
+        message.push_str(&hint);
+        message.push(')');
+    }
+    let refuse = |item: &Value| -> Option<Value> {
+        let id = item.get("id")?;
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+        (!method.starts_with("notifications/")).then(|| jsonrpc_error(id.clone(), -32001, &message))
+    };
+    match serde_json::from_str::<Value>(request) {
+        Err(_) => Some(jsonrpc_error(Value::Null, -32001, &message).to_string()),
+        Ok(Value::Array(items)) => {
+            let replies: Vec<Value> = items.iter().filter_map(refuse).collect();
+            (!replies.is_empty()).then(|| Value::Array(replies).to_string())
+        }
+        Ok(item) => refuse(&item).map(|v| v.to_string()),
+    }
 }
 
 /// JSON-RPC reply for a stdio request received while `agent_mcp_enabled = false`
@@ -4383,6 +4436,46 @@ mod tests {
         .unwrap();
         assert_eq!(batch.as_array().unwrap().len(), 1);
         assert_eq!(kill_switch_reply("not json").unwrap()["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn stdio_proxy_turns_http_error_bodies_into_jsonrpc_errors() {
+        let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#;
+        let ok = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
+        assert_eq!(proxied_reply_line(req, 200, &format!(" {ok}\n")).as_deref(), Some(ok));
+        assert!(proxied_reply_line(req, 202, "").is_none());
+        // The daemon's own JSON-RPC parse error on 400 passes through unchanged.
+        let parse_err = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
+        assert_eq!(proxied_reply_line("{", 400, parse_err).as_deref(), Some(parse_err));
+
+        for (status, body, needle) in [
+            (401, r#"{"ok":false,"error":"unauthorized","detail":"Valid Authorization required"}"#, "HTTP 401: unauthorized (Valid Authorization required)"),
+            (403, r#"{"ok":false,"error":"host_not_allowed"}"#, "HTTP 403: host_not_allowed"),
+            (503, r#"{"ok":false,"error":"agent_mcp_disabled","hint":"Set agent_mcp_enabled = true"}"#, "HTTP 503: agent_mcp_disabled"),
+            (503, "", "HTTP 503: no response body"),
+            (500, "boom", "HTTP 500: boom"),
+        ] {
+            let reply: Value = serde_json::from_str(&proxied_reply_line(req, status, body).unwrap()).unwrap();
+            assert_eq!(reply["jsonrpc"], "2.0");
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["error"]["code"], -32001);
+            let msg = reply["error"]["message"].as_str().unwrap();
+            assert!(msg.starts_with(needle), "{status}: {msg}");
+        }
+
+        let denied = r#"{"ok":false,"error":"unauthorized"}"#;
+        assert!(proxied_reply_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 401, denied).is_none());
+        let batch = proxied_reply_line(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/x"},{"jsonrpc":"2.0","id":"b","method":"ping"}]"#,
+            401,
+            denied,
+        )
+        .unwrap();
+        let batch: Value = serde_json::from_str(&batch).unwrap();
+        let ids: Vec<&Value> = batch.as_array().unwrap().iter().map(|r| &r["id"]).collect();
+        assert_eq!(ids, [&json!(1), &json!("b")]);
+        let unparsable: Value = serde_json::from_str(&proxied_reply_line("{", 401, denied).unwrap()).unwrap();
+        assert!(unparsable["id"].is_null());
     }
 
     #[test]
