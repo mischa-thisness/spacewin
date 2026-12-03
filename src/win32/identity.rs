@@ -324,7 +324,8 @@ pub fn tcp_client_pid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
             // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
             let table = tcp_owner_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
             let count = *table.first()? as usize;
-            table[1..].as_chunks::<6>().0.iter().take(count).find_map(|row| {
+            let (rows, _) = table[1..].as_chunks::<6>();
+            rows.iter().take(count).find_map(|row| {
                 let matches = Ipv4Addr::from(row[1].to_ne_bytes()) == *c.ip()
                     && u16::from_be(row[2] as u16) == c.port()
                     && Ipv4Addr::from(row[3].to_ne_bytes()) == *s.ip()
@@ -344,7 +345,8 @@ pub fn tcp_client_pid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
                 }
                 Ipv6Addr::from(bytes)
             };
-            table[1..].as_chunks::<14>().0.iter().take(count).find_map(|row| {
+            let (rows, _) = table[1..].as_chunks::<14>();
+            rows.iter().take(count).find_map(|row| {
                 let matches = addr(&row[0..4]) == *c.ip()
                     && u16::from_be(row[5] as u16) == c.port()
                     && addr(&row[6..10]) == *s.ip()
