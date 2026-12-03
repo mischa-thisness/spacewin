@@ -1348,6 +1348,7 @@ fn draw_flyout_ui(
         }
         FlyoutTab::Windows => {
             c.set_clip_dip(body_top, body_bottom);
+            let body_start = regions.len();
             let total_h = draw_windows_tab(
                 c,
                 f,
@@ -1362,6 +1363,10 @@ fn draw_flyout_ui(
                 regions,
             );
             c.reset_clip();
+            // Rows are drawn clipped, but partly scrolled rows push their full rects; clip the
+            // hit regions too so a hidden row or pill never captures a click on the tab bar
+            // or footer (hit_test lets the last pushed region win).
+            clip_regions_to_band(&mut regions[body_start..], body_top, body_bottom);
             *max_scroll_y = (total_h - body_h).max(0.0);
             draw_scrollbar(c, w - 7.0, body_top, body_h, scroll_y, *max_scroll_y);
         }
@@ -2269,4 +2274,48 @@ fn push_region(regions: &mut Vec<HitRegion>, rect: DipRect, target: HitTarget) -
     let idx = regions.len();
     regions.push(HitRegion { rect, target });
     idx
+}
+
+/// Intersects each region's vertical extent with `[top, bottom)`. Regions wholly outside the
+/// band end up with zero height, so they keep their index (hover/press state refers to indices)
+/// but can no longer be hit.
+fn clip_regions_to_band(regions: &mut [HitRegion], top: f32, bottom: f32) {
+    for r in regions {
+        let y0 = r.rect.y.max(top);
+        let y1 = (r.rect.y + r.rect.h).min(bottom);
+        r.rect.y = y0;
+        r.rect.h = (y1 - y0).max(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolled_body_regions_do_not_cover_the_tab_bar() {
+        let tab = DipRect::new(200.0, 67.0, 80.0, 24.0);
+        let mut regions = Vec::new();
+        push_region(&mut regions, tab, HitTarget::SwitchTab(FlyoutTab::Keys));
+        let body_start = regions.len();
+        // A row scrolled half out of the top of the body band (body_top = 104).
+        push_region(
+            &mut regions,
+            DipRect::new(10.0, 60.0, 300.0, 60.0),
+            HitTarget::Action(FlyoutAction::Quit),
+        );
+        // A row entirely above the band.
+        push_region(
+            &mut regions,
+            DipRect::new(10.0, 20.0, 300.0, 30.0),
+            HitTarget::Action(FlyoutAction::Quit),
+        );
+        assert_eq!(hit_test(&regions, 220.0, 80.0), Some(1));
+
+        clip_regions_to_band(&mut regions[body_start..], 104.0, 500.0);
+        assert_eq!(hit_test(&regions, 220.0, 80.0), Some(0));
+        assert_eq!(hit_test(&regions, 220.0, 110.0), Some(1));
+        assert_eq!(hit_test(&regions, 220.0, 30.0), None);
+        assert_eq!(regions[2].rect.h, 0.0);
+    }
 }
