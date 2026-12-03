@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.2.0.0" processorArchitecture="*" name="SpaceWin" type="win32"/>
+  <!-- build.rs replaces this version with the Cargo.toml package version (MAJOR.MINOR.PATCH.0). -->
+  <assemblyIdentity version="0.0.0.0" processorArchitecture="*" name="SpaceWin" type="win32"/>
   <description>SpaceWin - Native Windows 11 Automatic Window Reframer</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

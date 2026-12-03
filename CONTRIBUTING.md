@@ -32,6 +32,19 @@ python mcp/spacewin_mcp.py --self-test
 
 `.github/workflows/ci.yml` runs the four steps above on `windows-latest` plus a zero-PII/secret scan, and a separate `cargo deny check advisories` job checks `Cargo.lock` against the RustSec advisory database. The workflow token is read-only, and every action is pinned to a full commit SHA with its version in a comment; `.github/dependabot.yml` proposes weekly updates for those pins and for Cargo crates. CI installs the exact Rust version in `RUST_TOOLCHAIN` (kept at or above `rust-version` in `Cargo.toml`); bump it in its own PR and fix any new Clippy lints there. To save runner time, pull requests build the release profile without thin LTO (`--config profile.release.lto=false --config profile.release.codegen-units=16`); pushes to `main` build the exact shipping profile.
 
+`build.rs` embeds `app.manifest` (PerMonitorV2 DPI awareness, `asInvoker`) and a VERSIONINFO block, and writes the manifest's `assemblyIdentity` version from the `Cargo.toml` version, so neither needs a hand edit at release time. If the resources cannot be embedded (for example `rc.exe` from the Windows SDK is missing), release-profile builds and any build with `CI` set fail; debug builds only warn. `SPACEWIN_ALLOW_MISSING_RESOURCES=1` turns the failure back into a warning for a local experiment; never ship such a build.
+
+## Releasing
+
+Release files are built only by `.github/workflows/release.yml`, never on a developer machine:
+
+1. In a normal PR, set the new `version` in `Cargo.toml`, run `cargo build` once so `Cargo.lock` follows, and merge it to `main` after CI passes.
+2. Tag that commit on `main` and push the tag: `git tag -s vX.Y.Z && git push origin vX.Y.Z` (the tag must equal `v` + the `Cargo.toml` version).
+3. The workflow refuses a tag that does not match the version or is not on `main`, runs the unit tests, builds with `cargo build --release --locked` from a clean `target/`, and packs `spacewin.exe`, `spacewin-daemon.exe`, `LICENSE`, `THIRD_PARTY_LICENSES.md` and `README.md` into `spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip`. It writes `SHA256SUMS` (the zip and both executables), records a signed build-provenance attestation for the same three files with `actions/attest-build-provenance`, and opens a **draft** GitHub release with the zip and `SHA256SUMS` attached.
+4. Review the draft (notes, assets) and publish it by hand. A rerun of the workflow replaces the assets of a draft but refuses to touch a published release.
+
+Running the workflow by hand (**Actions -> Release -> Run workflow**) builds and uploads the same files as a workflow artifact for inspection, without an attestation or a release.
+
 ## Architecture Principles
 
 1. **Zero Custom Virtual Workspaces & Public Win32 APIs Only:** Keep SpaceWin free of undocumented COM cloaking, `SW_HIDE` ghost windows, and `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks.
