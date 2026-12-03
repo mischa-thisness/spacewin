@@ -73,6 +73,29 @@ fn earliest_engine_deadline(
         .min()
 }
 
+/// Drop the slot mapping of every window `keep` rejects, keeping both maps in step.
+///
+/// `hwnd_to_slot` must hold only windows that are tiled right now: a floated, minimised,
+/// UIPI-skipped or ignored-monitor window that kept its slot would be reported, counted and
+/// dragged as a tile. Returns the untracked windows.
+fn prune_slot_maps(
+    hwnd_to_slot: &mut HashMap<u32, SlotId>,
+    slot_to_hwnd: &mut HashMap<SlotId, u32>,
+    keep: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let dropped: Vec<u32> = hwnd_to_slot
+        .keys()
+        .copied()
+        .filter(|&h| !keep(h))
+        .collect();
+    for h in &dropped {
+        if let Some(slot) = hwnd_to_slot.remove(h) {
+            slot_to_hwnd.remove(&slot);
+        }
+    }
+    dropped
+}
+
 #[derive(Clone, Debug, Default)]
 struct MonitorState {
     tree: LayoutTree,
@@ -466,7 +489,42 @@ impl Engine {
 
     #[must_use]
     pub fn tiled_count(&self) -> usize {
-        self.hwnd_to_slot.len()
+        self.hwnd_to_slot
+            .keys()
+            .filter(|&&h| self.tiled_slot(h).is_some())
+            .count()
+    }
+
+    /// The window's slot if it is tiled right now: mapped, a leaf of its monitor's tree, and
+    /// neither manually floated nor skipped for UIPI.
+    fn tiled_slot(&self, hwnd: u32) -> Option<SlotId> {
+        if self.manual_floats.contains(&hwnd) || self.access_denied_hwnds.contains(&hwnd) {
+            return None;
+        }
+        let slot = *self.hwnd_to_slot.get(&hwnd)?;
+        let mon = self.monitors.get(self.hwnd_to_monitor.get(&hwnd)?)?;
+        mon.tree.contains(slot).then_some(slot)
+    }
+
+    /// Stop treating a window as a tile (floated, minimised, skipped or on an ignored monitor).
+    fn untrack_tiled(&mut self, hwnd: u32) {
+        if let Some(slot) = self.hwnd_to_slot.remove(&hwnd) {
+            self.slot_to_hwnd.remove(&slot);
+        }
+        self.forget_tile_placement(hwnd);
+    }
+
+    fn forget_tile_placement(&mut self, hwnd: u32) {
+        if let Some(mon) = self
+            .hwnd_to_monitor
+            .get(&hwnd)
+            .and_then(|id| self.monitors.get_mut(id))
+        {
+            mon.last_placements.remove(&hwnd);
+            if mon.monocle_hwnd == Some(hwnd) {
+                mon.monocle_hwnd = None;
+            }
+        }
     }
 
     /// Earliest future timer wakeup required by the engine (`None` = true 0% idle sleep!).
@@ -606,7 +664,7 @@ impl Engine {
                     } else if !self.paused
                         && !in_self_apply
                         && self.active_gesture.is_none()
-                        && self.hwnd_to_slot.contains_key(&hwnd)
+                        && self.tiled_slot(hwnd).is_some()
                         && crate::win32::apply::left_mouse_down()
                     {
                         // Fallback for custom-chrome (Electron/Chromium) drags that resize/move
@@ -981,6 +1039,23 @@ impl Engine {
             }
         }
 
+        // Windows still open but no longer tileable here (floated, minimised, UIPI-skipped,
+        // on an ignored or vanished monitor) leave the slot maps; sync_shown below drops their
+        // leaves, so they get a fresh slot if they come back.
+        let tiled_now: HashSet<u32> = by_monitor
+            .values()
+            .flat_map(|wins| wins.iter().map(|w| w.hwnd))
+            .collect();
+        let untiled = prune_slot_maps(&mut self.hwnd_to_slot, &mut self.slot_to_hwnd, |h| {
+            tiled_now.contains(&h)
+        });
+        for &h in &untiled {
+            self.forget_tile_placement(h);
+        }
+        if !untiled.is_empty() {
+            state_mutated = true;
+        }
+
         let mut any_pending_settle = false;
 
         // Update & apply each active monitor independently using per-monitor overrides.
@@ -1227,8 +1302,8 @@ impl Engine {
 
     fn begin_gesture(&mut self, hwnd: u32, preview: &mut PreviewOverlay) {
         preview.hide();
-        let (Some(&slot), Some(mon_id)) =
-            (self.hwnd_to_slot.get(&hwnd), self.hwnd_to_monitor.get(&hwnd))
+        // Only tiles take part in drag-to-reorder; a floating window moves freely.
+        let (Some(slot), Some(mon_id)) = (self.tiled_slot(hwnd), self.hwnd_to_monitor.get(&hwnd))
         else {
             return;
         };
@@ -2001,7 +2076,7 @@ impl Engine {
             return CommandReply::err("no focused window");
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return CommandReply::err("focused window is not tiled");
@@ -2062,7 +2137,7 @@ impl Engine {
             return CommandReply::err("no focused window");
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return CommandReply::err("focused window is not tiled");
@@ -2229,7 +2304,7 @@ impl Engine {
             return CommandReply::err("no focused window");
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return CommandReply::err("focused window is not tiled");
@@ -2276,7 +2351,7 @@ impl Engine {
             return CommandReply::err("no focused window");
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return CommandReply::err("focused window is not tiled");
@@ -2320,7 +2395,7 @@ impl Engine {
             return CommandReply::err("no focused window");
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return CommandReply::err("focused window is not tiled");
@@ -2377,6 +2452,7 @@ impl Engine {
             )
         } else {
             self.manual_floats.insert(hwnd);
+            self.untrack_tiled(hwnd);
             if let Some(&orig) = self.original_frames.get(&hwnd) {
                 let _ = restore_window_frame(hwnd, orig);
             }
@@ -2414,6 +2490,7 @@ impl Engine {
             self.config = reloaded;
         }
         self.manual_floats.insert(hwnd);
+        self.untrack_tiled(hwnd);
         if let Some(&orig) = self.original_frames.get(&hwnd) {
             let _ = restore_window_frame(hwnd, orig);
         }
@@ -2568,7 +2645,7 @@ impl Engine {
         let live_windows = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
         let mut windows_out = Vec::new();
         for w in live_windows {
-            let is_tiled = self.hwnd_to_slot.contains_key(&w.hwnd);
+            let is_tiled = self.tiled_slot(w.hwnd).is_some();
             let is_manual_float = self.manual_floats.contains(&w.hwnd);
             if !is_tiled && !is_manual_float {
                 continue;
@@ -2615,7 +2692,7 @@ impl Engine {
             restore_on_quit: self.config.settings.restore_on_quit,
             focus_follows_mouse: self.config.settings.focus_follows_mouse,
             show_hud: self.config.settings.show_hud,
-            tiled_count: self.hwnd_to_slot.len(),
+            tiled_count: self.tiled_count(),
             manual_float_count: self.manual_floats.len(),
             user_rule_count: self.config.rules.len(),
             user_rules,
@@ -2860,8 +2937,8 @@ impl Engine {
             "displays_asleep": self.displays_asleep,
             "layout": self.config.settings.layout.as_str(),
             "displays": self.displays.len(),
-            "tiled_windows": self.hwnd_to_slot.len(),
-            "managed_windows": self.hwnd_to_slot.len() + self.manual_floats.len(),
+            "tiled_windows": self.tiled_count(),
+            "managed_windows": self.tiled_count() + self.manual_floats.len(),
             "manual_floats": self.manual_floats.len(),
             "learned_minimums": self.minimum_sizes.len(),
             "uipi_skipped": self.access_denied_hwnds.len(),
@@ -2917,7 +2994,7 @@ impl Engine {
         let expose_titles = self.config.settings.agent_expose_titles;
         let mut items = Vec::new();
         for w in &live {
-            let slot_id = self.hwnd_to_slot.get(&w.hwnd).map(|s| s.0);
+            let slot_id = self.tiled_slot(w.hwnd).map(|s| s.0);
             let tiled = slot_id.is_some();
             let manual_float = self.manual_floats.contains(&w.hwnd);
             let uipi_skipped = self.access_denied_hwnds.contains(&w.hwnd);
@@ -3527,7 +3604,7 @@ impl Engine {
             );
         };
         let (Some(&slot), Some(mon_id)) = (
-            self.hwnd_to_slot.get(&fg),
+            self.tiled_slot(fg).as_ref(),
             self.hwnd_to_monitor.get(&fg).cloned(),
         ) else {
             return (
@@ -3579,7 +3656,7 @@ impl Engine {
 
     fn swap_two_hwnds(&mut self, first: u32, second: u32) -> (bool, serde_json::Value, bool) {
         let (Some(&slot_a), Some(mon_a)) = (
-            self.hwnd_to_slot.get(&first),
+            self.tiled_slot(first).as_ref(),
             self.hwnd_to_monitor.get(&first).cloned(),
         ) else {
             return (
@@ -3589,7 +3666,7 @@ impl Engine {
             );
         };
         let (Some(&slot_b), Some(mon_b)) = (
-            self.hwnd_to_slot.get(&second),
+            self.tiled_slot(second).as_ref(),
             self.hwnd_to_monitor.get(&second).cloned(),
         ) else {
             return (
@@ -3745,7 +3822,7 @@ impl Engine {
             }
             "resize_ratio" => {
                 let (Some(&slot), Some(mon_id)) = (
-                    self.hwnd_to_slot.get(&hwnd),
+                    self.tiled_slot(hwnd).as_ref(),
                     self.hwnd_to_monitor.get(&hwnd).cloned(),
                 ) else {
                     return (
@@ -3896,7 +3973,7 @@ impl Engine {
                     &w.title,
                     w.aumid.as_deref(),
                 );
-                let is_tiled = self.hwnd_to_slot.contains_key(&hwnd);
+                let is_tiled = self.tiled_slot(hwnd).is_some();
                 let is_manual_float = self.manual_floats.contains(&hwnd);
                 let is_uipi_skipped = self.access_denied_hwnds.contains(&hwnd);
                 let excluded = !is_tiled
@@ -4781,6 +4858,22 @@ pub(crate) fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_slot_maps_drops_windows_that_left_every_tree() {
+        let mut h2s: HashMap<u32, SlotId> = [(1, SlotId(10)), (2, SlotId(20)), (3, SlotId(30))]
+            .into_iter()
+            .collect();
+        let mut s2h: HashMap<SlotId, u32> = h2s.iter().map(|(&h, &s)| (s, h)).collect();
+        // Window 2 was floated (or minimised, skipped, moved to an ignored monitor).
+        let tiled_now: HashSet<u32> = [1, 3].into_iter().collect();
+        let dropped = prune_slot_maps(&mut h2s, &mut s2h, |h| tiled_now.contains(&h));
+        assert_eq!(dropped, vec![2]);
+        assert!(!h2s.contains_key(&2));
+        assert!(!s2h.contains_key(&SlotId(20)));
+        assert_eq!(h2s.len(), 2);
+        assert_eq!(s2h.get(&SlotId(30)), Some(&3));
+    }
 
     #[test]
     fn paused_engine_ignores_pending_reconcile_and_settle_deadlines() {
