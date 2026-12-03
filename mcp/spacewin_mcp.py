@@ -2610,13 +2610,17 @@ def make_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def setup(self) -> None:
-            super().setup()
+        def handle_one_request(self) -> None:
             # The socket timeout only bounds each read; this bounds the whole request (line,
-            # headers, body), so a client dripping bytes cannot keep a handler thread.
+            # headers, body), so a client dripping bytes cannot keep a handler thread. Armed per
+            # request, so a kept-alive connection (SSE) gets no unbounded second request.
             self._request_timer = threading.Timer(HTTP_REQUEST_DEADLINE_S, self._request_deadline_passed)
             self._request_timer.daemon = True
             self._request_timer.start()
+            try:
+                super().handle_one_request()
+            finally:
+                self._request_timer.cancel()
 
         def _request_deadline_passed(self) -> None:
             try:
@@ -3601,6 +3605,37 @@ def run_self_test() -> int:
                         except ConnectionError:
                             leftover = b""
                         assert leftover == b"" and time.monotonic() - started < 2.5, (leftover, time.monotonic() - started)
+
+                    # The deadline also covers a second request on a kept-alive connection (as an
+                    # SSE stream leaves it), not only the first one.
+                    base_handler = server.RequestHandlerClass
+
+                    class _KeepAliveHandler(base_handler):  # type: ignore[valid-type, misc]
+                        def do_PATCH(self) -> None:  # noqa: N802
+                            self._request_received()
+                            self.send_response(200)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+
+                    server.RequestHandlerClass = _KeepAliveHandler
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=HTTP_SOCKET_TIMEOUT_S + 2) as slow:
+                            slow.sendall(b"PATCH /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+                            first = b""
+                            while b"\r\n\r\n" not in first:
+                                chunk = slow.recv(1024)
+                                assert chunk, first
+                                first += chunk
+                            assert first.startswith(b"HTTP/1.1 200"), first
+                            slow.sendall(b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                            started = time.monotonic()
+                            try:
+                                leftover = slow.recv(1024)
+                            except ConnectionError:
+                                leftover = b""
+                            assert leftover == b"" and time.monotonic() - started < 2.5, (leftover, time.monotonic() - started)
+                    finally:
+                        server.RequestHandlerClass = base_handler
                 finally:
                     globals()["HTTP_REQUEST_DEADLINE_S"] = saved_deadline
 
@@ -3612,8 +3647,14 @@ def run_self_test() -> int:
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as holder:
                         holder.sendall(b"GET /api/v1/status HTTP/1.1\r\n")
                         time.sleep(0.2)  # let the server take the only slot for `holder`
-                        st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
-                        assert st == 503 and "server_busy" in body, (st, body)
+                        # Send nothing: the 503 is written before any request is read, and closing
+                        # a socket with unread request bytes makes Windows reset the connection,
+                        # which could lose the 503 and make this check flaky.
+                        with socket.create_connection(("127.0.0.1", port), timeout=5) as extra_conn:
+                            busy = b""
+                            while chunk := extra_conn.recv(4096):
+                                busy += chunk
+                        assert busy.startswith(b"HTTP/1.1 503") and b"server_busy" in busy, busy
                 finally:
                     # Wait until `holder`'s handler has given its slot back before swapping again.
                     assert full_slots.acquire(timeout=HTTP_SOCKET_TIMEOUT_S + HTTP_REQUEST_DEADLINE_S)
