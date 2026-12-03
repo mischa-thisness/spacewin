@@ -399,7 +399,8 @@ def raw_config_disables_agents(text: str) -> bool:
 def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
     """Rewrite config.toml from `cfg`. Raises ConfigWriteError, writing nothing, when the
     current file cannot be read or parsed (load_config then returned defaults, so writing
-    would replace the user's rules and settings) or when the new text would not parse."""
+    would replace the user's rules and settings) or when the new text would not parse.
+    The parse checks need tomllib (Python 3.11+); on 3.9/3.10 only an unreadable file is refused."""
     p = path or config_path()
     if p.exists():
         try:
