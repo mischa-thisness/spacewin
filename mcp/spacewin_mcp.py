@@ -969,7 +969,11 @@ def _tool(
     required: Optional[List[str]] = None,
     read_only: bool = False,
     idempotent: bool = True,
+    destructive: bool = False,
+    open_world: bool = False,
 ) -> Dict[str, Any]:
+    # Keep in step with ToolHints in src/agent_server.rs: writers of persisted rules/config and
+    # frame restore are destructive; tools returning third-party window text are open-world.
     schema: Dict[str, Any] = {"type": "object", "properties": props}
     if required:
         schema["required"] = required
@@ -981,9 +985,9 @@ def _tool(
         "annotations": {
             "title": title,
             "readOnlyHint": read_only,
-            "destructiveHint": False,
+            "destructiveHint": destructive,
             "idempotentHint": idempotent,
-            "openWorldHint": False,
+            "openWorldHint": open_world,
         },
     }
 
@@ -996,6 +1000,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         {},
         read_only=True,
         idempotent=True,
+        destructive=False,
+        open_world=False,
     ),
     _tool(
         "spacewin_list_windows",
@@ -1012,6 +1018,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=True,
         idempotent=True,
+        destructive=False,
+        open_world=True,
     ),
     _tool(
         "spacewin_layout_tree",
@@ -1020,6 +1028,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         {"monitor": {"type": "string", "description": "Optional monitor name/ID substring filter"}},
         read_only=True,
         idempotent=True,
+        destructive=False,
+        open_world=True,
     ),
     _tool(
         "spacewin_focus_or_swap",
@@ -1036,6 +1046,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=False,
         idempotent=False,
+        destructive=False,
+        open_world=False,
     ),
     _tool(
         "spacewin_window_action",
@@ -1069,6 +1081,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["action"],
         read_only=False,
         idempotent=False,
+        destructive=True,
+        open_world=True,
     ),
     _tool(
         "spacewin_layout_mode",
@@ -1090,6 +1104,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=False,
         idempotent=True,
+        destructive=False,
+        open_world=False,
     ),
     _tool(
         "spacewin_reframe",
@@ -1103,6 +1119,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         read_only=False,
         idempotent=True,
+        destructive=True,
+        open_world=False,
     ),
     _tool(
         "spacewin_pause_resume",
@@ -1112,6 +1130,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["action"],
         read_only=False,
         idempotent=False,
+        destructive=False,
+        open_world=False,
     ),
     _tool(
         "spacewin_rules",
@@ -1132,7 +1152,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
         required=["action"],
         read_only=False,
-        idempotent=True,
+        idempotent=False,
+        destructive=True,
+        open_world=False,
     ),
     _tool(
         "spacewin_config",
@@ -1145,6 +1167,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         required=["action"],
         read_only=False,
         idempotent=True,
+        destructive=True,
+        open_world=False,
     ),
 ]
 
@@ -2618,6 +2642,13 @@ def run_self_test() -> int:
             tools_res = handle_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, disable_proxy=True)
             assert tools_res and len(tools_res["result"]["tools"]) == 10
             assert tools_res["result"]["tools"][0]["annotations"]["readOnlyHint"] is True
+            ann = {t["name"]: t["annotations"] for t in tools_res["result"]["tools"]}
+            for writer in ("spacewin_rules", "spacewin_config", "spacewin_reframe", "spacewin_window_action"):
+                assert ann[writer]["destructiveHint"] is True and ann[writer]["readOnlyHint"] is False, writer
+            assert ann["spacewin_rules"]["idempotentHint"] is False
+            for reader in ("spacewin_list_windows", "spacewin_layout_tree"):
+                assert ann[reader]["openWorldHint"] is True and ann[reader]["readOnlyHint"] is True, reader
+            assert ann["spacewin_status"]["openWorldHint"] is False
 
             res_list = handle_rpc({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, disable_proxy=True)
             assert res_list and len(res_list["result"]["resources"]) == 4

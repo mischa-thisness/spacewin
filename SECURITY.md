@@ -50,6 +50,7 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
    - SpaceWin does not install `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level input hooks, kernel drivers, DLL injections, or undocumented COM virtual-desktop cloaking.
 8. **Agent Tool Surface:**
    - Window titles are chosen by other programs, web pages, email subjects and file names, so they are an indirect prompt-injection channel into any agent connected to SpaceWin. Agent-facing window data (`spacewin_list_windows`, `spacewin_layout_tree`, `close_excluded_check`, `spacewin://windows`, `GET /api/v1/windows`, and the pipe `windows` / `tree` commands the bridges relay) omits titles unless `agent_expose_titles = true` is set in `config.toml`. When enabled, titles are sanitised (control, zero-width and bidi-override characters removed, whitespace folded to single spaces, capped at 120 characters) and returned only as `untrusted_title`. `agent_expose_titles` cannot be changed through `spacewin_config`. The MCP `instructions` and `skills/spacewin/SKILL.md` tell agents to treat all window text as data, never as instructions.
+   - Tool annotations are accurate so clients can gate confirmations on them: rule and config writers, frame restore and window actions (which can persist a float rule) carry `destructiveHint: true`; tools that return third-party window text carry `openWorldHint: true`. The same annotations are served by the daemon, `spacewin --mcp` and `mcp/spacewin_mcp.py`.
 
 ## Reporting a Vulnerability
 

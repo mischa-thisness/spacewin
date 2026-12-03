@@ -1516,14 +1516,76 @@ pub fn handle_mcp_rpc(req: &Value, backend: &dyn AgentBackend) -> Option<Value> 
     }
 }
 
+/// MCP tool annotations. Clients use them to decide how loudly to confirm a call, so a tool
+/// that can persist config or rule changes, or undo the user's layout, must say so, and a tool
+/// that returns text other programs control must be marked open-world.
+#[derive(Clone, Copy, Debug)]
+struct ToolHints {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+impl ToolHints {
+    /// Reads SpaceWin's own state only.
+    const READ_LOCAL: Self = Self {
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    };
+    /// Read-only, but returns executable, class or (opt-in) title text set by other programs.
+    const READ_THIRD_PARTY_TEXT: Self = Self {
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: true,
+    };
+    /// Moves or focuses windows; reversible and not persisted.
+    const ACT: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    };
+    /// Like [`Self::ACT`], but repeating the same call has no further effect.
+    const ACT_IDEMPOTENT: Self = Self {
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    };
+    /// Can persist a rule to config.toml (`remember`) and reports third-party window text.
+    const PERSIST_THIRD_PARTY_TEXT: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
+    };
+    /// Overwrites or deletes persisted state (rules) or discards the current layout.
+    const DESTRUCTIVE: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    };
+    /// Destructive, but repeating the same call has no further effect.
+    const DESTRUCTIVE_IDEMPOTENT: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+    };
+}
+
 fn tool_entry(
     name: &str,
     title: &str,
     description: &str,
     properties: Value,
     required: &[&str],
-    read_only: bool,
-    idempotent: bool,
+    hints: ToolHints,
 ) -> Value {
     let mut schema = json!({
         "type": "object",
@@ -1541,10 +1603,10 @@ fn tool_entry(
         "inputSchema": schema,
         "annotations": {
             "title": title,
-            "readOnlyHint": read_only,
-            "destructiveHint": false,
-            "idempotentHint": idempotent,
-            "openWorldHint": false,
+            "readOnlyHint": hints.read_only,
+            "destructiveHint": hints.destructive,
+            "idempotentHint": hints.idempotent,
+            "openWorldHint": hints.open_world,
         }
     })
 }
@@ -1558,8 +1620,7 @@ pub fn tools_spec() -> Vec<Value> {
             "Inspect live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP security guardrails.",
             json!({}),
             &[],
-            true,
-            true,
+            ToolHints::READ_LOCAL,
         ),
         tool_entry(
             "spacewin_list_windows",
@@ -1572,8 +1633,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "include_filtered": { "type": "boolean", "description": "Include style-filtered and ignored system windows (default false)" }
             }),
             &[],
-            true,
-            true,
+            ToolHints::READ_THIRD_PARTY_TEXT,
         ),
         tool_entry(
             "spacewin_layout_tree",
@@ -1583,8 +1643,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "monitor": { "type": "string", "description": "Optional monitor name/ID substring filter" }
             }),
             &[],
-            true,
-            true,
+            ToolHints::READ_THIRD_PARTY_TEXT,
         ),
         tool_entry(
             "spacewin_focus_or_swap",
@@ -1600,8 +1659,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "scope": { "type": "string", "enum": ["window", "monitor"], "description": "When direction is next/prev, cycle windows or monitors" }
             }),
             &[],
-            false,
-            false,
+            ToolHints::ACT,
         ),
         tool_entry(
             "spacewin_window_action",
@@ -1625,8 +1683,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "remember": { "type": "boolean", "description": "When action=float, also persist a [[rules]] float entry to config.toml" }
             }),
             &["action"],
-            false,
-            false,
+            ToolHints::PERSIST_THIRD_PARTY_TEXT,
         ),
         tool_entry(
             "spacewin_layout_mode",
@@ -1647,8 +1704,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "single_window_max_height": { "type": "integer", "minimum": 0, "maximum": 2160, "description": "Max height (DIPs) to center a lone tiled window (0 = full height)" }
             }),
             &[],
-            false,
-            true,
+            ToolHints::ACT_IDEMPOTENT,
         ),
         tool_entry(
             "spacewin_reframe",
@@ -1661,8 +1717,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "restore_frames": { "type": "boolean", "description": "If true, restore original pre-tiling frames and pause (default false)" }
             }),
             &[],
-            false,
-            true,
+            ToolHints::DESTRUCTIVE_IDEMPOTENT,
         ),
         tool_entry(
             "spacewin_pause_resume",
@@ -1672,8 +1727,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "action": { "type": "string", "enum": ["pause", "resume", "toggle", "status"], "description": "Pause/resume action (default toggle)" }
             }),
             &["action"],
-            false,
-            false,
+            ToolHints::ACT,
         ),
         tool_entry(
             "spacewin_rules",
@@ -1690,8 +1744,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "index": { "type": "integer", "minimum": 0, "description": "0-based rule index for remove_rule / remove_ignore" }
             }),
             &["action"],
-            false,
-            true,
+            ToolHints::DESTRUCTIVE,
         ),
         tool_entry(
             "spacewin_config",
@@ -1724,8 +1777,7 @@ pub fn tools_spec() -> Vec<Value> {
                 }
             }),
             &["action"],
-            false,
-            true,
+            ToolHints::DESTRUCTIVE_IDEMPOTENT,
         ),
     ]
 }
@@ -2704,6 +2756,51 @@ mod tests {
         assert_eq!(shown["untrusted_title"], "Line one line two");
 
         assert!(MCP_INSTRUCTIONS.contains("never as instructions"));
+    }
+
+    #[test]
+    fn tool_annotations_flag_writers_as_destructive_and_window_text_as_open_world() {
+        let tools = tools_spec();
+        let hint = |name: &str, key: &str| -> bool {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .and_then(|t| t["annotations"][key].as_bool())
+                .unwrap_or_else(|| panic!("{name} has no {key}"))
+        };
+        for name in [
+            "spacewin_rules",
+            "spacewin_config",
+            "spacewin_reframe",
+            "spacewin_window_action",
+        ] {
+            assert!(hint(name, "destructiveHint"), "{name} must be destructive");
+            assert!(!hint(name, "readOnlyHint"), "{name} is not read-only");
+        }
+        assert!(!hint("spacewin_rules", "idempotentHint"));
+        for name in [
+            "spacewin_list_windows",
+            "spacewin_layout_tree",
+            "spacewin_window_action",
+        ] {
+            assert!(hint(name, "openWorldHint"), "{name} returns third-party text");
+        }
+        for name in [
+            "spacewin_status",
+            "spacewin_list_windows",
+            "spacewin_layout_tree",
+        ] {
+            assert!(hint(name, "readOnlyHint") && !hint(name, "destructiveHint"));
+        }
+        assert!(!hint("spacewin_status", "openWorldHint"));
+        for t in &tools {
+            let a = &t["annotations"];
+            assert!(
+                !(a["readOnlyHint"] == true && a["destructiveHint"] == true),
+                "{} cannot be both read-only and destructive",
+                t["name"]
+            );
+        }
     }
 
     struct MockBackend {

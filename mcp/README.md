@@ -81,6 +81,8 @@ The `http`, `cursor`, `antigravity`, `codex` and `vscode` variants embed your Be
 
 Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-01-26`, with tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), `structuredContent`, `ping`, and `notifications/initialized`.
 
+`spacewin_rules`, `spacewin_config`, `spacewin_reframe` (`restore_frames`) and `spacewin_window_action` (`remember=true` writes a rule) are annotated `destructiveHint: true`, so MCP clients that honour annotations ask before running them. `spacewin_list_windows`, `spacewin_layout_tree` and `spacewin_window_action` are `openWorldHint: true` because they return executable, class or (opt-in) title text chosen by other programs.
+
 ### 10 Intent-Shaped Tools
 
 | Tool | Read-Only | What It Controls |
