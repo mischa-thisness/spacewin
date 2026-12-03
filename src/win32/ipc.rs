@@ -27,7 +27,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -143,6 +145,79 @@ pub struct IpcRequest {
     /// Process id of the pipe client, for audit log lines (`None` if Windows cannot say).
     pub client_pid: Option<u32>,
     pub reply: Sender<String>,
+    /// The daemon must win this claim before running the command; see [`RequestClaim`].
+    pub claim: RequestClaim,
+}
+
+/// How long a request thread waits for the daemon thread to pick a queued request up before
+/// cancelling it (pipe IPC; the HTTP backend uses its own value).
+pub const IPC_QUEUE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a request thread keeps waiting once the daemon has started running the request.
+pub const DAEMON_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+
+const CLAIM_PENDING: u8 = 0;
+const CLAIM_STARTED: u8 = 1;
+const CLAIM_ABANDONED: u8 = 2;
+
+/// Exactly-once hand-off between a thread waiting for a daemon reply and the daemon thread.
+///
+/// A request stays in the daemon's queue after its requester stops waiting. Without this, a
+/// request that timed out was still executed later, so a client that retried a toggle applied
+/// it twice. Now either the daemon starts the request ([`RequestClaim::start`]) or the requester
+/// cancels it ([`RequestClaim::abandon`]), never both.
+#[derive(Clone, Debug, Default)]
+pub struct RequestClaim(Arc<AtomicU8>);
+
+impl RequestClaim {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Daemon side: true if the request may run, false if its requester already gave up.
+    #[must_use]
+    pub fn start(&self) -> bool {
+        self.0
+            .compare_exchange(CLAIM_PENDING, CLAIM_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Requester side: true if the daemon had not started the request and now never will.
+    #[must_use]
+    pub fn abandon(&self) -> bool {
+        self.0
+            .compare_exchange(CLAIM_PENDING, CLAIM_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// Why no reply arrived in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTimeout {
+    /// The daemon never started the request and will not: nothing was applied.
+    Cancelled,
+    /// The daemon started the request but did not answer within `run_timeout`; it may have
+    /// been applied.
+    Unfinished,
+}
+
+/// Wait for the daemon's reply to a queued request: up to `queue_timeout` for it to be picked
+/// up, then (if it was started) up to `run_timeout` more for it to finish.
+pub fn wait_for_reply<T>(
+    rx: &Receiver<T>,
+    claim: &RequestClaim,
+    queue_timeout: Duration,
+    run_timeout: Duration,
+) -> Result<T, ReplyTimeout> {
+    match rx.recv_timeout(queue_timeout) {
+        Ok(reply) => return Ok(reply),
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+    }
+    if claim.abandon() {
+        return Err(ReplyTimeout::Cancelled);
+    }
+    rx.recv_timeout(run_timeout)
+        .map_err(|_| ReplyTimeout::Unfinished)
 }
 
 /// Audit line for a pipe command that can change state (SEC-19), or `None` for read-only verbs.
@@ -527,19 +602,23 @@ pub fn spawn_ipc_server(notify_hwnd: HWND) -> Receiver<IpcRequest> {
             let name = pipe_name_for(&user_sid, session_id);
             run_pipe_server(&name, &user_sid, session_id, |command, client_pid| {
                 let (reply_tx, reply_rx) = mpsc::channel::<String>();
+                let claim = RequestClaim::new();
                 tx.send(IpcRequest {
                     command,
                     client_pid,
                     reply: reply_tx,
+                    claim: claim.clone(),
                 })
                 .ok()?;
                 unsafe {
                     let _ = PostMessageW(hwnd_raw as HWND, WM_IPC_WAKE, 0, 0);
                 }
                 Some(
-                    reply_rx
-                        .recv_timeout(Duration::from_secs(4))
-                        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"daemon timeout\"}".into()),
+                    match wait_for_reply(&reply_rx, &claim, IPC_QUEUE_TIMEOUT, DAEMON_RUN_TIMEOUT) {
+                        Ok(reply) => reply,
+                        Err(ReplyTimeout::Cancelled) => "{\"ok\":false,\"error\":\"daemon timeout\",\"applied\":false,\"message\":\"the daemon was busy; the command was cancelled and not applied\"}".into(),
+                        Err(ReplyTimeout::Unfinished) => "{\"ok\":false,\"error\":\"daemon timeout\",\"applied\":null,\"message\":\"the daemon started the command but did not finish in time; check status before retrying\"}".into(),
+                    },
                 )
             });
         })
@@ -959,5 +1038,41 @@ mod tests {
         assert!(sddl.contains("D:P(A;;"), "{sddl}");
         assert_eq!(sddl.matches("(A;").count(), 1, "{sddl}");
         assert!(sddl.ends_with(&format!(";;;{sid})")), "{sddl}");
+    }
+
+    #[test]
+    fn timed_out_request_is_cancelled_not_run_later() {
+        let (_tx, rx) = mpsc::channel::<String>();
+        let claim = RequestClaim::new();
+        let daemon_side = claim.clone();
+        let waited = wait_for_reply(&rx, &claim, Duration::from_millis(20), DAEMON_RUN_TIMEOUT);
+        assert_eq!(waited, Err(ReplyTimeout::Cancelled));
+        // The daemon drains its queue later: the request must not run.
+        assert!(!daemon_side.start());
+    }
+
+    #[test]
+    fn started_request_is_waited_for_past_the_queue_timeout() {
+        let (tx, rx) = mpsc::channel::<String>();
+        let claim = RequestClaim::new();
+        let daemon_side = claim.clone();
+        assert!(daemon_side.start());
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            tx.send("done".into()).unwrap();
+        });
+        let waited = wait_for_reply(&rx, &claim, Duration::from_millis(10), Duration::from_secs(5));
+        assert_eq!(waited, Ok("done".to_owned()));
+        assert!(!claim.abandon());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn started_request_that_never_answers_is_reported_unfinished() {
+        let (_tx, rx) = mpsc::channel::<String>();
+        let claim = RequestClaim::new();
+        assert!(claim.clone().start());
+        let waited = wait_for_reply(&rx, &claim, Duration::from_millis(10), Duration::from_millis(20));
+        assert_eq!(waited, Err(ReplyTimeout::Unfinished));
     }
 }

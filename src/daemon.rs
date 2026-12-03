@@ -431,6 +431,13 @@ unsafe fn dispatch_daemon_message(
             WM_IPC_WAKE => {
                 while let Ok(req) = state.ipc_rx.try_recv() {
                     let trimmed = req.command.trim();
+                    if !req.claim.start() {
+                        // The pipe client was already told the command timed out and was not
+                        // applied; running it now would apply a retried toggle twice.
+                        let verb = trimmed.split_whitespace().next().unwrap_or("");
+                        sw_log!("skipped pipe command {verb:.32} queued past its timeout");
+                        continue;
+                    }
                     if trimmed.eq_ignore_ascii_case("hud-test") {
                         let (wa, dpi, mon) = state.engine.active_display_for_hud();
                         state.hud.show(
@@ -496,6 +503,10 @@ unsafe fn dispatch_daemon_message(
             }
             WM_AGENT_WAKE => {
                 while let Ok(req) = state.agent.rx.try_recv() {
+                    if !req.claim.start() {
+                        sw_log!("skipped agent request queued past its timeout");
+                        continue;
+                    }
                     let (ok, payload, reload_hotkeys) = match req.op {
                         AgentDaemonOp::Tool { name, args } => {
                             let (ok, val, reload_hk) =

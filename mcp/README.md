@@ -98,6 +98,8 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06
 | `spacewin_rules` | No | `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml` |
 | `spacewin_config` | No | `get` (secret tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `auto_pause_fullscreen`, etc.), or `reload`. The `agent_*` access settings are refused (`setting_not_agent_writable`): edit `config.toml` by hand |
 
+If the daemon is too busy to pick a request up within 5 s (4 s for `spacewin` CLI commands), the reply is `daemon_timeout` with `"applied": false`: the request was cancelled and is never run later, so retrying is safe. `"applied": null` means the daemon had already started it; check `spacewin_status` before retrying. Prefer explicit actions (`pause`/`resume`, `float`/`unfloat`) over `toggle` when you may retry.
+
 ### 4 Live Resources (`resources/read`)
 
 - `spacewin://status` — Live daemon, monitor, layout, gap, and guardrail telemetry JSON

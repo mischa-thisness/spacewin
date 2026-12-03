@@ -487,7 +487,13 @@ pub enum AgentDaemonOp {
 pub struct AgentDaemonRequest {
     pub op: AgentDaemonOp,
     pub reply: mpsc::Sender<(bool, Value)>,
+    /// The daemon must win this claim before running the op; see [`ipc::RequestClaim`].
+    pub claim: ipc::RequestClaim,
 }
+
+/// How long an HTTP worker waits for the daemon thread to pick a queued request up before
+/// cancelling it.
+const AGENT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait AgentBackend: Send + Sync + 'static {
     fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value);
@@ -710,11 +716,13 @@ struct DaemonAgentBackend {
 impl DaemonAgentBackend {
     fn call_daemon(&self, op: AgentDaemonOp) -> (bool, Value) {
         let (reply_tx, reply_rx) = mpsc::channel();
+        let claim = ipc::RequestClaim::new();
         if self
             .tx
             .send(AgentDaemonRequest {
                 op,
                 reply: reply_tx,
+                claim: claim.clone(),
             })
             .is_err()
         {
@@ -726,9 +734,27 @@ impl DaemonAgentBackend {
         unsafe {
             let _ = PostMessageW(self.notify_hwnd as HWND, WM_AGENT_WAKE, 0, 0);
         }
-        reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| (false, json!({ "ok": false, "error": "daemon_timeout" })))
+        match ipc::wait_for_reply(&reply_rx, &claim, AGENT_QUEUE_TIMEOUT, ipc::DAEMON_RUN_TIMEOUT) {
+            Ok(reply) => reply,
+            Err(ipc::ReplyTimeout::Cancelled) => (
+                false,
+                json!({
+                    "ok": false,
+                    "error": "daemon_timeout",
+                    "applied": false,
+                    "detail": "The daemon was busy and did not pick the request up in time; it was cancelled and nothing was applied. Retrying is safe."
+                }),
+            ),
+            Err(ipc::ReplyTimeout::Unfinished) => (
+                false,
+                json!({
+                    "ok": false,
+                    "error": "daemon_timeout",
+                    "applied": null,
+                    "detail": "The daemon started the request but did not finish in time; it may have been applied. Check spacewin_status before retrying a toggle."
+                }),
+            ),
+        }
     }
 }
 
