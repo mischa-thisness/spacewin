@@ -73,6 +73,14 @@ fn earliest_engine_deadline(
         .min()
 }
 
+/// Whether two rects agree within `tol` pixels on every edge.
+fn rects_match(a: Rect, b: Rect, tol: i32) -> bool {
+    (a.x - b.x).abs() <= tol
+        && (a.y - b.y).abs() <= tol
+        && (a.right() - b.right()).abs() <= tol
+        && (a.bottom() - b.bottom()).abs() <= tol
+}
+
 /// Drop the slot mapping of every window `keep` rejects, keeping both maps in step.
 ///
 /// `hwnd_to_slot` must hold only windows that are tiled right now: a floated, minimised,
@@ -506,6 +514,20 @@ impl Engine {
         mon.tree.contains(slot).then_some(slot)
     }
 
+    /// Is `rect` exactly where SpaceWin last placed this tracked tile? A lone captionless tile
+    /// on a zero-gap, auto-hide-taskbar monitor covers the monitor bounds only because of our
+    /// own placement, and must not be mistaken for a borderless-fullscreen app.
+    fn is_own_tile_placement(&self, hwnd: u32, rect: Rect) -> bool {
+        self.hwnd_to_slot.contains_key(&hwnd)
+            && !self.manual_floats.contains(&hwnd)
+            && self
+                .hwnd_to_monitor
+                .get(&hwnd)
+                .and_then(|id| self.monitors.get(id))
+                .and_then(|m| m.last_placements.get(&hwnd))
+                .is_some_and(|&placed| rects_match(placed, rect, MIN_TOLERANCE))
+    }
+
     /// Stop treating a window as a tile (floated, minimised, skipped or on an ignored monitor).
     fn untrack_tiled(&mut self, hwnd: u32) {
         if let Some(slot) = self.hwnd_to_slot.remove(&hwnd) {
@@ -629,7 +651,9 @@ impl Engine {
                     }
                     // Fast-path fullscreen transition check without enumerating all windows on every Alt+Tab.
                     if !self.paused && self.config.settings.auto_pause_fullscreen {
-                        let fs = is_any_fullscreen_active(&self.displays);
+                        let fs = is_any_fullscreen_active(&self.displays, |h, r| {
+                            self.is_own_tile_placement(h, r)
+                        });
                         if fs && !self.fullscreen_suppressed {
                             sw_log!("fullscreen app/game active; suspending auto-reframe");
                             self.fullscreen_suppressed = true;
@@ -907,7 +931,9 @@ impl Engine {
             self.displays = enumerate_displays();
         }
 
-        if self.config.settings.auto_pause_fullscreen && is_any_fullscreen_active(&self.displays) {
+        if self.config.settings.auto_pause_fullscreen
+            && is_any_fullscreen_active(&self.displays, |h, r| self.is_own_tile_placement(h, r))
+        {
             if !self.fullscreen_suppressed {
                 sw_log!("fullscreen app/game active; suspending auto-reframe");
                 self.fullscreen_suppressed = true;
@@ -1011,7 +1037,10 @@ impl Engine {
 
         let mut state_mutated = false;
         for win in &windows {
-            if win.eligibility != WindowEligibility::Tileable {
+            // A tile that looks fullscreen only because of our own placement stays a tile.
+            let own_fullscreen_tile = win.eligibility == WindowEligibility::Fullscreen
+                && self.is_own_tile_placement(win.hwnd, win.visible_rect);
+            if win.eligibility != WindowEligibility::Tileable && !own_fullscreen_tile {
                 continue;
             }
             if self.manual_floats.contains(&win.hwnd)
@@ -4858,6 +4887,15 @@ pub(crate) fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rects_match_allows_only_the_placement_tolerance() {
+        let placed = Rect::new(0, 0, 2560, 1440);
+        let tol = MIN_TOLERANCE;
+        assert!(rects_match(placed, Rect::new(1, -2, 2560, 1441), tol));
+        assert!(!rects_match(placed, Rect::new(0, 0, 2560, 1400), tol));
+        assert!(!rects_match(placed, Rect::new(-8, 0, 2560, 1440), tol));
+    }
 
     #[test]
     fn prune_slot_maps_drops_windows_that_left_every_tree() {

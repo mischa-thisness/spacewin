@@ -423,8 +423,15 @@ pub fn is_borderless_fullscreen(
 
 /// Returns true when Windows reports legacy D3D exclusive fullscreen OR the foreground window
 /// covers its monitor without a caption bar (DX12 Flip-Model / borderless game / F11 video).
+///
+/// `is_own_placement(hwnd, visible_rect)` lets the engine exclude a tile that only covers the
+/// monitor because SpaceWin placed it there (lone captionless tile, zero gaps, auto-hide
+/// taskbar); otherwise that tile would suspend tiling whenever it has focus.
 #[must_use]
-pub fn is_any_fullscreen_active(displays: &[DisplayInfo]) -> bool {
+pub fn is_any_fullscreen_active(
+    displays: &[DisplayInfo],
+    is_own_placement: impl Fn(u32, Rect) -> bool,
+) -> bool {
     let mut state = 0;
     if unsafe { SHQueryUserNotificationState(&mut state) } == 0
         && state == QUNS_RUNNING_D3D_FULL_SCREEN
@@ -446,6 +453,7 @@ pub fn is_any_fullscreen_active(displays: &[DisplayInfo]) -> bool {
     let visible = get_extended_frame_bounds(fg).unwrap_or(outer);
     display_for_rect(displays, visible)
         .is_some_and(|m| is_borderless_fullscreen(outer, visible, style, m.bounds))
+        && !is_own_placement(u32_from_hwnd(fg), visible)
 }
 
 #[must_use]
