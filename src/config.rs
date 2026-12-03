@@ -6,8 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
@@ -23,21 +24,43 @@ use crate::win32::fs_guard;
 pub const DEFAULT_AGENT_MCP_PORT: u16 = 18439;
 pub const DEFAULT_AGENT_BIND_HOST: &str = "127.0.0.1";
 
-static LAST_SELF_WRITE_MS: AtomicU64 = AtomicU64::new(0);
 /// Makes temp-file names unique within this process (the pid makes them unique across processes).
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+/// Modification time and length of a file, or `None` when it does not exist.
+pub type FileStamp = Option<(SystemTime, u64)>;
+
+/// Stamps of `config.toml` just before and just after this process last wrote it.
+static LAST_SELF_WRITE: Mutex<Option<(FileStamp, FileStamp)>> = Mutex::new(None);
+
+#[must_use]
+pub fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Returns true if SpaceWin itself wrote `config.toml` within the last `window_ms` milliseconds.
+/// True if the change from `previous` to `current` is exactly this process's last write of
+/// `config.toml`: nothing else changed the file before that write, and nothing after it. Used by
+/// the watcher to skip reloading SpaceWin's own saves without swallowing a user's save that
+/// lands close to one (as a time window would).
 #[must_use]
-pub fn was_recently_self_written(window_ms: u64) -> bool {
-    let last = LAST_SELF_WRITE_MS.load(Ordering::Relaxed);
-    last != 0 && now_epoch_ms().saturating_sub(last) <= window_ms
+pub fn is_own_write(previous: FileStamp, current: FileStamp) -> bool {
+    let last = *LAST_SELF_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    own_write_matches(last, previous, current)
+}
+
+fn own_write_matches(
+    last: Option<(FileStamp, FileStamp)>,
+    previous: FileStamp,
+    current: FileStamp,
+) -> bool {
+    last.is_some_and(|(before, after)| after.is_some() && after == current && before == previous)
+}
+
+fn record_self_write(path: &Path, before: FileStamp) {
+    let after = file_stamp(path);
+    *LAST_SELF_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((before, after));
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -603,7 +626,14 @@ fn config_override() -> Option<PathBuf> {
     if fs_guard::active() {
         return None;
     }
-    std::env::var("SPACEWIN_CONFIG").ok().map(PathBuf::from)
+    let raw = std::env::var_os("SPACEWIN_CONFIG").filter(|v| !v.is_empty())?;
+    Some(absolute_path(PathBuf::from(raw)))
+}
+
+/// `path` made absolute against the current directory, so a relative `SPACEWIN_CONFIG` keeps
+/// naming the same file (and has a non-empty parent folder for the config watcher).
+fn absolute_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 /// The user's profile folder: `USERPROFILE`, or the token's profile folder when elevated.
@@ -1303,16 +1333,19 @@ pub fn save_settings(
     write_atomic(path, doc.to_string().as_bytes())
 }
 
+/// Write `config.toml` and remember its stamps before and after, so the config watcher can
+/// tell this write from anyone else's (see `is_own_write`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let before = file_stamp(path);
     if fs_guard::active() {
         // Elevated: a tmp-file rename in a user-writable folder could be redirected by a
         // planted junction, so rewrite the verified file in place instead.
         return fs_guard::write_in_place(path, bytes)
-            .map(|()| LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed))
+            .map(|()| record_self_write(path, before))
             .map_err(|e| format!("failed to save {}: {e}", path.display()));
     }
     replace_file(path, bytes)?;
-    LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed);
+    record_self_write(path, before);
     Ok(())
 }
 
@@ -1821,6 +1854,38 @@ rules = []
         assert!(append_float_rule(&path, "a.exe").expect("append to empty"));
         assert_eq!(load_config(&path).expect("reload").rules.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_skips_only_an_unmixed_own_write() {
+        let t = |s: u64, len: u64| Some((std::time::UNIX_EPOCH + Duration::from_secs(s), len));
+        let own = Some((t(1, 10), t(2, 20)));
+        assert!(own_write_matches(own, t(1, 10), t(2, 20)));
+        // The user saved after SpaceWin's write: reload.
+        assert!(!own_write_matches(own, t(1, 10), t(3, 20)));
+        // The user saved just before SpaceWin's write and the watcher had not seen it: reload.
+        assert!(!own_write_matches(own, t(0, 5), t(2, 20)));
+        assert!(!own_write_matches(None, t(1, 10), t(2, 20)));
+        assert!(!own_write_matches(Some((t(1, 10), None)), t(1, 10), None));
+        // A real write records the stamps the watcher will see.
+        let dir = std::env::temp_dir().join(format!("spacewin-stamp-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let before = file_stamp(&path);
+        assert!(before.is_none());
+        write_atomic(&path, b"version = 1
+").expect("write");
+        assert!(file_stamp(&path).is_some_and(|(_, len)| len == 12));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_config_override_is_made_absolute() {
+        let p = absolute_path(PathBuf::from("config.toml"));
+        assert!(p.is_absolute());
+        assert!(p.parent().is_some_and(|d| !d.as_os_str().is_empty()));
+        assert!(p.ends_with("config.toml"));
     }
 
     #[test]
