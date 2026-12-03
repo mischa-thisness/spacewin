@@ -61,6 +61,15 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_WORKERS: usize = 32;
 const MAX_SSE_CLIENTS: usize = 8;
+/// Whole-request budget for the request line, headers and body. The socket read timeout only
+/// bounds each read, so without it a client dripping one byte every few seconds could hold a
+/// worker for minutes.
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
+/// Most connections one non-loopback peer may hold at once, so a single remote host cannot
+/// take every worker. Loopback peers all share 127.0.0.1 / ::1 and are not split up.
+const MAX_CONNECTIONS_PER_REMOTE_PEER: usize = 8;
+/// Most requests in one JSON-RPC batch; each item may cost a round trip to the daemon thread.
+pub const MAX_JSONRPC_BATCH: usize = 16;
 
 /// Longest window title, in characters, handed to an agent when `agent_expose_titles = true`.
 pub const UNTRUSTED_TITLE_MAX_CHARS: usize = 120;
@@ -826,6 +835,7 @@ pub fn spawn_http_server<B: AgentBackend>(
     let active_workers = Arc::new(AtomicUsize::new(0));
     let active_sse = Arc::new(AtomicUsize::new(0));
     let auth_throttle = Arc::new(AuthThrottle::default());
+    let remote_peers = Arc::new(PeerConnections::default());
 
     thread::Builder::new()
         .name("spacewin-mcp-http".into())
@@ -847,6 +857,25 @@ pub fn spawn_http_server<B: AgentBackend>(
                             );
                             continue;
                         }
+                        let peer_slot = if peer_addr.ip().is_loopback() {
+                            None
+                        } else if let Some(slot) = PeerSlot::acquire(&remote_peers, peer_addr.ip())
+                        {
+                            Some(slot)
+                        } else {
+                            active_workers.fetch_sub(1, Ordering::AcqRel);
+                            let mut s = stream;
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+                            let _ = write_http_response(
+                                &mut s,
+                                503,
+                                "application/json",
+                                br#"{"ok":false,"error":"too_many_connections"}"#,
+                                &[],
+                            );
+                            continue;
+                        };
                         let b = Arc::clone(&backend);
                         let sid = Arc::clone(&session_id);
                         let shut = Arc::clone(&shutdown);
@@ -857,6 +886,7 @@ pub fn spawn_http_server<B: AgentBackend>(
                             .name("spacewin-mcp-conn".into())
                             .spawn(move || {
                                 let _guard = AtomicCounterGuard(workers);
+                                let _peer_slot = peer_slot;
                                 handle_tcp_connection(
                                     stream,
                                     peer_addr,
@@ -1001,6 +1031,45 @@ fn bind_exclusive_addr(addr: SocketAddr) -> std::io::Result<TcpListener> {
     }
 }
 
+/// Open connections per non-loopback peer address.
+#[derive(Default)]
+struct PeerConnections(Mutex<HashMap<IpAddr, usize>>);
+
+/// One counted connection of a remote peer; released on drop.
+struct PeerSlot {
+    peers: Arc<PeerConnections>,
+    ip: IpAddr,
+}
+
+impl PeerSlot {
+    /// Count a connection from `ip`, or `None` when it already holds
+    /// [`MAX_CONNECTIONS_PER_REMOTE_PEER`].
+    fn acquire(peers: &Arc<PeerConnections>, ip: IpAddr) -> Option<Self> {
+        let mut map = peers.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = map.entry(ip).or_insert(0);
+        if *open >= MAX_CONNECTIONS_PER_REMOTE_PEER {
+            return None;
+        }
+        *open += 1;
+        Some(Self {
+            peers: Arc::clone(peers),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut map = self.peers.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(open) = map.get_mut(&self.ip) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 struct AtomicCounterGuard(Arc<AtomicUsize>);
 impl Drop for AtomicCounterGuard {
     fn drop(&mut self) {
@@ -1032,14 +1101,43 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
+/// Shorten the socket read timeout to what is left of `deadline`, or fail once it has passed.
+fn arm_read_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), (u16, &'static str)> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err((408, "request not received in time"));
+    }
+    let per_read = left.min(Duration::from_secs(5));
+    stream
+        .set_read_timeout(Some(per_read))
+        .map_err(|_| (400, "failed to read request"))
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, &'static str)> {
+    read_http_request_within(stream, Instant::now() + REQUEST_READ_DEADLINE)
+}
+
+fn read_http_request_within(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<ParsedHttpRequest, (u16, &'static str)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end;
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|_| (400, "failed to read request"))?;
+        arm_read_deadline(stream, deadline)?;
+        let n = stream.read(&mut chunk).map_err(|e| {
+            if Instant::now() >= deadline {
+                (408, "request not received in time")
+            } else if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                (408, "request read timed out")
+            } else {
+                (400, "failed to read request")
+            }
+        })?;
         if n == 0 {
             return Err((400, "empty request"));
         }
@@ -1094,9 +1192,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, (u16, 
     while body.len() < content_len {
         let remaining = content_len - body.len();
         let to_read = remaining.min(chunk.len());
-        let n = stream
-            .read(&mut chunk[..to_read])
-            .map_err(|_| (400, "incomplete request body"))?;
+        arm_read_deadline(stream, deadline)?;
+        let n = stream.read(&mut chunk[..to_read]).map_err(|_| {
+            if Instant::now() >= deadline {
+                (408, "request not received in time")
+            } else {
+                (400, "incomplete request body")
+            }
+        })?;
         if n == 0 {
             break;
         }
@@ -1380,6 +1483,18 @@ fn handle_tcp_connection(
                     }
                 };
                 if let Some(batch) = parsed.as_array() {
+                    if batch.len() > MAX_JSONRPC_BATCH {
+                        let err = jsonrpc_error(
+                            Value::Null,
+                            -32600,
+                            &format!(
+                                "Invalid Request: a batch may hold at most {MAX_JSONRPC_BATCH} requests (got {})",
+                                batch.len()
+                            ),
+                        );
+                        let _ = write_json_response(&mut stream, 400, &err, &extra);
+                        return;
+                    }
                     let mut replies = Vec::new();
                     for item in batch {
                         if let Some(resp) = handle_mcp_rpc(item, backend) {
@@ -1691,6 +1806,7 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -3413,6 +3529,91 @@ mod tests {
         }
         let body_str = String::from_utf8_lossy(&resp[head_end + 4..]).into_owned();
         (status, hdrs, body_str)
+    }
+
+    #[test]
+    fn oversized_jsonrpc_batches_are_refused_whole() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let addr = spawn_http_server("127.0.0.1:0", Arc::clone(&backend), Arc::clone(&shutdown))
+            .expect("spawn server");
+        let batch = |n: usize| {
+            Value::Array(
+                (0..n)
+                    .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+                    .collect(),
+            )
+            .to_string()
+        };
+        let headers = [("Content-Type", "application/json")];
+
+        let (status, _, body) = raw_http(addr, "POST", "/mcp", &headers, &batch(MAX_JSONRPC_BATCH));
+        assert_eq!(status, 200);
+        let replies: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(replies.as_array().map(Vec::len), Some(MAX_JSONRPC_BATCH));
+
+        let (status, _, body) = raw_http(
+            addr,
+            "POST",
+            "/mcp",
+            &headers,
+            &batch(MAX_JSONRPC_BATCH + 1),
+        );
+        assert_eq!(status, 400);
+        let err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err["error"]["code"], -32600);
+        assert!(err.get("result").is_none());
+        stop_http_server(&shutdown, addr);
+    }
+
+    #[test]
+    fn slow_dripping_request_hits_the_whole_request_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dripper = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            // Each byte arrives well inside the per-read timeout; the request never completes.
+            for b in b"GET /api/v1/status HTTP/1.1\r\nHost: x\r\n"
+                .iter()
+                .cycle()
+                .take(40)
+            {
+                if s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (mut server_side, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let got = read_http_request_within(
+            &mut server_side,
+            Instant::now() + Duration::from_millis(400),
+        );
+        assert!(matches!(got, Err((408, _))), "{:?}", got.err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(server_side);
+        let _ = dripper.join();
+    }
+
+    #[test]
+    fn remote_peers_are_capped_and_slots_are_released() {
+        let peers = Arc::new(PeerConnections::default());
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let other: IpAddr = "192.0.2.8".parse().unwrap();
+        let held: Vec<_> = (0..MAX_CONNECTIONS_PER_REMOTE_PEER)
+            .map(|_| PeerSlot::acquire(&peers, ip).expect("under the cap"))
+            .collect();
+        assert!(PeerSlot::acquire(&peers, ip).is_none());
+        // Another peer is unaffected.
+        assert!(PeerSlot::acquire(&peers, other).is_some());
+        drop(held);
+        assert!(PeerSlot::acquire(&peers, ip).is_some());
+        assert!(peers.0.lock().unwrap().is_empty());
     }
 
     #[test]

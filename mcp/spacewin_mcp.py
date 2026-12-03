@@ -2525,6 +2525,20 @@ def _extract_bearer(header_val: Optional[str]) -> Optional[str]:
     return None
 
 
+# Limits that keep one client from tying up the --http server (same values as agent_server.rs).
+HTTP_MAX_HANDLER_THREADS = 32
+# Per socket operation; HTTP_REQUEST_DEADLINE_S bounds the request line, headers and body together.
+HTTP_SOCKET_TIMEOUT_S = 5.0
+HTTP_REQUEST_DEADLINE_S = 10.0
+MAX_JSONRPC_BATCH = 16
+_SERVER_BUSY_BODY = b'{"ok":false,"error":"server_busy"}'
+_SERVER_BUSY_RESPONSE = (
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+    + f"Content-Length: {len(_SERVER_BUSY_BODY)}\r\nConnection: close\r\n\r\n".encode("ascii")
+    + _SERVER_BUSY_BODY
+)
+
+
 class _ExclusiveHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that nobody else can bind alongside on Windows.
 
@@ -2535,10 +2549,47 @@ class _ExclusiveHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = os.name != "nt"
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # At most HTTP_MAX_HANDLER_THREADS connections are served at once (one thread each);
+        # further connections get 503 instead of another thread.
+        self._slots = threading.BoundedSemaphore(HTTP_MAX_HANDLER_THREADS)
+        super().__init__(*args, **kwargs)
+
     def server_bind(self) -> None:
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        slots = self._slots
+        if not slots.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(_SERVER_BUSY_RESPONSE)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            t = threading.Thread(target=self._process_with_slot, args=(slots, request, client_address))
+            t.daemon = self.daemon_threads
+            t.start()
+        except BaseException:
+            slots.release()
+            raise
+
+    def _process_with_slot(self, slots: Any, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            slots.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A client that went away, or was cut off at the request deadline, is not worth a
+        # traceback on stderr.
+        if isinstance(sys.exc_info()[1], OSError):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_http_server(
@@ -2552,9 +2603,32 @@ def make_http_server(
 
     class SpaceWinHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Socket timeout for each read and write (BaseHTTPRequestHandler applies it in setup()).
+        timeout = HTTP_SOCKET_TIMEOUT_S
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def setup(self) -> None:
+            super().setup()
+            # The socket timeout only bounds each read; this bounds the whole request (line,
+            # headers, body), so a client dripping bytes cannot keep a handler thread.
+            self._request_timer = threading.Timer(HTTP_REQUEST_DEADLINE_S, self._request_deadline_passed)
+            self._request_timer.daemon = True
+            self._request_timer.start()
+
+        def _request_deadline_passed(self) -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def _request_received(self) -> None:
+            self._request_timer.cancel()
+
+        def finish(self) -> None:
+            self._request_timer.cancel()
+            super().finish()
 
         def _send_bytes(
             self,
@@ -2696,9 +2770,19 @@ def make_http_server(
             if cl > 1024 * 1024:
                 self._send_json(413, {"ok": False, "error": "payload_too_large"})
                 return None
-            return self.rfile.read(cl) if cl > 0 else b""
+            try:
+                body = self.rfile.read(cl) if cl > 0 else b""
+            except OSError:
+                body = b""
+            if len(body) < cl:
+                # Timed out or cut off by the request deadline: nobody is left to answer.
+                self.close_connection = True
+                return None
+            self._request_received()
+            return body
 
         def do_GET(self) -> None:  # noqa: N802
+            self._request_received()
             parsed = urllib.parse.urlsplit(self.path)
             route = parsed.path.strip("/")
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2767,6 +2851,7 @@ def make_http_server(
             self._send_json(404, {"ok": False, "error": "not_found", "path": parsed.path})
 
         def do_DELETE(self) -> None:  # noqa: N802
+            self._request_received()
             route = urllib.parse.urlsplit(self.path).path.strip("/")
             ok, _ = self._check_security(route)
             if not ok:
@@ -2808,6 +2893,20 @@ def make_http_server(
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}, extra)
                     return
                 if isinstance(parsed, list):
+                    if len(parsed) > MAX_JSONRPC_BATCH:
+                        self._send_json(
+                            400,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Invalid Request: a batch may hold at most {MAX_JSONRPC_BATCH} requests (got {len(parsed)})",
+                                },
+                            },
+                            extra,
+                        )
+                        return
                     replies = [r for item in parsed if (r := handle_rpc(item, disable_proxy=disable_proxy)) is not None]
                     if not replies:
                         self._send_bytes(202, "", b"", extra)
@@ -3478,6 +3577,49 @@ def run_self_test() -> int:
                 )
                 assert st == 200 and "mcp-session-id" in hdrs and json.loads(body)["result"]["structuredContent"]["ok"] is True
 
+                # JSON-RPC batches are capped; an oversized batch is refused whole.
+                def _pings(n: int) -> bytes:
+                    return json.dumps([{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(n)]).encode("utf-8")
+
+                json_auth = {**auth, "Content-Type": "application/json"}
+                st, _, body = _http_call(port, "POST", "/mcp", headers=json_auth, body=_pings(MAX_JSONRPC_BATCH))
+                assert st == 200 and len(json.loads(body)) == MAX_JSONRPC_BATCH, (st, body)
+                st, _, body = _http_call(port, "POST", "/mcp", headers=json_auth, body=_pings(MAX_JSONRPC_BATCH + 1))
+                assert st == 400 and json.loads(body)["error"]["code"] == -32600, (st, body)
+
+                # A request that never completes is cut off at the whole-request deadline, well
+                # before the per-read socket timeout would end it.
+                saved_deadline = HTTP_REQUEST_DEADLINE_S
+                globals()["HTTP_REQUEST_DEADLINE_S"] = 0.5
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=HTTP_SOCKET_TIMEOUT_S + 2) as slow:
+                        slow.sendall(b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                        started = time.monotonic()
+                        try:
+                            leftover = slow.recv(1024)
+                        except ConnectionError:
+                            leftover = b""
+                        assert leftover == b"" and time.monotonic() - started < 2.5, (leftover, time.monotonic() - started)
+                finally:
+                    globals()["HTTP_REQUEST_DEADLINE_S"] = saved_deadline
+
+                # Connections beyond the handler-thread cap get 503 instead of a new thread.
+                full_slots = threading.BoundedSemaphore(1)
+                saved_slots = server._slots
+                server._slots = full_slots
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as holder:
+                        holder.sendall(b"GET /api/v1/status HTTP/1.1\r\n")
+                        time.sleep(0.2)  # let the server take the only slot for `holder`
+                        st, _, body = _http_call(port, "GET", "/api/v1/status", headers=auth)
+                        assert st == 503 and "server_busy" in body, (st, body)
+                finally:
+                    # Wait until `holder`'s handler has given its slot back before swapping again.
+                    assert full_slots.acquire(timeout=HTTP_SOCKET_TIMEOUT_S + HTTP_REQUEST_DEADLINE_S)
+                    full_slots.release()
+                    server._slots = saved_slots
+                assert _http_call(port, "GET", "/api/v1/status", headers=auth)[0] == 200
+
                 # Default install (no agent_remote_token): loopback still needs the per-user token.
                 seed_local = load_config(tmp_cfg)
                 seed_local["settings"]["agent_remote_token"] = ""
@@ -3566,7 +3708,7 @@ def run_self_test() -> int:
                 assert execute_standalone_tool("spacewin_status", {}, disable_proxy=True)[1]["error"] == "agent_mcp_disabled"
                 assert not raw_config_disables_agents("# agent_mcp_enabled = false\nagent_mcp_enabled = true\n")
                 tmp_cfg.write_text(good_text, encoding="utf-8")
-                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503")
+                print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503 + batch, request-deadline and thread limits")
             finally:
                 server.shutdown()
                 server.server_close()
