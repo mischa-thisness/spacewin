@@ -4911,8 +4911,12 @@ mod tests {
     fn agents_may_only_target_tileable_or_rule_floated_windows() {
         assert!(agent_actionable_eligibility(&WindowEligibility::Tileable));
         assert!(agent_actionable_eligibility(&WindowEligibility::RuleFloat));
-        assert!(!agent_actionable_eligibility(&WindowEligibility::RuleIgnore));
-        assert!(!agent_actionable_eligibility(&WindowEligibility::Fullscreen));
+        assert!(!agent_actionable_eligibility(
+            &WindowEligibility::RuleIgnore
+        ));
+        assert!(!agent_actionable_eligibility(
+            &WindowEligibility::Fullscreen
+        ));
         assert!(!agent_actionable_eligibility(
             &WindowEligibility::StyleFiltered {
                 reason: "owned-popup".into()

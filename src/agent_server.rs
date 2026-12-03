@@ -2782,7 +2782,10 @@ mod tests {
             "spacewin_layout_tree",
             "spacewin_window_action",
         ] {
-            assert!(hint(name, "openWorldHint"), "{name} returns third-party text");
+            assert!(
+                hint(name, "openWorldHint"),
+                "{name} returns third-party text"
+            );
         }
         for name in [
             "spacewin_status",
