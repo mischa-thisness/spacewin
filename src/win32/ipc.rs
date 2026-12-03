@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree,
-    TRUE, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree, TRUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -273,7 +273,9 @@ impl PipeInstance {
             }
             let wait_ms = deadline.map_or(INFINITE, |d| {
                 let left = d.saturating_duration_since(Instant::now()).as_millis();
-                u32::try_from(left).unwrap_or(INFINITE - 1).min(INFINITE - 1)
+                u32::try_from(left)
+                    .unwrap_or(INFINITE - 1)
+                    .min(INFINITE - 1)
             });
             if unsafe { WaitForSingleObject(self.event, wait_ms) } != WAIT_OBJECT_0 {
                 let mut n = 0u32;
@@ -789,7 +791,10 @@ mod tests {
             })
             .collect();
         for (i, c) in clients.into_iter().enumerate() {
-            let reply = c.join().expect("client thread").expect("busy pipe must be waited for");
+            let reply = c
+                .join()
+                .expect("client thread")
+                .expect("busy pipe must be waited for");
             assert_eq!(reply, format!("{{\"ok\":true,\"echo\":\"c{i}\"}}"));
         }
         let _ = send_command_to(&name, &sid, "stop");
@@ -808,7 +813,11 @@ mod tests {
         let started = Instant::now();
         let reply = send_command_to(&name, &sid, "status").expect("served after the timeout");
         assert_eq!(reply, r#"{"ok":true,"echo":"status"}"#);
-        assert!(started.elapsed() < CLIENT_BUSY_WAIT, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < CLIENT_BUSY_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
         drop(silent);
 
         let _ = send_command_to(&name, &sid, "stop");
@@ -907,7 +916,10 @@ mod tests {
         let (sid, _) = me();
         let name = test_pipe_name("sd");
         let pipe = PipeInstance::create(&name, &sid).expect("create");
-        assert_eq!(identity::handle_owner_sid(pipe.handle).as_deref(), Some(sid.as_str()));
+        assert_eq!(
+            identity::handle_owner_sid(pipe.handle).as_deref(),
+            Some(sid.as_str())
+        );
 
         let sddl = unsafe {
             let mut buf = [0u64; 64];
