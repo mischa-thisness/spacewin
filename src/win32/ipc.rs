@@ -15,6 +15,12 @@
 //!   in the same session.
 //! - Clients connect at `SECURITY_IDENTIFICATION` (the server cannot act as them) and check
 //!   that the pipe is owned by their own user before sending anything.
+//!
+//! Because there is one instance, clients take turns: while it serves somebody else a client
+//! gets `ERROR_PIPE_BUSY` and waits for it with `WaitNamedPipeW` (up to [`CLIENT_BUSY_WAIT`])
+//! instead of reporting the daemon as not running. The server uses overlapped I/O with
+//! deadlines, so a client that connects and stays silent, or never reads its reply, holds the
+//! instance for at most [`SERVER_READ_TIMEOUT`] or [`SERVER_REPLY_TIMEOUT`].
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -23,11 +29,12 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LocalFree,
+    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree,
+    TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -36,15 +43,18 @@ use windows_sys::Win32::Security::{
     PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, FlushFileBuffers,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA,
     PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    PIPE_WAIT, WaitNamedPipeW,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentThread, INFINITE, OpenThreadToken, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::sw_log;
@@ -63,6 +73,14 @@ pub const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 const PIPE_BUFFER_BYTES: u32 = 8192;
 const CREATE_RETRY_MIN: Duration = Duration::from_millis(250);
 const CREATE_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Longest a client may take, after connecting, to send its command line. Real clients write
+/// it immediately; a silent one is dropped so it cannot hold the single instance.
+pub const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest the server waits to hand a reply over and for the client to close its end.
+pub const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest a client waits for the busy instance. It covers a slow command (the server waits
+/// up to 4 s for the daemon thread) plus a misbehaving client ahead of it in the queue.
+pub const CLIENT_BUSY_WAIT: Duration = Duration::from_secs(8);
 
 /// Pipe name for a given user SID and session id.
 #[must_use]
@@ -158,8 +176,23 @@ fn client_process_id(pipe: HANDLE) -> Option<u32> {
 }
 
 /// The one server instance of a pipe. Reused for every client: disconnecting keeps the
-/// instance (and so the name) alive.
-struct PipeInstance(HANDLE);
+/// instance (and so the name) alive. Opened for overlapped I/O so every wait has a deadline.
+struct PipeInstance {
+    handle: HANDLE,
+    /// Manual-reset event for the instance's overlapped operations (one at a time).
+    event: HANDLE,
+}
+
+/// Result of one overlapped operation on a [`PipeInstance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoOutcome {
+    /// Completed; bytes transferred.
+    Done(u32),
+    /// Failed with this Win32 error.
+    Failed(u32),
+    /// The deadline passed; the operation was cancelled.
+    TimedOut,
+}
 
 impl PipeInstance {
     /// Create the first and only instance of `name`. Fails when the security descriptor
@@ -195,7 +228,7 @@ impl PipeInstance {
         let handle = unsafe {
             CreateNamedPipeW(
                 name_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_BUFFER_BYTES,
@@ -211,20 +244,128 @@ impl PipeInstance {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err(format!("cannot create {name}: {create_err}"));
         }
-        Ok(Self(handle))
+        let event = unsafe { CreateEventW(std::ptr::null(), TRUE, FALSE, std::ptr::null()) };
+        if event.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(format!("cannot create the pipe I/O event: {err}"));
+        }
+        Ok(Self { handle, event })
+    }
+
+    /// Run one overlapped operation, started by `start`, and wait for it until `deadline`
+    /// (`None`: no limit). On timeout the operation is cancelled and reaped before returning,
+    /// so the kernel no longer refers to the `OVERLAPPED` or the caller's buffer.
+    fn overlapped(
+        &self,
+        deadline: Option<Instant>,
+        start: impl FnOnce(*mut OVERLAPPED) -> BOOL,
+    ) -> IoOutcome {
+        // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.event;
+        if start(&mut ov) == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return IoOutcome::Failed(err);
+            }
+            let wait_ms = deadline.map_or(INFINITE, |d| {
+                let left = d.saturating_duration_since(Instant::now()).as_millis();
+                u32::try_from(left).unwrap_or(INFINITE - 1).min(INFINITE - 1)
+            });
+            if unsafe { WaitForSingleObject(self.event, wait_ms) } != WAIT_OBJECT_0 {
+                let mut n = 0u32;
+                let done = unsafe {
+                    CancelIoEx(self.handle, &ov);
+                    // Waits for the cancellation, or for a completion that raced it.
+                    GetOverlappedResult(self.handle, &ov, &mut n, TRUE) != 0
+                };
+                return if done {
+                    IoOutcome::Done(n)
+                } else {
+                    IoOutcome::TimedOut
+                };
+            }
+        }
+        let mut n = 0u32;
+        if unsafe { GetOverlappedResult(self.handle, &ov, &mut n, FALSE) } != 0 {
+            IoOutcome::Done(n)
+        } else {
+            IoOutcome::Failed(unsafe { GetLastError() })
+        }
     }
 
     /// Block until a client is connected to the instance.
     fn wait_for_client(&self) -> bool {
-        let connected = unsafe { ConnectNamedPipe(self.0, std::ptr::null_mut()) };
-        // ERROR_PIPE_CONNECTED: the client connected before ConnectNamedPipe ran.
-        connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+        matches!(
+            self.overlapped(None, |ov| unsafe { ConnectNamedPipe(self.handle, ov) }),
+            // ERROR_PIPE_CONNECTED: the client connected before ConnectNamedPipe ran.
+            IoOutcome::Done(_) | IoOutcome::Failed(ERROR_PIPE_CONNECTED)
+        )
+    }
+
+    /// Read one command line from the connected client. `None` when the client did not send
+    /// a complete line by `deadline`; at end of input or on a read error, what arrived so far.
+    fn read_line(&self, deadline: Instant) -> Option<String> {
+        let mut buf = [0u8; 4096];
+        let mut acc = Vec::new();
+        loop {
+            let len = buf.len() as u32;
+            let ptr = buf.as_mut_ptr();
+            match self.overlapped(Some(deadline), |ov| unsafe {
+                ReadFile(self.handle, ptr, len, std::ptr::null_mut(), ov)
+            }) {
+                IoOutcome::Done(0) | IoOutcome::Failed(_) => break,
+                IoOutcome::Done(n) => {
+                    acc.extend_from_slice(&buf[..n as usize]);
+                    if acc.contains(&b'\n') || acc.len() >= 65_536 {
+                        break;
+                    }
+                }
+                IoOutcome::TimedOut => return None,
+            }
+        }
+        Some(String::from_utf8_lossy(&acc).trim().to_owned())
+    }
+
+    /// Write all of `data` to the client by `deadline`; `false` if it could not.
+    fn write_all(&self, mut data: &[u8], deadline: Instant) -> bool {
+        while !data.is_empty() {
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            match self.overlapped(Some(deadline), |ov| unsafe {
+                WriteFile(self.handle, data.as_ptr(), len, std::ptr::null_mut(), ov)
+            }) {
+                IoOutcome::Done(n) if n > 0 => data = &data[(n as usize).min(data.len())..],
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Wait until the client has closed its end, at most until `deadline`.
+    /// `DisconnectNamedPipe` discards a reply the client has not read yet; unlike
+    /// `FlushFileBuffers`, this wait cannot be stretched forever by a client that never reads.
+    fn wait_for_close(&self, deadline: Instant) {
+        let mut scratch = [0u8; 256];
+        loop {
+            let ptr = scratch.as_mut_ptr();
+            let len = scratch.len() as u32;
+            match self.overlapped(Some(deadline), |ov| unsafe {
+                ReadFile(self.handle, ptr, len, std::ptr::null_mut(), ov)
+            }) {
+                // Extra bytes after the command line are ignored.
+                IoOutcome::Done(n) if n > 0 => {}
+                _ => return,
+            }
+        }
     }
 
     /// Drop the current client (if any) and make the instance ready for the next one.
     fn disconnect(&self) {
         unsafe {
-            let _ = DisconnectNamedPipe(self.0);
+            let _ = DisconnectNamedPipe(self.handle);
         }
     }
 }
@@ -232,8 +373,9 @@ impl PipeInstance {
 impl Drop for PipeInstance {
     fn drop(&mut self) {
         unsafe {
-            let _ = DisconnectNamedPipe(self.0);
-            let _ = CloseHandle(self.0);
+            let _ = DisconnectNamedPipe(self.handle);
+            let _ = CloseHandle(self.handle);
+            let _ = CloseHandle(self.event);
         }
     }
 }
@@ -328,12 +470,16 @@ fn run_pipe_server(
             thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let cmd = read_pipe_line(pipe.0);
+        let Some(cmd) = pipe.read_line(Instant::now() + SERVER_READ_TIMEOUT) else {
+            // Connected but sent no complete line in time: drop it so the next client gets in.
+            pipe.disconnect();
+            continue;
+        };
         let mut response = if cmd.is_empty() {
             "{\"ok\":false,\"error\":\"empty command\"}".to_owned()
         } else {
-            match authorize_client(pipe.0, user_sid, session_id) {
-                Ok(()) => match handle(cmd, client_process_id(pipe.0)) {
+            match authorize_client(pipe.handle, user_sid, session_id) {
+                Ok(()) => match handle(cmd, client_process_id(pipe.handle)) {
                     Some(resp) => resp,
                     None => break,
                 },
@@ -351,9 +497,9 @@ fn run_pipe_server(
         if !response.ends_with('\n') {
             response.push('\n');
         }
-        write_pipe_all(pipe.0, response.as_bytes());
-        unsafe {
-            let _ = FlushFileBuffers(pipe.0);
+        let deadline = Instant::now() + SERVER_REPLY_TIMEOUT;
+        if pipe.write_all(response.as_bytes(), deadline) {
+            pipe.wait_for_close(deadline);
         }
         pipe.disconnect();
     }
@@ -400,47 +546,40 @@ pub fn spawn_ipc_server(notify_hwnd: HWND) -> Receiver<IpcRequest> {
     rx
 }
 
-fn read_pipe_line(pipe: HANDLE) -> String {
-    let mut buf = [0u8; 4096];
-    let mut acc = Vec::new();
+/// Open the client end of `name`. While the server's single instance is busy with another
+/// client (`ERROR_PIPE_BUSY`), wait for it with `WaitNamedPipeW` for up to
+/// [`CLIENT_BUSY_WAIT`]. A missing pipe is reported at once: the daemon keeps its instance
+/// for its whole lifetime, so the name only disappears when no daemon is running.
+fn open_waiting(name: &str) -> Result<File, String> {
+    let deadline = Instant::now() + CLIENT_BUSY_WAIT;
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     loop {
-        let mut read: u32 = 0;
-        let ok = unsafe {
-            ReadFile(
-                pipe,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || read == 0 {
-            break;
+        match OpenOptions::new()
+            .access_mode(PIPE_CLIENT_ACCESS)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "SpaceWin daemon busy ({name}): no free pipe instance within {}s",
+                        CLIENT_BUSY_WAIT.as_secs()
+                    ));
+                }
+                // 0 would mean "the server's default wait"; u32::MAX would mean forever.
+                let ms = u32::try_from(left.as_millis())
+                    .unwrap_or(u32::MAX - 1)
+                    .clamp(1, u32::MAX - 1);
+                if unsafe { WaitNamedPipeW(name_w.as_ptr(), ms) } == 0 {
+                    // Timed out (checked above on the next round) or the pipe went away (the
+                    // next open says so). Pause briefly so this can never spin.
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(e) => return Err(format!("SpaceWin daemon not running ({name}): {e}")),
         }
-        acc.extend_from_slice(&buf[..read as usize]);
-        if acc.contains(&b'\n') || acc.len() >= 65_536 {
-            break;
-        }
-    }
-    String::from_utf8_lossy(&acc).trim().to_owned()
-}
-
-fn write_pipe_all(pipe: HANDLE, mut data: &[u8]) {
-    while !data.is_empty() {
-        let mut written: u32 = 0;
-        let ok = unsafe {
-            WriteFile(
-                pipe,
-                data.as_ptr(),
-                data.len() as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || written == 0 {
-            break;
-        }
-        data = &data[written as usize..];
     }
 }
 
@@ -450,11 +589,7 @@ fn write_pipe_all(pipe: HANDLE, mut data: &[u8]) {
 /// the owner check stops a pipe created by another account under our name from receiving
 /// commands or feeding back forged replies.
 fn open_verified(name: &str, expected_owner_sid: &str) -> Result<File, String> {
-    let file = OpenOptions::new()
-        .access_mode(PIPE_CLIENT_ACCESS)
-        .security_qos_flags(SECURITY_IDENTIFICATION)
-        .open(name)
-        .map_err(|e| format!("SpaceWin daemon not running ({name}): {e}"))?;
+    let file = open_waiting(name)?;
     match identity::handle_owner_sid(file.as_raw_handle()) {
         Some(owner) if identity::same_sid(&owner, expected_owner_sid) => Ok(file),
         Some(owner) => Err(format!(
@@ -630,6 +765,57 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_clients_wait_for_the_busy_instance() {
+        let (sid, session) = me();
+        let name = test_pipe_name("busy");
+        let (n, s) = (name.clone(), sid.clone());
+        let server = thread::spawn(move || {
+            let mut served = 0u32;
+            run_pipe_server(&n, &s, session, |cmd, _| {
+                // Hold the single instance so the other clients find it busy.
+                thread::sleep(Duration::from_millis(30));
+                served += 1;
+                (cmd != "stop").then(|| format!("{{\"ok\":true,\"echo\":\"{cmd}\"}}"))
+            });
+            served
+        });
+        wait_until_served(&name, &sid);
+
+        // No retry loop here: every client must get through on its first call.
+        let clients: Vec<_> = (0..6)
+            .map(|i| {
+                let (n, s) = (name.clone(), sid.clone());
+                thread::spawn(move || send_command_to(&n, &s, &format!("c{i}")))
+            })
+            .collect();
+        for (i, c) in clients.into_iter().enumerate() {
+            let reply = c.join().expect("client thread").expect("busy pipe must be waited for");
+            assert_eq!(reply, format!("{{\"ok\":true,\"echo\":\"c{i}\"}}"));
+        }
+        let _ = send_command_to(&name, &sid, "stop");
+        assert_eq!(server.join().expect("server thread"), 7);
+    }
+
+    #[test]
+    fn silent_client_cannot_hold_the_pipe() {
+        let (sid, session) = me();
+        let name = test_pipe_name("silent");
+        let server = spawn_echo_server(&name, &sid, session);
+        wait_until_served(&name, &sid);
+
+        // Connects and never writes: the server drops it after SERVER_READ_TIMEOUT.
+        let silent = open_verified(&name, &sid).expect("silent client connects");
+        let started = Instant::now();
+        let reply = send_command_to(&name, &sid, "status").expect("served after the timeout");
+        assert_eq!(reply, r#"{"ok":true,"echo":"status"}"#);
+        assert!(started.elapsed() < CLIENT_BUSY_WAIT, "{:?}", started.elapsed());
+        drop(silent);
+
+        let _ = send_command_to(&name, &sid, "stop");
+        assert_eq!(server.join().expect("server thread"), ["status", "stop"]);
+    }
+
+    #[test]
     fn client_from_another_session_or_user_is_rejected() {
         let (sid, session) = me();
 
@@ -642,7 +828,9 @@ mod tests {
             let mut handled = 0;
             while handled < 2 {
                 assert!(pipe.wait_for_client());
-                let cmd = read_pipe_line(pipe.0);
+                let cmd = pipe
+                    .read_line(Instant::now() + SERVER_READ_TIMEOUT)
+                    .unwrap_or_default();
                 if cmd.is_empty() {
                     // The readiness probe connects and leaves without a command.
                     pipe.disconnect();
@@ -650,8 +838,8 @@ mod tests {
                 }
                 handled += 1;
                 let verdict = match cmd.as_str() {
-                    "wrong-session" => authorize_client(pipe.0, &s, session + 1),
-                    _ => authorize_client(pipe.0, "S-1-5-18", session),
+                    "wrong-session" => authorize_client(pipe.handle, &s, session + 1),
+                    _ => authorize_client(pipe.handle, "S-1-5-18", session),
                 };
                 let reply = match verdict {
                     Ok(()) => {
@@ -661,9 +849,9 @@ mod tests {
                     Err(ClientRejection::Denied(_)) => "denied\n",
                     Err(ClientRejection::RevertFailed) => "revert-failed\n",
                 };
-                write_pipe_all(pipe.0, reply.as_bytes());
-                unsafe {
-                    let _ = FlushFileBuffers(pipe.0);
+                let deadline = Instant::now() + SERVER_REPLY_TIMEOUT;
+                if pipe.write_all(reply.as_bytes(), deadline) {
+                    pipe.wait_for_close(deadline);
                 }
                 pipe.disconnect();
             }
@@ -719,7 +907,7 @@ mod tests {
         let (sid, _) = me();
         let name = test_pipe_name("sd");
         let pipe = PipeInstance::create(&name, &sid).expect("create");
-        assert_eq!(identity::handle_owner_sid(pipe.0).as_deref(), Some(sid.as_str()));
+        assert_eq!(identity::handle_owner_sid(pipe.handle).as_deref(), Some(sid.as_str()));
 
         let sddl = unsafe {
             let mut buf = [0u64; 64];
@@ -727,7 +915,7 @@ mod tests {
             let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
             assert_ne!(
                 GetKernelObjectSecurity(
-                    pipe.0,
+                    pipe.handle,
                     info,
                     buf.as_mut_ptr().cast(),
                     size_of_val(&buf) as u32,

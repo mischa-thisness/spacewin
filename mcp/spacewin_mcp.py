@@ -57,6 +57,8 @@ PIPE_NAME_PREFIX = r"\\.\pipe\SpaceWin_v1"
 # FILE_GENERIC_READ | FILE_WRITE_DATA: what the daemon's pipe DACL grants its own user. It
 # excludes FILE_CREATE_PIPE_INSTANCE (0x4), which GENERIC_WRITE would request.
 PIPE_CLIENT_ACCESS = 0x00120089 | 0x0002
+# How long a pipe client waits for the daemon's single, busy pipe instance (ipc::CLIENT_BUSY_WAIT).
+PIPE_BUSY_WAIT_S = 8.0
 TOKEN_FILE_NAME = "agent-token"
 SUPPORTED_PROTOCOLS = (
     "2024-11-05",
@@ -1157,10 +1159,24 @@ def _open_verified_pipe(name: str, expected_owner_sid: str) -> Optional[int]:
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
 
-    # OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
-    handle = kernel32.CreateFileW(name, PIPE_CLIENT_ACCESS, 0, None, 3, 0x00100000 | 0x00010000, None)
-    if handle is None or handle == ctypes.c_void_p(-1).value:
-        return None
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+
+    # The daemon serves one client at a time. While its pipe instance is busy (ERROR_PIPE_BUSY)
+    # wait for it instead of treating the daemon as absent; a missing pipe fails at once.
+    deadline = time.monotonic() + PIPE_BUSY_WAIT_S
+    while True:
+        # OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+        handle = kernel32.CreateFileW(name, PIPE_CLIENT_ACCESS, 0, None, 3, 0x00100000 | 0x00010000, None)
+        if handle is not None and handle != ctypes.c_void_p(-1).value:
+            break
+        if ctypes.get_last_error() != 231:  # ERROR_PIPE_BUSY
+            return None
+        left_ms = int((deadline - time.monotonic()) * 1000)
+        if left_ms <= 0:
+            return None
+        if not kernel32.WaitNamedPipeW(name, max(1, left_ms)):
+            time.sleep(0.01)
     owner_ok = False
     try:
         owner = ctypes.c_void_p()
@@ -2993,13 +3009,14 @@ def _self_test_named_pipe() -> None:
     def serve() -> None:
         buf = ctypes.create_string_buffer(4096)
         n = wintypes.DWORD(0)
-        while not seen:
+        while len(seen) < 3:
             if not kernel32.ConnectNamedPipe(server, None) and ctypes.get_last_error() != 535:  # ERROR_PIPE_CONNECTED
                 kernel32.DisconnectNamedPipe(server)
                 time.sleep(0.01)
                 continue
             if kernel32.ReadFile(server, buf, len(buf), ctypes.byref(n), None) and n.value:
                 seen.append(buf.raw[: n.value].decode("utf-8").strip())
+                time.sleep(0.05)  # hold the single instance so concurrent clients find it busy
                 reply = (json.dumps({"ok": True, "echo": seen[-1]}) + "\n").encode("utf-8")
                 kernel32.WriteFile(server, reply, len(reply), ctypes.byref(n), None)
                 kernel32.FlushFileBuffers(server)
@@ -3029,8 +3046,22 @@ def _self_test_named_pipe() -> None:
                 break
             time.sleep(0.01)
         assert reply and json.loads(reply) == {"ok": True, "echo": "status"}, reply
+        # Two overlapping clients: the second finds the one instance busy and must wait for it
+        # (WaitNamedPipeW) instead of giving up, with no retry loop of its own.
+        replies: Dict[str, Optional[str]] = {}
+
+        def client(cmd: str) -> None:
+            replies[cmd] = _pipe_roundtrip(name, sid, cmd)
+
+        workers = [threading.Thread(target=client, args=(c,)) for c in ("a", "b")]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=10)
+        for c in ("a", "b"):
+            assert replies.get(c) and json.loads(replies[c] or "") == {"ok": True, "echo": c}, replies
         t.join(timeout=2)
-        assert seen == ["status"], seen
+        assert seen[0] == "status" and sorted(seen[1:]) == ["a", "b"], seen
     finally:
         if not t.is_alive():
             kernel32.CloseHandle(server)
@@ -3349,7 +3380,7 @@ def run_self_test() -> int:
 
             if os.name == "nt":
                 _self_test_named_pipe()
-                print("[PASS] Named Pipe client (per-user name, restricted access mask, owner check, identification-level QoS)")
+                print("[PASS] Named Pipe client (per-user name, restricted access mask, owner check, identification-level QoS, busy-instance wait)")
             else:
                 assert pipe_name() is None
 
