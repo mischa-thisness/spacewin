@@ -295,8 +295,8 @@ fn render_hud_capsule(
         let icon_zone = (38.0 * scale).round() as i32;
         let pad_right = (18.0 * scale).round() as i32;
 
-        let max_w = ((460.0 * scale).round() as i32).min(work_area.width - 32);
-        let w = (icon_zone + title_w + sep_w + sub_w + pad_right).clamp((160.0 * scale).round() as i32, max_w.max(160));
+        let natural_w = icon_zone + title_w + sep_w + sub_w + pad_right;
+        let w = hud_width_px(natural_w, scale, work_area.width);
         let h = (40.0 * scale).round() as i32;
 
         let mut bmi: BITMAPINFO = zeroed();
@@ -534,4 +534,32 @@ fn premul(rgb: (u8, u8, u8), a: u8) -> u32 {
     let g = (u32::from(rgb.1) * af + 127) / 255;
     let b = (u32::from(rgb.2) * af + 127) / 255;
     (af << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Clamps the HUD's natural width to `[160 DIP, min(460 DIP, work area - 32 px)]`. The upper
+/// bound never drops below 160 px, and the lower bound is capped at the upper one, so a work
+/// area narrower than 160 DIP (e.g. under 352 px at 200 %) cannot make `clamp` panic.
+fn hud_width_px(natural: i32, scale: f32, work_width: i32) -> i32 {
+    let hi = ((460.0 * scale).round() as i32)
+        .min(work_width - 32)
+        .max(160);
+    let lo = ((160.0 * scale).round() as i32).min(hi);
+    natural.clamp(lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hud_width_px;
+
+    #[test]
+    fn width_clamp_never_panics_on_narrow_high_dpi_work_areas() {
+        // 200 %: min 320 px, but a 300 px work area allows only max(268, 160) = 268.
+        assert_eq!(hud_width_px(1000, 2.0, 300), 268);
+        assert_eq!(hud_width_px(10, 2.0, 300), 268);
+        assert_eq!(hud_width_px(10, 1.5, 100), 160);
+        // Normal case keeps the DPI-scaled bounds.
+        assert_eq!(hud_width_px(10, 1.0, 1920), 160);
+        assert_eq!(hud_width_px(300, 1.0, 1920), 300);
+        assert_eq!(hud_width_px(5000, 2.0, 3840), 920);
+    }
 }
