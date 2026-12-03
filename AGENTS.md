@@ -14,6 +14,7 @@ Read [README.md](README.md) and [mcp/README.md](mcp/README.md) for user-facing u
   - Embedded Rust server (`src/agent_server.rs`): pure `std::net::TcpListener`, zero new crates, wired via `WM_AGENT_WAKE` into the daemon thread. Exposes 10 tools, 4 resources, 3 prompts, OpenAPI 3.1 (`/openapi.json`), Agent Manifest (`/.well-known/agent.json`), REST v1 (`/api/v1/*`), and live SSE (`/api/v1/events`).
   - Universal Python 3.9+ stdlib MCP server (`mcp/spacewin_mcp.py`): stdio + `--http` + `--print-config` + isolated `--self-test` with HTTP proxy, Named Pipe bridge, and offline `config.toml` fallback.
   - Portable skill (`skills/spacewin/SKILL.md`) and machine index (`llms.txt`).
+  - Window titles are untrusted third-party text: agent-facing window JSON omits them unless `agent_expose_titles = true`, and then only as sanitised `untrusted_title` (`agent_server::sanitize_untrusted_title`, mirrored in Python). Keep all three tool-surface copies (engine, Rust standalone, Python) in step.
 
 ## Runtime State & Config Paths (Never Commit Personal State)
 - **Config:** `%USERPROFILE%\.config\spacewin\config.toml` (override via `SPACEWIN_CONFIG`; path overrides are ignored by an elevated process, and all profile file I/O goes through `src/win32/fs_guard.rs`, which refuses links and avoids rename/delete while elevated)

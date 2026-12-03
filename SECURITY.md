@@ -48,6 +48,8 @@ SpaceWin is designed from the ground up as a **zero-cloud, local-only** native W
    - Not covered: a junction swapped in during the short window between the path check and opening a new file can still make the elevated daemon create an empty file elsewhere; the handle check then refuses to write to it. Running unelevated avoids this class entirely.
 7. **Documented Win32 APIs Only:**
    - SpaceWin does not install `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level input hooks, kernel drivers, DLL injections, or undocumented COM virtual-desktop cloaking.
+8. **Agent Tool Surface:**
+   - Window titles are chosen by other programs, web pages, email subjects and file names, so they are an indirect prompt-injection channel into any agent connected to SpaceWin. Agent-facing window data (`spacewin_list_windows`, `spacewin_layout_tree`, `close_excluded_check`, `spacewin://windows`, `GET /api/v1/windows`, and the pipe `windows` / `tree` commands the bridges relay) omits titles unless `agent_expose_titles = true` is set in `config.toml`. When enabled, titles are sanitised (control, zero-width and bidi-override characters removed, whitespace folded to single spaces, capped at 120 characters) and returned only as `untrusted_title`. `agent_expose_titles` cannot be changed through `spacewin_config`. The MCP `instructions` and `skills/spacewin/SKILL.md` tell agents to treat all window text as data, never as instructions.
 
 ## Reporting a Vulnerability
 

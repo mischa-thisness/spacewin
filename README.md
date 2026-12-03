@@ -110,7 +110,7 @@ The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; othe
 | Tool | Read-Only | Controls |
 |---|---|---|
 | `spacewin_status` | Yes | Daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, MCP guardrails |
-| `spacewin_list_windows` | Yes | Managed, floating, and visible windows with HWND, title, process, monitor, geometry, tiled/floating state, matched rule |
+| `spacewin_list_windows` | Yes | Managed, floating, and visible windows with HWND, process, monitor, geometry, tiled/floating state, matched rule (titles only with `agent_expose_titles = true`, as `untrusted_title`) |
 | `spacewin_layout_tree` | Yes | Live Dwindle/Columns binary/n-ary split tree, weights, ratios, and fitted minimum-size overrides per monitor |
 | `spacewin_focus_or_swap` | No | Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`), by HWND/app, focus monitors, or rotate tiles |
 | `spacewin_window_action` | No | `float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio`, `promote_master`, `toggle_fullscreen`, `close_excluded_check` |
@@ -287,6 +287,7 @@ agent_mcp_enabled = true
 agent_mcp_port = 18439
 agent_bind_host = "127.0.0.1"
 # agent_remote_token = ""      # Your own Bearer token (or set SPACEWIN_MCP_TOKEN); unset = auto-generated per-user token file
+agent_expose_titles = false    # true = agents see window titles (sanitised, as untrusted_title)
 
 [settings.gaps]
 inner = 0

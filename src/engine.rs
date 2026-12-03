@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::agent_server::insert_agent_title;
 use crate::config::{self, Config};
 use crate::core::drag::{
     DragMonitorView, DragTileView, DropTarget, PointerBounds, preview_rect_for_target,
@@ -2849,6 +2850,7 @@ impl Engine {
                 "token_required": true,
                 "remote_token_configured": !self.config.settings.effective_remote_token().is_empty(),
                 "origin_csrf_protected": true,
+                "titles_exposed": self.config.settings.agent_expose_titles,
             },
             "config_path": config::config_path(),
             "session_path": config::session_path(),
@@ -2877,6 +2879,7 @@ impl Engine {
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "all".to_owned());
 
+        let expose_titles = self.config.settings.agent_expose_titles;
         let mut items = Vec::new();
         for w in &live {
             let slot_id = self.hwnd_to_slot.get(&w.hwnd).map(|s| s.0);
@@ -2938,13 +2941,12 @@ impl Engine {
             let rule_match =
                 self.config
                     .rule_for(&w.exe, &w.class, &w.title, w.aumid.as_deref());
-            items.push(serde_json::json!({
+            let mut item = serde_json::json!({
                 "hwnd": w.hwnd,
                 "hwnd_hex": format!("{:#010x}", w.hwnd),
                 "pid": w.pid,
                 "exe": w.exe,
                 "class": w.class,
-                "title": w.title,
                 "aumid": w.aumid,
                 "monitor_id": mon_id,
                 "monitor_name": mon_name,
@@ -2964,7 +2966,9 @@ impl Engine {
                 "is_resizable": w.is_resizable,
                 "eligibility": w.eligibility,
                 "matched_rule": rule_match,
-            }));
+            });
+            insert_agent_title(&mut item, &w.title, expose_titles);
+            items.push(item);
         }
 
         serde_json::json!({
@@ -2979,6 +2983,7 @@ impl Engine {
         let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
         let by_hwnd: HashMap<u32, &WindowInfo> = live.iter().map(|w| (w.hwnd, w)).collect();
         let focused_hwnd = self.target_hwnd();
+        let expose_titles = self.config.settings.agent_expose_titles;
         let mon_q = monitor_filter.map(|s| s.trim().to_ascii_lowercase());
 
         let mut trees = Vec::new();
@@ -3009,14 +3014,15 @@ impl Engine {
             let resolver = |slot: SlotId| -> serde_json::Value {
                 if let Some(&hwnd) = self.slot_to_hwnd.get(&slot) {
                     if let Some(w) = by_hwnd.get(&hwnd) {
-                        serde_json::json!({
+                        let mut leaf = serde_json::json!({
                             "hwnd": hwnd,
                             "hwnd_hex": format!("{:#010x}", hwnd),
                             "exe": w.exe,
-                            "title": w.title,
                             "focused": focused_hwnd == Some(hwnd),
                             "rect": w.visible_rect,
-                        })
+                        });
+                        insert_agent_title(&mut leaf, &w.title, expose_titles);
+                        leaf
                     } else {
                         serde_json::json!({
                             "hwnd": hwnd,
@@ -3806,29 +3812,30 @@ impl Engine {
                     || is_manual_float
                     || is_uipi_skipped
                     || w.eligibility != WindowEligibility::Tileable;
-                (
-                    true,
-                    serde_json::json!({
-                        "ok": true,
-                        "action": "close_excluded_check",
-                        "non_destructive": true,
-                        "hwnd": w.hwnd,
-                        "hwnd_hex": format!("{:#010x}", w.hwnd),
-                        "exe": w.exe,
-                        "class": w.class,
-                        "title": w.title,
-                        "aumid": w.aumid,
-                        "eligibility": w.eligibility,
-                        "is_tiled": is_tiled,
-                        "is_manual_float": is_manual_float,
-                        "is_uipi_skipped": is_uipi_skipped,
-                        "excluded_from_tiling": excluded,
-                        "matched_user_rule": user_rule,
-                        "matched_builtin_rule": builtin_rule,
-                        "monitor_id": w.monitor_id,
-                    }),
-                    false,
-                )
+                let mut report = serde_json::json!({
+                    "ok": true,
+                    "action": "close_excluded_check",
+                    "non_destructive": true,
+                    "hwnd": w.hwnd,
+                    "hwnd_hex": format!("{:#010x}", w.hwnd),
+                    "exe": w.exe,
+                    "class": w.class,
+                    "aumid": w.aumid,
+                    "eligibility": w.eligibility,
+                    "is_tiled": is_tiled,
+                    "is_manual_float": is_manual_float,
+                    "is_uipi_skipped": is_uipi_skipped,
+                    "excluded_from_tiling": excluded,
+                    "matched_user_rule": user_rule,
+                    "matched_builtin_rule": builtin_rule,
+                    "monitor_id": w.monitor_id,
+                });
+                insert_agent_title(
+                    &mut report,
+                    &w.title,
+                    self.config.settings.agent_expose_titles,
+                );
+                (true, report, false)
             }
             other => (
                 false,

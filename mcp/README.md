@@ -86,7 +86,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06
 | Tool | Read-Only | What It Controls |
 |---|---|---|
 | `spacewin_status` | Yes | Live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP security guardrails |
-| `spacewin_list_windows` | Yes | All managed, floating, and visible windows with HWND, hex HWND, executable, title, monitor, geometry, tiled/floating state, focus state, and matched rule |
+| `spacewin_list_windows` | Yes | All managed, floating, and visible windows with HWND, hex HWND, executable, class, monitor, geometry, tiled/floating state, focus state, and matched rule; titles only with `agent_expose_titles = true`, as sanitised `untrusted_title` |
 | `spacewin_layout_tree` | Yes | Live Dwindle/Columns binary/n-ary split tree, weights, split ratios, fitted minimum-size overrides, and per-leaf window bindings per monitor |
 | `spacewin_focus_or_swap` | No | Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`), focus/swap by HWND or app name, focus monitors, or rotate tiles |
 | `spacewin_window_action` | No | `float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio` (ratio/DIPs/step), `promote_master`, `toggle_fullscreen`, or non-destructive `close_excluded_check` |
@@ -150,11 +150,13 @@ curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 | `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port |
 | `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` is set |
 | `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Your own constant-time `Authorization: Bearer <token>` secret. When empty, the per-user token file is used instead; a Bearer token is required either way, loopback included |
+| `agent_expose_titles` | `false` | Include window titles in window listings, sanitised (control and invisible characters removed, whitespace folded, max 120 characters) under `untrusted_title`. Config file only; `spacewin_config` cannot change it |
 | `SPACEWIN_MCP_TOKEN_FILE` | `%USERPROFILE%\.local\state\spacewin\agent-token` | Location of the auto-generated per-user token (random 256-bit, user-only ACL, created on first run) |
 
 - **Browser CSRF / DNS-Rebinding Protection:** The `Host` header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP literal, or the configured `agent_bind_host` (otherwise `403 host_not_allowed`). Any request carrying a browser `Origin:` or `Sec-Fetch-Site:` header is rejected with `403 browser_origin_forbidden` / `browser_request_forbidden`, and every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Authenticated Loopback:** Every route except loopback `GET /.well-known/agent.json` and `GET /openapi.json` answers `401 unauthorized` without the right Bearer token, so other accounts, services and Low-integrity sandboxed processes on the same machine cannot read window titles or drive tools. The daemon, `spacewin.exe --mcp`, and `spacewin_mcp.py` (stdio proxy and `--http` server) all share the same token source.
 - **Token Goes Only to Your Own Daemon:** Before a stdio server sends the token to a loopback port, it checks that the process listening there runs as your Windows user. If another account holds the port (for example a second user's SpaceWin on a shared machine), nothing is sent, a warning is printed to stderr once, and the server falls back to your per-user Named Pipe (`\\.\pipe\SpaceWin_v1-<user SID>-<session id>`) or the offline `config.toml` path. Give each user their own `agent_mcp_port` in that case.
+- **Window Titles Are Untrusted:** Any web page, email subject or file name can choose a window title, so titles are a prompt-injection channel. They are left out of `spacewin_list_windows`, `spacewin_layout_tree`, `close_excluded_check` and `spacewin://windows` unless `agent_expose_titles = true`, and are then returned only as sanitised `untrusted_title`. The MCP `instructions` tell clients to treat all window text as data. Targeting by `title_contains` still works either way.
 - **Automatic Secret Redaction:** `spacewin://config`, `GET /api/v1/config`, and `spacewin_config(action="get")` automatically mask `agent_remote_token` as `"***REDACTED***"`.
 
 ---

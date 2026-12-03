@@ -213,6 +213,10 @@ pub struct SettingsConfig {
     /// Bearer token for MCP / REST authentication (override via SPACEWIN_MCP_TOKEN). When empty,
     /// a per-user token file generated on first run is used instead (see `agent_token`).
     pub agent_remote_token: String,
+    /// Include window titles (sanitised, as `untrusted_title`) in MCP / REST / pipe window
+    /// listings (default false). Titles are chosen by other programs and web pages, so they are
+    /// hidden from agents unless the user opts in here. Not settable through `spacewin_config`.
+    pub agent_expose_titles: bool,
 }
 
 impl Default for SettingsConfig {
@@ -236,6 +240,7 @@ impl Default for SettingsConfig {
             agent_mcp_port: DEFAULT_AGENT_MCP_PORT,
             agent_bind_host: DEFAULT_AGENT_BIND_HOST.to_owned(),
             agent_remote_token: String::new(),
+            agent_expose_titles: false,
         }
     }
 }
@@ -1001,6 +1006,9 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     if !settings.agent_remote_token.is_empty() || st.contains_key("agent_remote_token") {
         st["agent_remote_token"] = value(settings.agent_remote_token.as_str());
     }
+    if settings.agent_expose_titles || st.contains_key("agent_expose_titles") {
+        st["agent_expose_titles"] = value(settings.agent_expose_titles);
+    }
 
     let mut ign = toml_edit::Array::new();
     for m in &settings.ignore_monitors {
@@ -1124,6 +1132,9 @@ agent_bind_host = "127.0.0.1"
 # prints a client config that carries it. Set a strong secret here (or SPACEWIN_MCP_TOKEN) to choose your
 # own token; that is also required before agent_bind_host may be non-loopback:
 # agent_remote_token = ""
+# Window titles come from other programs and web pages, so agents do not see them by default.
+# Set true to include them (sanitised, max 120 chars) as `untrusted_title` in window listings:
+agent_expose_titles = false
 
 [settings.gaps]
 # All values are in logical DIPs and scale cleanly per monitor DPI.
