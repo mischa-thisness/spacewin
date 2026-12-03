@@ -2,9 +2,13 @@
 //!
 //! Adapted from `anomalyco/spaceman` (`src/navigation.rs`, MIT License, © 2026 Kit Langton).
 
+use std::collections::HashMap;
+
 use super::{Direction, Rect, SlotId};
 
 const EDGE_TOLERANCE: i64 = 8;
+/// Maximum seam gap (including inner gaps) still treated as directly bordering for `recent_focus`.
+const BORDER_NEIGHBOR_GAP: i64 = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NavTile {
@@ -24,11 +28,25 @@ pub fn target(
     focused_hwnd: u32,
     direction: Direction,
 ) -> Option<&NavTile> {
+    target_with_recency(tiles, focused_hwnd, direction, None)
+}
+
+/// Find the best tile in `direction` from `focused_hwnd`, optionally preferring the most
+/// recently focused bordering tile (matching Spaceman's `recent_focus`).
+/// Higher rank values in `recent_ranks` indicate more recently focused tiles.
+#[must_use]
+pub fn target_with_recency<'a>(
+    tiles: &'a [NavTile],
+    focused_hwnd: u32,
+    direction: Direction,
+    recent_ranks: Option<&HashMap<u32, usize>>,
+) -> Option<&'a NavTile> {
     let current = tiles.iter().find(|t| t.hwnd == focused_hwnd)?;
-    let local = tiles
+    let local: Vec<&NavTile> = tiles
         .iter()
-        .filter(|t| t.monitor_id == current.monitor_id && t.hwnd != focused_hwnd);
-    if let Some(hit) = pick_neighbor(local, current.frame, direction) {
+        .filter(|t| t.monitor_id == current.monitor_id && t.hwnd != focused_hwnd)
+        .collect();
+    if let Some(hit) = pick_neighbor_with_recency(local.into_iter(), current.frame, direction, recent_ranks) {
         return Some(hit);
     }
 
@@ -49,7 +67,7 @@ pub fn target(
     let on_target_mon = other_monitors
         .into_iter()
         .filter(|t| t.monitor_id == best_mon_id);
-    pick_neighbor(on_target_mon, current.frame, direction).or_else(|| {
+    pick_neighbor_with_recency(on_target_mon, current.frame, direction, recent_ranks).or_else(|| {
         tiles
             .iter()
             .filter(|t| t.monitor_id == best_mon_id)
@@ -76,16 +94,48 @@ pub fn adjacent_monitor<'a>(
         .map(|(_, id)| id)
 }
 
-fn pick_neighbor<'a>(
+fn pick_neighbor_with_recency<'a>(
     candidates: impl Iterator<Item = &'a NavTile>,
     origin: Rect,
     direction: Direction,
+    recent_ranks: Option<&HashMap<u32, usize>>,
 ) -> Option<&'a NavTile> {
-    candidates
+    let scored: Vec<((u8, i64, i64), &'a NavTile)> = candidates
         .filter_map(|tile| {
             let score = rect_direction_score(origin, tile.frame, direction)?;
             Some((score, tile))
         })
+        .collect();
+
+    if let Some(ranks) = recent_ranks {
+        // Find the closest bordering gap (band_miss == 0). Any candidate on that shared seam
+        // (within EDGE_TOLERANCE of the closest gap, capped at BORDER_NEIGHBOR_GAP) competes
+        // by recency first — never reaching past a nearer tile.
+        if let Some(min_gap) = scored
+            .iter()
+            .filter(|((band_miss, gap, _), _)| *band_miss == 0 && *gap <= BORDER_NEIGHBOR_GAP)
+            .map(|((_, gap, _), _)| *gap)
+            .min()
+        {
+            let best_recent = scored
+                .iter()
+                .filter(|((band_miss, gap, _), _)| {
+                    *band_miss == 0 && *gap <= min_gap + EDGE_TOLERANCE
+                })
+                .filter_map(|(score, tile)| {
+                    let rank = *ranks.get(&tile.hwnd)?;
+                    Some((std::cmp::Reverse(rank), *score, *tile))
+                })
+                .min_by_key(|(rev_rank, score, _)| (*rev_rank, *score))
+                .map(|(_, _, tile)| tile);
+            if best_recent.is_some() {
+                return best_recent;
+            }
+        }
+    }
+
+    scored
+        .into_iter()
         .min_by_key(|(score, _)| *score)
         .map(|(_, tile)| tile)
 }
@@ -180,5 +230,44 @@ mod tests {
         assert_eq!(target(&tiles, 30, Direction::Left).map(|t| t.hwnd), Some(20));
         assert_eq!(target(&tiles, 20, Direction::Left).map(|t| t.hwnd), Some(10));
         assert_eq!(target(&tiles, 10, Direction::Right).map(|t| t.hwnd), Some(20));
+    }
+
+    #[test]
+    fn recent_focus_prefers_most_recent_bordering_tile_only() {
+        let primary = Rect::new(0, 0, 2000, 1000);
+        // Layout: 1 | (2 / 3)
+        let tiles = vec![
+            NavTile {
+                monitor_id: "p".into(),
+                slot: SlotId(1),
+                hwnd: 1,
+                frame: Rect::new(0, 0, 1000, 1000),
+                monitor_bounds: primary,
+            },
+            NavTile {
+                monitor_id: "p".into(),
+                slot: SlotId(2),
+                hwnd: 2,
+                frame: Rect::new(1008, 0, 992, 496),
+                monitor_bounds: primary,
+            },
+            NavTile {
+                monitor_id: "p".into(),
+                slot: SlotId(3),
+                hwnd: 3,
+                frame: Rect::new(1008, 504, 992, 496),
+                monitor_bounds: primary,
+            },
+        ];
+        // Without recency, center distance picks tile 2 (tie broken by first).
+        assert_eq!(target(&tiles, 1, Direction::Right).map(|t| t.hwnd), Some(2));
+        // With tile 3 more recently focused than tile 2, jumping right returns to tile 3!
+        let mut ranks = HashMap::new();
+        ranks.insert(2, 1);
+        ranks.insert(3, 5);
+        assert_eq!(
+            target_with_recency(&tiles, 1, Direction::Right, Some(&ranks)).map(|t| t.hwnd),
+            Some(3)
+        );
     }
 }

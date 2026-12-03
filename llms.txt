@@ -1,4 +1,4 @@
-# SpaceWin (v0.3.0)
+# SpaceWin (v0.4.0)
 
 > Lean native Windows 11 automatic window reframer written in Rust, powered by Spaceman's MIT Dwindle/Columns split-tree core, with a native embedded Streamable HTTP MCP, local REST API v1, OpenAPI 3.1, and real-time SSE server.
 
@@ -15,8 +15,8 @@
 - `spacewin_status` (read-only): Live daemon status, active monitors, layout mode per display, paused state, managed window count, gaps/padding, and MCP guardrails
 - `spacewin_list_windows` (read-only): All managed, floating, and visible windows with HWND, title, executable, monitor, geometry, tiled/floating state, and matched rule
 - `spacewin_layout_tree` (read-only): Live Dwindle/Columns binary/n-ary split tree, weights, ratios, and fitted minimum-size overrides per monitor
-- `spacewin_focus_or_swap`: Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`), focus/swap by HWND or app name, focus monitors, or rotate tiles
-- `spacewin_window_action`: `float`, `unfloat`, `toggle_float`, `move_to_monitor`, `resize_ratio`, `promote_master`, `toggle_fullscreen`, or non-destructive `close_excluded_check`
+- `spacewin_focus_or_swap`: Focus or swap windows directionally (`left`/`right`/`up`/`down`/`next`/`prev`/`back_and_forth`), focus/swap by HWND or app name, focus monitors, or rotate tiles
+- `spacewin_window_action`: `float`, `unfloat`, `toggle_float`, `pin`, `unpin`, `toggle_pin`, `scratchpad_toggle`, `scratchpad_mark`, `move_to_monitor`, `resize_ratio`, `promote_master`, `toggle_fullscreen`, or non-destructive `close_excluded_check`
 - `spacewin_layout_mode`: Switch `dwindle`/`columns`/`toggle` globally or per monitor, `flip_axis`, `equalize` splits, adjust inner/outer/edge gaps and `single_window_max_width`
 - `spacewin_reframe`: Force immediate exact re-tile on `all`, `active`, or a specific `monitor` (or restore pre-tiling window frames)
 - `spacewin_pause_resume`: `pause`, `resume`, `toggle`, or query automatic window reframing state

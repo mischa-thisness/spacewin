@@ -53,6 +53,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             run_inspect(as_json)
         }
         "check-conflicts" => run_check_conflicts(),
+        "render-icons" => {
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let out = spacewin::win32::tray::export_preview_contact_sheet(&dir)?;
+            println!("{}", out.display());
+            Ok(())
+        }
         "config" => run_config_cmd(&args[1..]),
         "--mcp" | "mcp" => agent_server::run_stdio_mcp(),
         "--mcp-config" | "mcp-config" => {
@@ -62,9 +71,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" | "windows" | "displays" | "tree" | "pause" | "resume" | "toggle-pause"
-        | "retile" | "restore" | "layout" | "focus" | "move" | "resize" | "balance" | "promote"
-        | "rotate" | "focus-monitor" | "float" | "float-remember" | "fullscreen" | "flip-axis"
-        | "reload" | "ui" | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test" | "quit" => {
+        | "retile" | "restore" | "layout" | "focus" | "focus-last" | "back-and-forth"
+        | "move" | "resize" | "balance" | "promote" | "rotate" | "focus-monitor" | "float"
+        | "float-remember" | "pin" | "scratchpad" | "fullscreen" | "flip-axis" | "reload"
+        | "ui" | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test" | "quit" => {
             let joined = args.join(" ");
             let reply = ipc::send_command(&joined)?;
             println!("{reply}");
@@ -271,7 +281,9 @@ LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:184
   spacewin retile                                 Force exact retile across all monitors
   spacewin restore                                Restore pre-tiling window frames and pause
   spacewin layout <dwindle|columns|toggle>        Switch tiling layout mode
-  spacewin focus <left|down|up|right>             Directional focus (crosses displays)
+  spacewin focus <left|down|up|right|next|prev|last>
+                                                  Directional, ring-cycle, or back-and-forth focus
+  spacewin focus-last | back-and-forth            Jump to previously focused window across displays
   spacewin move <left|down|up|right>              Swap/move tile (crosses displays)
   spacewin resize <grow|shrink|width N|height N>  Resize focused tile
   spacewin balance                                Equalize focused split
@@ -281,7 +293,10 @@ LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:184
   spacewin flip-axis                              Flip root split axis
   spacewin float                                  Toggle float on focused window
   spacewin float-remember                         Float focused window & save rule to config.toml
-  spacewin fullscreen                             Toggle monocle fullscreen layout
+  spacewin pin                                    Toggle always-on-top pinned float on focused window
+  spacewin scratchpad <toggle|mark>               Summon/hide or stash focused window in Scratchpad
+  spacewin fullscreen                             Toggle stacked monocle fullscreen layout
+  spacewin render-icons [dir]                     Export tray icon QA contact sheet PNG
   spacewin reload                                 Reload config.toml & re-register hotkeys
   spacewin ui | show-ui | hide-ui                 Toggle, open, or hide the tray control panel
   spacewin quit                                   Restore (if enabled) and exit cleanly"#,

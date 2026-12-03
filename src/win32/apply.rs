@@ -13,9 +13,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
     EndDeferWindowPos, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
-    SM_SWAPBUTTON, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsHungAppWindow, IsIconic,
+    IsWindow, IsZoomed, SM_SWAPBUTTON, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos,
+    ShowWindowAsync,
 };
 
 use crate::core::Rect;
@@ -359,6 +360,64 @@ pub fn restore_window_frame(hwnd_id: u32, target: Rect) -> ApplyOutcome {
     let visible = get_extended_frame_bounds(hwnd).unwrap_or(outer);
     let swp = inflate_for_insets(target, compute_insets(outer, visible));
     apply_single_swp(hwnd_id, hwnd, visible, target, swp, 2, false).outcome
+}
+
+/// Toggle Win32 always-on-top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) for Spaceman-compatible `pin`.
+pub fn set_window_topmost(hwnd_id: u32, topmost: bool) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+/// Safely minimize a window (used by Scratchpad so stashed windows never become `SW_HIDE` ghosts).
+pub fn minimize_window(hwnd_id: u32) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
+    unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) != 0 }
+}
+
+/// Restore a minimized or visible scratchpad window onto `target` (floating above tiles) and focus it.
+pub fn summon_scratchpad_window(hwnd_id: u32, target: Rect) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+    }
+    if let Some(outer) = get_window_rect(hwnd) {
+        let visible = get_extended_frame_bounds(hwnd).unwrap_or(outer);
+        let swp = inflate_for_insets(target, compute_insets(outer, visible));
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                swp.x,
+                swp.y,
+                swp.width.max(120),
+                swp.height.max(90),
+                SWP_NOACTIVATE,
+            )
+        };
+    }
+    focus_window(hwnd_id)
 }
 
 /// Focus `hwnd_id` without injecting synthetic Alt keystrokes (anti-cheat & menu-bar safe).

@@ -312,7 +312,7 @@ fn inspect_hwnd(
 
     let eligibility = match rule {
         Some(RuleAction::Ignore) => WindowEligibility::RuleIgnore,
-        Some(RuleAction::Float) => WindowEligibility::RuleFloat,
+        Some(RuleAction::Float | RuleAction::Pin) => WindowEligibility::RuleFloat,
         Some(RuleAction::Tile) => {
             if is_fullscreen {
                 WindowEligibility::Fullscreen

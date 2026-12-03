@@ -31,13 +31,13 @@ use crate::win32::config_watch::{WM_CONFIG_CHANGED, spawn_config_watcher};
 use crate::win32::events::{WM_WINEVENT_WAKE, WinEventHooks, drain_win_events};
 use crate::win32::flyout::{FlyoutAction, FlyoutTab, FlyoutWindow, WM_FLYOUT_ACTION};
 use crate::win32::hotkeys::HotkeyRegistry;
-use crate::win32::hud::{ActionHud, HudGlyph, HudTone};
+use crate::win32::hud::{ActionHud, HudTone};
 use crate::win32::ipc::{IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::tray::{
     CMD_LAYOUT_COLUMNS, CMD_LAYOUT_DWINDLE, CMD_OPEN_CONFIG, CMD_OPEN_LOG, CMD_OPEN_PANEL,
-    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_RESTORE, CMD_RETILE, CMD_TOGGLE_PAUSE, TrayIcon, WM_TRAY_ICON,
-    allow_uipi_message, show_context_menu,
+    CMD_QUIT, CMD_RELOAD_CONFIG, CMD_RESTORE, CMD_RETILE, CMD_SCRATCHPAD_TOGGLE, CMD_TOGGLE_PAUSE,
+    TrayIcon, WM_TRAY_ICON, allow_uipi_message, show_context_menu,
 };
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
@@ -235,10 +235,11 @@ unsafe extern "system" fn daemon_wnd_proc(
                     state.engine.paused,
                     state.engine.config.settings.layout,
                     state.engine.tiled_count(),
+                    state.engine.scratchpad_count(),
                 ))
             });
-            if let Some((host_hwnd, paused, layout, tiled_count)) = menu_args {
-                let cmd_id = show_context_menu(host_hwnd, paused, layout, tiled_count);
+            if let Some((host_hwnd, paused, layout, tiled_count, scratchpad_count)) = menu_args {
+                let cmd_id = show_context_menu(host_hwnd, paused, layout, tiled_count, scratchpad_count);
                 if cmd_id != 0 {
                     DAEMON.with(|slot| {
                         if let Ok(mut guard) = slot.try_borrow_mut()
@@ -262,8 +263,9 @@ unsafe extern "system" fn daemon_wnd_proc(
         };
 
         if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
+            let visual = state.engine.tray_visual();
             if let Some(tray) = state.tray.as_mut() {
-                tray.add_or_restore(state.engine.paused, state.engine.config.settings.layout);
+                tray.add_or_restore(&visual);
             }
             return true;
         }
@@ -307,13 +309,15 @@ unsafe extern "system" fn daemon_wnd_proc(
                     let trimmed = req.command.trim();
                     if trimmed.eq_ignore_ascii_case("hud-test") {
                         let (wa, dpi, mon) = state.engine.active_display_for_hud();
+                        let glyph = state.engine.hud_layout_glyph();
                         state.hud.show(
                             wa,
                             dpi,
+                            state.engine.config.settings.hud_position,
                             concat!("SpaceWin v", env!("CARGO_PKG_VERSION")),
-                            Some(&format!("Dwindle · {mon}")),
+                            Some(&format!("{} · {mon}", state.engine.config.settings.layout.as_str())),
                             HudTone::Sky,
-                            HudGlyph::Dwindle,
+                            &glyph,
                         );
                         sync_timer_and_tray(state);
                         let resp = serde_json::json!({
@@ -441,6 +445,11 @@ unsafe extern "system" fn daemon_wnd_proc(
                 true
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                if msg == WM_SETTINGCHANGE
+                    && let Some(tray) = state.tray.as_mut()
+                {
+                    tray.refresh_theme();
+                }
                 state.engine.on_display_topology_change(&mut state.preview);
                 refresh_visible_flyout(state);
                 sync_timer_and_tray(state);
@@ -552,10 +561,11 @@ fn show_hud_notice(state: &mut DaemonState, notice: &HudNotice) {
     state.hud.show(
         wa,
         dpi,
+        state.engine.config.settings.hud_position,
         &notice.title,
         notice.subtitle.as_deref(),
         notice.tone,
-        notice.glyph,
+        &notice.glyph,
     );
 }
 
@@ -610,6 +620,36 @@ fn handle_flyout_action(state: &mut DaemonState, action: FlyoutAction) {
             }
             set_flyout_notice(state, msg);
             refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleHudPosition => {
+            let msg = state.engine.toggle_hud_position();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleRecentFocus => {
+            let msg = state.engine.toggle_recent_focus();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::CycleMouseFollowsFocus => {
+            let msg = state.engine.cycle_mouse_follows_focus();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::TogglePauseOnBuiltin => {
+            let msg = state.engine.toggle_pause_on_builtin();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ScratchpadToggle => {
+            let reply = state.engine.cmd_scratchpad_toggle();
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::TogglePinWindow(hwnd) => {
+            let reply = state.engine.toggle_pin_hwnd(hwnd);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
         }
         FlyoutAction::CycleMonitorLayout(match_key, cur) => {
             let msg = state.engine.cycle_monitor_layout(&match_key, cur);
@@ -724,6 +764,7 @@ fn handle_tray_menu_command(state: &mut DaemonState, cmd_id: u32) {
 
     let cmd = match cmd_id {
         CMD_TOGGLE_PAUSE => Some("toggle-pause"),
+        CMD_SCRATCHPAD_TOGGLE => Some("scratchpad toggle"),
         CMD_RETILE => Some("retile"),
         CMD_RESTORE => Some("restore"),
         CMD_RELOAD_CONFIG => Some("reload"),
@@ -806,8 +847,9 @@ fn handle_reply_side_effects(state: &mut DaemonState, reply: &CommandReply, allo
 /// Pure event-driven timer scheduler: arms exact one-shot deadlines (or 16 ms during active drags),
 /// and kills the timer completely when idle for 0.0% idle CPU & 0 wakeups/sec.
 fn sync_timer_and_tray(state: &mut DaemonState) {
+    let visual = state.engine.tray_visual();
     if let Some(tray) = state.tray.as_mut() {
-        tray.update(state.engine.paused, state.engine.config.settings.layout);
+        tray.update(&visual);
     }
 
     let mut earliest: Option<Instant> = state.engine.next_timer_deadline();

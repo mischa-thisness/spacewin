@@ -35,8 +35,121 @@ pub fn was_recently_self_written(window_ms: u64) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
     Float,
+    Pin,
     Tile,
     Ignore,
+}
+
+/// Where the transient Action HUD capsule sits on the active display (`settings.hud_position`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HudPosition {
+    #[default]
+    Top,
+    Bottom,
+}
+
+impl HudPosition {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+/// Spaceman-compatible pointer follow modes (`settings.mouse_follows_focus`).
+/// Accepts both legacy booleans (`false` -> `Off`, `true` -> `Window`) and `"off" | "display" | "window"`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MouseFollowsFocus {
+    #[default]
+    Off,
+    Display,
+    Window,
+}
+
+impl MouseFollowsFocus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Display => "display",
+            Self::Window => "window",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "none" => Some(Self::Off),
+            "display" | "monitor" => Some(Self::Display),
+            "window" | "true" | "always" => Some(Self::Window),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::Display,
+            Self::Display => Self::Window,
+            Self::Window => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl Serialize for MouseFollowsFocus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MouseFollowsFocus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MouseFollowsFocus;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("boolean or one of \"off\", \"display\", \"window\"")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v {
+                    MouseFollowsFocus::Window
+                } else {
+                    MouseFollowsFocus::Off
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                MouseFollowsFocus::parse(v).ok_or_else(|| {
+                    E::invalid_value(serde::de::Unexpected::Str(v), &"off, display, or window")
+                })
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -118,6 +231,7 @@ impl WindowRule {
         if let Some(act) = self.action {
             effects.push(match act {
                 RuleAction::Float => "float",
+                RuleAction::Pin => "pin",
                 RuleAction::Tile => "tile",
                 RuleAction::Ignore => "ignore",
             });
@@ -191,12 +305,19 @@ pub struct SettingsConfig {
     /// Step in logical DIPs for Alt+- / Alt+= keyboard resizes (default 50, matching Spaceman).
     pub resize_step: i32,
     pub focus_follows_mouse: bool,
-    pub mouse_follows_focus: bool,
+    /// Pointer follow mode on explicit keyboard focus (`"off" | "display" | "window"`, or legacy bool).
+    pub mouse_follows_focus: MouseFollowsFocus,
+    /// Prefer the most recently focused bordering neighbor on directional focus (Spaceman recent_focus).
+    pub recent_focus: bool,
+    /// Auto-pause tiling when only the laptop's built-in display is connected (Spaceman parity).
+    pub pause_on_builtin_display: bool,
     pub auto_pause_fullscreen: bool,
     pub restore_on_quit: bool,
     pub use_default_rules: bool,
     /// Transient OLED-safe action HUD pill shown briefly (~850ms) on keyboard chords & mode changes.
     pub show_hud: bool,
+    /// Screen edge for the transient Action HUD capsule (`"top"` or `"bottom"`).
+    pub hud_position: HudPosition,
     /// Drag drop-zone preview opacity (0..=255, shown ONLY while actively dragging).
     pub preview_opacity: u8,
     /// Hex RGB color for the drag drop-zone preview fill (e.g. "#3B82F6").
@@ -222,11 +343,14 @@ impl Default for SettingsConfig {
             single_window_max_height: 0,
             resize_step: 50,
             focus_follows_mouse: false,
-            mouse_follows_focus: false,
+            mouse_follows_focus: MouseFollowsFocus::Off,
+            recent_focus: true,
+            pause_on_builtin_display: false,
             auto_pause_fullscreen: true,
             restore_on_quit: true,
             use_default_rules: true,
             show_hud: true,
+            hud_position: HudPosition::Top,
             preview_opacity: 76,
             preview_color: "#3B82F6".to_owned(),
             ignore_monitors: Vec::new(),
@@ -383,6 +507,9 @@ pub const DEFAULT_HOTKEYS: &[(&str, &str)] = &[
     ("alt+j", "focus down"),
     ("alt+k", "focus up"),
     ("alt+l", "focus right"),
+    ("alt+`", "focus next"),
+    ("alt+shift+`", "focus prev"),
+    ("alt+backspace", "focus-last"),
     ("alt+shift+h", "move left"),
     ("alt+shift+j", "move down"),
     ("alt+shift+k", "move up"),
@@ -392,6 +519,9 @@ pub const DEFAULT_HOTKEYS: &[(&str, &str)] = &[
     ("alt+shift+n", "focus-monitor next"),
     ("alt+shift+space", "float"),
     ("alt+ctrl+space", "float-remember"),
+    ("alt+shift+t", "pin"),
+    ("alt+\\", "scratchpad toggle"),
+    ("alt+shift+\\", "scratchpad mark"),
     ("alt+shift+f", "fullscreen"),
     ("alt+/", "flip-axis"),
     ("alt+-", "resize shrink"),
@@ -767,6 +897,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
 
     let action_str = |a: RuleAction| match a {
         RuleAction::Float => "float",
+        RuleAction::Pin => "pin",
         RuleAction::Tile => "tile",
         RuleAction::Ignore => "ignore",
     };
@@ -840,6 +971,7 @@ pub fn remove_window_rules(
 
     let target_action = action.map(|a| match a {
         RuleAction::Float => "float",
+        RuleAction::Pin => "pin",
         RuleAction::Tile => "tile",
         RuleAction::Ignore => "ignore",
     });
@@ -970,11 +1102,14 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     st["single_window_max_height"] = value(i64::from(settings.single_window_max_height));
     st["resize_step"] = value(i64::from(settings.resize_step));
     st["auto_pause_fullscreen"] = value(settings.auto_pause_fullscreen);
+    st["pause_on_builtin_display"] = value(settings.pause_on_builtin_display);
     st["restore_on_quit"] = value(settings.restore_on_quit);
     st["focus_follows_mouse"] = value(settings.focus_follows_mouse);
-    st["mouse_follows_focus"] = value(settings.mouse_follows_focus);
+    st["mouse_follows_focus"] = value(settings.mouse_follows_focus.as_str());
+    st["recent_focus"] = value(settings.recent_focus);
     st["use_default_rules"] = value(settings.use_default_rules);
     st["show_hud"] = value(settings.show_hud);
+    st["hud_position"] = value(settings.hud_position.as_str());
     st["preview_opacity"] = value(i64::from(settings.preview_opacity));
     st["preview_color"] = value(settings.preview_color.as_str());
     st["agent_mcp_enabled"] = value(settings.agent_mcp_enabled);
@@ -1075,7 +1210,12 @@ single_window_max_height = 0
 resize_step = 50
 # Optional pointer conveniences (off by default to respect Zero-Hijack ergonomics).
 focus_follows_mouse = false
-mouse_follows_focus = false
+# Warp pointer on keyboard focus: "off", "display" (cross-monitor only), or "window".
+mouse_follows_focus = "off"
+# Prefer the most recently focused bordering tile on directional focus (Spaceman recent_focus).
+recent_focus = true
+# Auto-pause tiling when only the laptop's built-in display is active (auto-resumes when external connects).
+pause_on_builtin_display = false
 # Auto-pause reframing when a fullscreen / DX12 Flip-Model game or F11 video is active.
 auto_pause_fullscreen = true
 # Restore pre-tiling window frames when quitting SpaceWin cleanly.
@@ -1084,6 +1224,8 @@ restore_on_quit = true
 use_default_rules = true
 # Transient OLED-safe Action HUD pill on keyboard chords & mode switches (auto-hides in ~850ms).
 show_hud = true
+# Screen edge for the transient Action HUD capsule: "top" or "bottom".
+hud_position = "top"
 # Drag drop-zone preview (shown ONLY while dragging a window; hidden immediately on release for OLED VRR safety).
 preview_opacity = 76
 preview_color = "#3B82F6"
@@ -1152,10 +1294,28 @@ mod tests {
         assert_eq!(cfg.version, 1);
         assert_eq!(cfg.settings.layout, LayoutMode::Dwindle);
         assert!(cfg.settings.show_hud);
+        assert_eq!(cfg.settings.hud_position, HudPosition::Top);
+        assert!(cfg.settings.recent_focus);
+        assert_eq!(cfg.settings.mouse_follows_focus, MouseFollowsFocus::Off);
         assert_eq!(cfg.settings.preview_rgb(), (0x3B, 0x82, 0xF6));
         assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+h"));
+        assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+`"));
+        assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+\\"));
+        assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+shift+t"));
+        assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+backspace"));
         assert!(cfg.hotkeys.resolved_bindings().contains_key("alt+shift+enter"));
         assert!(cfg.hotkeys.resolved_bindings().contains_key("ctrl+alt+s"));
+    }
+
+    #[test]
+    fn mouse_follows_focus_accepts_legacy_bool_and_spaceman_strings() {
+        let legacy_false: Config = toml::from_str("version = 1\n[settings]\nmouse_follows_focus = false\n").unwrap();
+        assert_eq!(legacy_false.settings.mouse_follows_focus, MouseFollowsFocus::Off);
+        let legacy_true: Config = toml::from_str("version = 1\n[settings]\nmouse_follows_focus = true\n").unwrap();
+        assert_eq!(legacy_true.settings.mouse_follows_focus, MouseFollowsFocus::Window);
+        let disp: Config = toml::from_str("version = 1\n[settings]\nmouse_follows_focus = \"display\"\nhud_position = \"bottom\"\n").unwrap();
+        assert_eq!(disp.settings.mouse_follows_focus, MouseFollowsFocus::Display);
+        assert_eq!(disp.settings.hud_position, HudPosition::Bottom);
     }
 
     #[test]

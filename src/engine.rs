@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, HudPosition, MouseFollowsFocus, RuleAction};
 use crate::core::drag::{
     DragMonitorView, DragTileView, DropTarget, PointerBounds, preview_rect_for_target,
     resolve_drop_target,
@@ -24,12 +24,14 @@ use crate::session::{
 use crate::sw_log;
 use crate::win32::apply::{
     ApplyOutcome, ApplyResult, apply_placements, cursor_pos, focus_window, foreground_hwnd,
-    restore_window_frame, warp_cursor,
+    minimize_window, restore_window_frame, set_window_topmost, summon_scratchpad_window,
+    warp_cursor,
 };
 use crate::win32::displays::{DisplayInfo, display_at_point, enumerate_displays};
 use crate::win32::events::{WinEventKind, set_dragging_hint};
 use crate::win32::hud::{HudGlyph, HudTone};
 use crate::win32::preview::PreviewOverlay;
+use crate::win32::tray::{NormalizedTile, TrayVisual};
 use crate::win32::window::{
     ProcessCache, WindowEligibility, WindowInfo, get_extended_frame_bounds, get_window_rect,
     hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_own_process_hwnd,
@@ -55,6 +57,13 @@ struct MonitorState {
     last_focused_slot: Option<SlotId>,
     last_placements: HashMap<u32, Rect>,
     exact_next_apply: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ScratchpadEntry {
+    hwnd: u32,
+    remembered_size: Option<(i32, i32)>,
+    shown: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +113,7 @@ pub struct FlyoutDisplayEntry {
     pub tile_count: usize,
     pub monocle: bool,
     pub ignored: bool,
+    pub tiles: Vec<NormalizedTile>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +123,7 @@ pub struct FlyoutWindowEntry {
     pub title: String,
     pub monitor_name: String,
     pub floated: bool,
+    pub pinned: bool,
     pub focused: bool,
 }
 
@@ -121,16 +132,23 @@ pub struct FlyoutSnapshot {
     pub version: &'static str,
     pub paused: bool,
     pub fullscreen_suppressed: bool,
+    pub builtin_paused: bool,
     pub layout: LayoutMode,
     pub gaps_inner: i32,
     pub gaps_outer: i32,
     pub single_window_max_width: i32,
     pub auto_pause_fullscreen: bool,
+    pub pause_on_builtin_display: bool,
     pub restore_on_quit: bool,
     pub focus_follows_mouse: bool,
+    pub mouse_follows_focus: MouseFollowsFocus,
+    pub recent_focus: bool,
     pub show_hud: bool,
+    pub hud_position: HudPosition,
     pub tiled_count: usize,
     pub manual_float_count: usize,
+    pub pinned_count: usize,
+    pub scratchpad_count: usize,
     pub user_rule_count: usize,
     pub user_rules: Vec<String>,
     pub hotkey_count: usize,
@@ -217,6 +235,8 @@ pub struct Engine {
     proc_cache: ProcessCache,
     next_slot_id: u64,
     manual_floats: HashSet<u32>,
+    pinned_hwnds: HashSet<u32>,
+    scratchpad: Vec<ScratchpadEntry>,
     access_denied_hwnds: HashSet<u32>,
     original_frames: HashMap<u32, Rect>,
     minimum_sizes: HashMap<u32, (i32, i32)>,
@@ -229,7 +249,11 @@ pub struct Engine {
     session_save_due: Option<Instant>,
     self_apply_until: Option<Instant>,
     last_focused_hwnd: Option<u32>,
+    previous_focused_hwnd: Option<u32>,
+    focus_recency: HashMap<u32, usize>,
+    focus_seq: usize,
     fullscreen_suppressed: bool,
+    builtin_paused: bool,
     last_hover_hwnd: Option<u32>,
 }
 
@@ -259,6 +283,8 @@ impl Engine {
             proc_cache: ProcessCache::default(),
             next_slot_id: 1,
             manual_floats: HashSet::new(),
+            pinned_hwnds: HashSet::new(),
+            scratchpad: Vec::new(),
             access_denied_hwnds: HashSet::new(),
             original_frames: HashMap::new(),
             minimum_sizes: HashMap::new(),
@@ -275,7 +301,11 @@ impl Engine {
             session_save_due: None,
             self_apply_until: None,
             last_focused_hwnd: foreground_hwnd(),
+            previous_focused_hwnd: None,
+            focus_recency: HashMap::new(),
+            focus_seq: 0,
             fullscreen_suppressed: false,
+            builtin_paused: false,
             last_hover_hwnd: None,
         };
         engine.hydrate_from_session();
@@ -424,6 +454,173 @@ impl Engine {
         self.hwnd_to_slot.len()
     }
 
+    #[must_use]
+    pub fn scratchpad_count(&self) -> usize {
+        self.scratchpad.len()
+    }
+
+    #[must_use]
+    fn is_in_scratchpad(&self, hwnd: u32) -> bool {
+        self.scratchpad.iter().any(|e| e.hwnd == hwnd)
+    }
+
+    fn record_focus(&mut self, hwnd: u32) {
+        if self.last_focused_hwnd != Some(hwnd) {
+            if let Some(prev) = self.last_focused_hwnd {
+                self.previous_focused_hwnd = Some(prev);
+            }
+            self.last_focused_hwnd = Some(hwnd);
+        }
+        self.focus_seq = self.focus_seq.saturating_add(1);
+        self.focus_recency.insert(hwnd, self.focus_seq);
+        if let (Some(&slot), Some(mon_id)) =
+            (self.hwnd_to_slot.get(&hwnd), self.hwnd_to_monitor.get(&hwnd))
+            && let Some(mon) = self.monitors.get_mut(mon_id)
+        {
+            mon.last_focused_slot = Some(slot);
+            if mon.monocle_hwnd.is_some() {
+                mon.monocle_hwnd = Some(hwnd);
+            }
+        }
+    }
+
+    /// True when `pause_on_builtin_display` is on and all connected non-virtual monitors are built-in.
+    #[must_use]
+    fn is_builtin_only_topology(&self) -> bool {
+        let physical: Vec<&DisplayInfo> = self.displays.iter().filter(|d| !d.is_virtual).collect();
+        !physical.is_empty() && physical.iter().all(|d| d.is_builtin)
+    }
+
+    /// Compute normalized `0..=1000` miniature tile geometry for `mon_id` (matching macOS Spaceman).
+    #[must_use]
+    fn normalized_tiles_for_monitor(&self, mon_id: &str) -> Vec<NormalizedTile> {
+        let Some(display) = self.displays.iter().find(|d| d.id == mon_id) else {
+            return Vec::new();
+        };
+        let Some(mon) = self.monitors.get(mon_id) else {
+            return Vec::new();
+        };
+        if mon.tree.is_empty() {
+            return Vec::new();
+        }
+        let spacing = self
+            .config
+            .spacing_for_monitor(&display.friendly_name, &display.id, display.is_builtin)
+            .scaled(display.scale());
+        let usable = spacing.usable(display.work_area);
+        let canvas = spacing.canvas(usable);
+        if canvas.width <= 0 || canvas.height <= 0 {
+            return Vec::new();
+        }
+        let active_tree = mon.shown_tree.as_ref().unwrap_or(&mon.tree);
+        let cells = active_tree.placements(canvas);
+        let focused_hwnd = self.target_hwnd();
+        let mut tiles = Vec::with_capacity(cells.len());
+        for (slot, rect) in cells {
+            let nx = (((i64::from(rect.x - canvas.x) * 1000) / i64::from(canvas.width))
+                .clamp(0, 1000)) as u16;
+            let ny = (((i64::from(rect.y - canvas.y) * 1000) / i64::from(canvas.height))
+                .clamp(0, 1000)) as u16;
+            let nw = (((i64::from(rect.width) * 1000) / i64::from(canvas.width))
+                .clamp(1, 1000)) as u16;
+            let nh = (((i64::from(rect.height) * 1000) / i64::from(canvas.height))
+                .clamp(1, 1000)) as u16;
+            let focused = self
+                .slot_to_hwnd
+                .get(&slot)
+                .is_some_and(|&h| focused_hwnd == Some(h));
+            tiles.push(NormalizedTile {
+                x: nx,
+                y: ny,
+                w: nw,
+                h: nh,
+                focused,
+            });
+        }
+        tiles
+    }
+
+    /// Build the live Spaceman-matched visual snapshot for the Windows system tray icon.
+    #[must_use]
+    pub fn tray_visual(&self) -> TrayVisual {
+        let active_mon = self
+            .target_hwnd()
+            .and_then(|h| self.hwnd_to_monitor.get(&h))
+            .and_then(|id| self.displays.iter().find(|d| &d.id == id))
+            .or_else(|| {
+                self.displays
+                    .iter()
+                    .find(|d| self.monitors.get(&d.id).is_some_and(|m| !m.tree.is_empty()))
+            })
+            .or_else(|| self.displays.first());
+
+        let (monocle, portrait, layout, tiles) = match active_mon {
+            Some(d) => {
+                let mon = self.monitors.get(&d.id);
+                let monocle = mon.is_some_and(|m| m.monocle_hwnd.is_some());
+                let portrait = d.work_area.height > d.work_area.width;
+                let layout = self
+                    .config
+                    .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+                let tiles = self.normalized_tiles_for_monitor(&d.id);
+                (monocle, portrait, layout, tiles)
+            }
+            None => (false, false, self.config.settings.layout, Vec::new()),
+        };
+
+        TrayVisual {
+            paused: self.paused,
+            fullscreen_suppressed: self.fullscreen_suppressed,
+            builtin_paused: self.builtin_paused,
+            monocle,
+            portrait,
+            layout,
+            tiled_count: self.hwnd_to_slot.len(),
+            scratchpad_count: self.scratchpad.len(),
+            tiles,
+        }
+    }
+
+    /// Live miniature layout glyph for the transient Action HUD capsule.
+    #[must_use]
+    pub fn hud_layout_glyph(&self) -> HudGlyph {
+        let v = self.tray_visual();
+        let paused = v.is_paused_visual();
+        HudGlyph::LiveLayout {
+            tiles: v.tiles,
+            monocle: v.monocle,
+            paused,
+        }
+    }
+
+    fn maybe_warp_pointer(
+        &self,
+        target_rect: Rect,
+        source_mon_id: Option<&str>,
+        target_mon_id: Option<&str>,
+    ) {
+        match self.config.settings.mouse_follows_focus {
+            MouseFollowsFocus::Off => {}
+            MouseFollowsFocus::Display => {
+                if source_mon_id.is_some() && source_mon_id == target_mon_id {
+                    return;
+                }
+                if cursor_pos().is_some_and(|(cx, cy)| target_rect.contains(cx, cy)) {
+                    return;
+                }
+                let c = target_rect.center();
+                warp_cursor(c.0, c.1);
+            }
+            MouseFollowsFocus::Window => {
+                if cursor_pos().is_some_and(|(cx, cy)| target_rect.contains(cx, cy)) {
+                    return;
+                }
+                let c = target_rect.center();
+                warp_cursor(c.0, c.1);
+            }
+        }
+    }
+
     /// Earliest future timer wakeup required by the engine (`None` = true 0% idle sleep!).
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<Instant> {
@@ -524,13 +721,7 @@ impl Engine {
             match ev {
                 WinEventKind::Foreground(hwnd) => {
                     if !is_own_process_hwnd(hwnd) && !is_shell_hwnd(hwnd) {
-                        self.last_focused_hwnd = Some(hwnd);
-                    }
-                    if let (Some(&slot), Some(mon_id)) =
-                        (self.hwnd_to_slot.get(&hwnd), self.hwnd_to_monitor.get(&hwnd))
-                        && let Some(mon) = self.monitors.get_mut(mon_id)
-                    {
-                        mon.last_focused_slot = Some(slot);
+                        self.record_focus(hwnd);
                     }
                     // Fast-path fullscreen transition check without enumerating all windows on every Alt+Tab.
                     if !self.paused && self.config.settings.auto_pause_fullscreen {
@@ -781,6 +972,12 @@ impl Engine {
 
     fn forget_closed_window(&mut self, hwnd: u32) {
         self.manual_floats.remove(&hwnd);
+        self.pinned_hwnds.remove(&hwnd);
+        self.scratchpad.retain(|e| e.hwnd != hwnd);
+        self.focus_recency.remove(&hwnd);
+        if self.previous_focused_hwnd == Some(hwnd) {
+            self.previous_focused_hwnd = None;
+        }
         self.access_denied_hwnds.remove(&hwnd);
         self.original_frames.remove(&hwnd);
         self.minimum_sizes.remove(&hwnd);
@@ -795,7 +992,14 @@ impl Engine {
             && let Some(mon) = self.monitors.get_mut(&mon_id)
         {
             if mon.monocle_hwnd == Some(hwnd) {
-                mon.monocle_hwnd = None;
+                // Keep Fullscreen Layout active if other tiles remain on this monitor!
+                let replacement = mon
+                    .tree
+                    .slots()
+                    .into_iter()
+                    .filter_map(|s| self.slot_to_hwnd.get(&s).copied())
+                    .find(|&h| h != hwnd);
+                mon.monocle_hwnd = replacement;
             }
             mon.last_placements.remove(&hwnd);
         }
@@ -810,6 +1014,18 @@ impl Engine {
 
         if self.displays.is_empty() {
             self.displays = enumerate_displays();
+        }
+
+        if self.config.settings.pause_on_builtin_display && self.is_builtin_only_topology() {
+            if !self.builtin_paused {
+                sw_log!("built-in display only; auto-pausing tiling until external display connects");
+                self.builtin_paused = true;
+            }
+            return;
+        }
+        if self.builtin_paused {
+            sw_log!("external display connected; resuming from built-in pause");
+            self.builtin_paused = false;
         }
 
         if self.config.settings.auto_pause_fullscreen && is_any_fullscreen_active(&self.displays) {
@@ -916,10 +1132,21 @@ impl Engine {
 
         let mut state_mutated = false;
         for win in &windows {
+            // Apply `[[rules]] action = "pin"` automatically on matching windows.
+            if self
+                .config
+                .rule_for(&win.exe, &win.class, &win.title, win.aumid.as_deref())
+                == Some(RuleAction::Pin)
+                && self.pinned_hwnds.insert(win.hwnd)
+            {
+                let _ = set_window_topmost(win.hwnd, true);
+            }
             if win.eligibility != WindowEligibility::Tileable {
                 continue;
             }
             if self.manual_floats.contains(&win.hwnd)
+                || self.pinned_hwnds.contains(&win.hwnd)
+                || self.is_in_scratchpad(win.hwnd)
                 || self.access_denied_hwnds.contains(&win.hwnd)
             {
                 continue;
@@ -981,7 +1208,8 @@ impl Engine {
             if let Some(mh) = mon_state.monocle_hwnd
                 && !wins.iter().any(|w| w.hwnd == mh)
             {
-                mon_state.monocle_hwnd = None;
+                // Preserve Fullscreen Layout if other tiled windows remain on this monitor (Spaceman parity).
+                mon_state.monocle_hwnd = wins.first().map(|w| w.hwnd);
             }
 
             let anchor = mon_state
@@ -1048,13 +1276,26 @@ impl Engine {
             return false;
         }
 
-        // Fullscreen / Monocle layout on this monitor: expand active window cleanly to `spacing.single(usable)`.
+        // Fullscreen / Monocle layout on this monitor (Spaceman parity):
+        // Every tiled window on this monitor fills `spacing.single(usable)` stacked cleanly;
+        // the focused/top monocle window stays raised on top while siblings remain full-size underneath.
         if let Some(mh) = mon_state.monocle_hwnd {
             let target = spacing.single(usable);
+            let slots = mon_state.tree.slots();
+            let mut monocle_placements = Vec::with_capacity(slots.len());
             mon_state.last_placements.clear();
-            mon_state.last_placements.insert(mh, target);
+            for slot in slots {
+                if let Some(&h) = self.slot_to_hwnd.get(&slot) {
+                    mon_state.last_placements.insert(h, target);
+                    monocle_placements.push((h, target));
+                }
+            }
+            if monocle_placements.is_empty() {
+                mon_state.last_placements.insert(mh, target);
+                monocle_placements.push((mh, target));
+            }
             self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE);
-            let res = apply_placements(&[(mh, target)], display.dpi, force_exact, false);
+            let res = apply_placements(&monocle_placements, display.dpi, force_exact, false);
             self.record_access_denied(&res);
             return res.iter().any(|r| r.outcome == ApplyOutcome::PendingSettle);
         }
@@ -1721,11 +1962,12 @@ impl Engine {
                 set_dragging_hint(false);
                 preview.hide();
                 sw_log!("paused via command");
+                let glyph = self.hud_layout_glyph();
                 CommandReply::ok("paused").with_hud(
                     "SpaceWin Paused",
                     Some("Auto-reframing off".into()),
                     HudTone::Amber,
-                    HudGlyph::Dot,
+                    glyph,
                 )
             }
             "resume" => {
@@ -1733,15 +1975,12 @@ impl Engine {
                 self.displays = enumerate_displays();
                 self.reconcile_all(true);
                 sw_log!("resumed via command");
+                let glyph = self.hud_layout_glyph();
                 CommandReply::ok("resumed").with_hud(
                     "SpaceWin Active",
                     Some(format!("{} tiles", self.tiled_count())),
                     HudTone::Green,
-                    if self.config.settings.layout == LayoutMode::Columns {
-                        HudGlyph::Columns
-                    } else {
-                        HudGlyph::Dwindle
-                    },
+                    glyph,
                 )
             }
             "toggle-pause" => {
@@ -1756,26 +1995,25 @@ impl Engine {
                 self.displays = enumerate_displays();
                 self.minimum_sizes.clear();
                 self.reconcile_all(true);
+                let glyph = self.hud_layout_glyph();
                 CommandReply::ok("retiled all monitors").with_hud(
                     "Retiled All Monitors",
                     Some(format!("{} tiles", self.tiled_count())),
                     HudTone::Sky,
-                    if self.config.settings.layout == LayoutMode::Columns {
-                        HudGlyph::Columns
-                    } else {
-                        HudGlyph::Dwindle
-                    },
+                    glyph,
                 )
             }
             "restore" => {
+                self.cleanup_pins_and_scratchpad();
                 let count = self.restore_original_frames();
                 self.paused = true;
                 preview.hide();
+                let glyph = self.hud_layout_glyph();
                 CommandReply::ok(format!("restored {count} window(s) and paused")).with_hud(
                     "Restored Frames",
                     Some(format!("{count} window(s) · Paused")),
                     HudTone::Amber,
-                    HudGlyph::Dot,
+                    glyph,
                 )
             }
             "layout" => {
@@ -1797,6 +2035,7 @@ impl Engine {
                     self.reconcile_all(true);
                 }
                 let _ = config::save_settings(&config::config_path(), &self.config.settings);
+                let glyph = self.hud_layout_glyph();
                 CommandReply::ok(format!("layout set to {}", next.as_str())).with_hud(
                     format!(
                         "Layout: {}",
@@ -1808,11 +2047,7 @@ impl Engine {
                     ),
                     None,
                     HudTone::Sky,
-                    if next == LayoutMode::Columns {
-                        HudGlyph::Columns
-                    } else {
-                        HudGlyph::Dwindle
-                    },
+                    glyph,
                 )
             }
             "promote" => self.cmd_promote(),
@@ -1823,16 +2058,21 @@ impl Engine {
                     .is_some_and(|s| s.eq_ignore_ascii_case("prev") || s.eq_ignore_ascii_case("previous"));
                 self.cmd_focus_monitor(prev)
             }
+            "focus-last" | "back-and-forth" => self.cmd_focus_last(),
             "flip-axis" => self.cmd_flip_axis(),
             "focus" => {
-                let Some(dir_s) = parts.get(1) else {
-                    return CommandReply::err("usage: focus <left|down|up|right>");
+                let Some(arg) = parts.get(1) else {
+                    return CommandReply::err("usage: focus <left|down|up|right|next|prev|last>");
                 };
-                let dir = match Direction::from_str(dir_s) {
-                    Ok(d) => d,
-                    Err(e) => return CommandReply::err(e),
-                };
-                self.cmd_focus(dir)
+                match arg.to_ascii_lowercase().as_str() {
+                    "next" => self.cmd_focus_cycle(false),
+                    "prev" | "previous" => self.cmd_focus_cycle(true),
+                    "last" | "back" => self.cmd_focus_last(),
+                    other => match Direction::from_str(other) {
+                        Ok(dir) => self.cmd_focus(dir),
+                        Err(e) => CommandReply::err(e),
+                    },
+                }
             }
             "move" => {
                 let Some(dir_s) = parts.get(1) else {
@@ -1871,6 +2111,15 @@ impl Engine {
             "balance" => self.cmd_balance(),
             "float" => self.cmd_toggle_float(),
             "float-remember" => self.cmd_float_and_remember(),
+            "pin" => self.cmd_toggle_pin(),
+            "scratchpad" => {
+                let sub = parts.get(1).copied().unwrap_or("toggle");
+                match sub.to_ascii_lowercase().as_str() {
+                    "toggle" | "show" => self.cmd_scratchpad_toggle(),
+                    "mark" | "stash" => self.cmd_scratchpad_mark(),
+                    other => CommandReply::err(format!("usage: scratchpad <toggle|mark> (got {other:?})")),
+                }
+            }
             "fullscreen" => self.cmd_toggle_fullscreen(),
             "reload" => self.cmd_reload(),
             "ui" | "toggle-ui" => {
@@ -1896,6 +2145,7 @@ impl Engine {
             }
             "quit" => {
                 preview.hide();
+                self.cleanup_pins_and_scratchpad();
                 if self.config.settings.restore_on_quit {
                     let count = self.restore_original_frames();
                     sw_log!("restored {count} window(s) on quit");
@@ -1938,17 +2188,200 @@ impl Engine {
         let Some(fg) = self.target_hwnd() else {
             return CommandReply::err("no focused window");
         };
-        let tiles = self.build_nav_tiles();
-        if let Some(hit) = navigation::target(&tiles, fg, dir) {
-            let hwnd = hit.hwnd;
-            let center = hit.frame.center();
-            let _ = focus_window(hwnd);
-            if self.config.settings.mouse_follows_focus {
-                warp_cursor(center.0, center.1);
+        let source_mon_id = self.hwnd_to_monitor.get(&fg).cloned();
+
+        // Spaceman Fullscreen Layout parity: in Monocle mode all tiles share one frame,
+        // so Left/Up step to the previous tile and Right/Down step to the next tile,
+        // crossing to an adjacent display past either end!
+        if let Some(mon_id) = source_mon_id.as_deref()
+            && self
+                .monitors
+                .get(mon_id)
+                .is_some_and(|m| m.monocle_hwnd.is_some())
+        {
+            let stacked_hwnds: Vec<u32> = self
+                .monitors
+                .get(mon_id)
+                .map(|m| {
+                    m.tree
+                        .slots()
+                        .into_iter()
+                        .filter_map(|s| self.slot_to_hwnd.get(&s).copied())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(idx) = stacked_hwnds.iter().position(|&h| h == fg) {
+                let target_idx = match dir {
+                    Direction::Left | Direction::Up => idx.checked_sub(1),
+                    Direction::Right | Direction::Down => {
+                        (idx + 1 < stacked_hwnds.len()).then_some(idx + 1)
+                    }
+                };
+                if let Some(next_i) = target_idx {
+                    let next_hwnd = stacked_hwnds[next_i];
+                    let _ = focus_window(next_hwnd);
+                    self.record_focus(next_hwnd);
+                    if let Some(rect) = self
+                        .monitors
+                        .get(mon_id)
+                        .and_then(|m| m.last_placements.get(&next_hwnd).copied())
+                    {
+                        self.maybe_warp_pointer(rect, source_mon_id.as_deref(), Some(mon_id));
+                    }
+                    let glyph = self.hud_layout_glyph();
+                    return CommandReply::ok(format!("focused {dir} in monocle")).with_hud(
+                        format!("Monocle {}/{}", next_i + 1, stacked_hwnds.len()),
+                        None,
+                        HudTone::Violet,
+                        glyph,
+                    );
+                }
             }
+            // Past either end of monocle stack -> fall through to adjacent display!
+            let mon_rects: Vec<(String, Rect)> = self
+                .displays
+                .iter()
+                .filter(|d| !self.config.ignores_monitor(&d.friendly_name, &d.id, d.is_builtin))
+                .map(|d| (d.id.clone(), d.bounds))
+                .collect();
+            if let Some(dest_id) = navigation::adjacent_monitor(&mon_rects, mon_id, dir) {
+                let dest_id = dest_id.to_owned();
+                let dest_hwnd = self.monitors.get(&dest_id).and_then(|m| {
+                    m.last_focused_slot
+                        .and_then(|s| self.slot_to_hwnd.get(&s).copied())
+                        .or_else(|| {
+                            m.tree
+                                .slots()
+                                .first()
+                                .and_then(|s| self.slot_to_hwnd.get(s).copied())
+                        })
+                });
+                if let Some(h) = dest_hwnd {
+                    let _ = focus_window(h);
+                    self.record_focus(h);
+                    if let Some(d) = self.displays.iter().find(|d| d.id == dest_id) {
+                        self.maybe_warp_pointer(d.work_area, source_mon_id.as_deref(), Some(&dest_id));
+                    }
+                    return CommandReply::ok(format!("focused {dir} across display"));
+                }
+            }
+            return CommandReply::ok(format!("no tile {dir}"));
+        }
+
+        let tiles = self.build_nav_tiles();
+        let recency = self.config.settings.recent_focus.then_some(&self.focus_recency);
+        if let Some(hit) = navigation::target_with_recency(&tiles, fg, dir, recency) {
+            let hwnd = hit.hwnd;
+            let frame = hit.frame;
+            let dest_mon_id = hit.monitor_id.clone();
+            let _ = focus_window(hwnd);
+            self.record_focus(hwnd);
+            self.maybe_warp_pointer(frame, source_mon_id.as_deref(), Some(&dest_mon_id));
             return CommandReply::ok(format!("focused {dir}"));
         }
         CommandReply::ok(format!("no tile {dir}"))
+    }
+
+    /// Cycle focus forward/backward through all windows on the active monitor (tiles in stable
+    /// tree order, then manual/pinned floats, wrapping — matching Spaceman `Option+\`` / `Option+Shift+\``).
+    fn cmd_focus_cycle(&mut self, previous: bool) -> CommandReply {
+        let Some(mon_id) = self.resolve_monitor_id(None) else {
+            return CommandReply::err("no active monitor");
+        };
+        let source_mon_id = self
+            .target_hwnd()
+            .and_then(|h| self.hwnd_to_monitor.get(&h).cloned());
+        let mut ring: Vec<u32> = self
+            .monitors
+            .get(&mon_id)
+            .map(|m| {
+                m.tree
+                    .slots()
+                    .into_iter()
+                    .filter_map(|s| self.slot_to_hwnd.get(&s).copied())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Append floating/pinned visible windows on this monitor (matching Spaceman's ring order).
+        let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+        for w in &live {
+            if w.monitor_id.as_deref() == Some(mon_id.as_str())
+                && !w.is_minimized
+                && !ring.contains(&w.hwnd)
+                && (self.manual_floats.contains(&w.hwnd)
+                    || self.pinned_hwnds.contains(&w.hwnd)
+                    || self.is_in_scratchpad(w.hwnd))
+            {
+                ring.push(w.hwnd);
+            }
+        }
+
+        if ring.is_empty() {
+            return CommandReply::ok("no windows to cycle on active monitor");
+        }
+        let cur = self.target_hwnd();
+        let next_idx = match cur.and_then(|h| ring.iter().position(|&cand| cand == h)) {
+            Some(idx) => {
+                if previous {
+                    (idx + ring.len() - 1) % ring.len()
+                } else {
+                    (idx + 1) % ring.len()
+                }
+            }
+            None => {
+                if previous {
+                    ring.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let target = ring[next_idx];
+        let _ = focus_window(target);
+        self.record_focus(target);
+        if let Some(rect) = get_extended_frame_bounds(hwnd_from_u32(target))
+            .or_else(|| get_window_rect(hwnd_from_u32(target)))
+        {
+            self.maybe_warp_pointer(rect, source_mon_id.as_deref(), Some(&mon_id));
+        }
+        let in_monocle = self
+            .monitors
+            .get(&mon_id)
+            .is_some_and(|m| m.monocle_hwnd.is_some());
+        let dir_label = if previous { "prev" } else { "next" };
+        if in_monocle {
+            let glyph = self.hud_layout_glyph();
+            return CommandReply::ok(format!("focused {dir_label} window")).with_hud(
+                format!("Window {}/{}", next_idx + 1, ring.len()),
+                Some("Monocle".into()),
+                HudTone::Violet,
+                glyph,
+            );
+        }
+        CommandReply::ok(format!("focused {dir_label} window"))
+    }
+
+    /// Back-and-forth focus jump to the previously focused window across any monitor (`Alt+Backspace`).
+    fn cmd_focus_last(&mut self) -> CommandReply {
+        let Some(prev) = self.previous_focused_hwnd else {
+            return CommandReply::ok("no previous window");
+        };
+        let source_mon_id = self
+            .target_hwnd()
+            .and_then(|h| self.hwnd_to_monitor.get(&h).cloned());
+        if !focus_window(prev) {
+            self.previous_focused_hwnd = None;
+            return CommandReply::ok("previous window is no longer available");
+        }
+        self.record_focus(prev);
+        let dest_mon_id = self.hwnd_to_monitor.get(&prev).cloned();
+        if let Some(rect) = get_extended_frame_bounds(hwnd_from_u32(prev))
+            .or_else(|| get_window_rect(hwnd_from_u32(prev)))
+        {
+            self.maybe_warp_pointer(rect, source_mon_id.as_deref(), dest_mon_id.as_deref());
+        }
+        CommandReply::ok("focused previous window")
     }
 
     fn cmd_move(&mut self, dir: Direction) -> CommandReply {
@@ -2046,11 +2479,12 @@ impl Engine {
         self.mark_session_dirty();
         self.reconcile_all(true);
         let _ = focus_window(fg);
+        let glyph = self.hud_layout_glyph();
         CommandReply::ok("promoted tile to primary slot").with_hud(
             "Promoted to Primary",
             None,
             HudTone::Sky,
-            HudGlyph::Dwindle,
+            glyph,
         )
     }
 
@@ -2084,11 +2518,12 @@ impl Engine {
         }
         self.mark_session_dirty();
         self.reconcile_all(true);
+        let glyph = self.hud_layout_glyph();
         CommandReply::ok("rotated tiles").with_hud(
             "Rotated Tiles",
             None,
             HudTone::Sky,
-            HudGlyph::Dwindle,
+            glyph,
         )
     }
 
@@ -2133,17 +2568,15 @@ impl Engine {
         });
         if let Some(h) = target_hwnd {
             let _ = focus_window(h);
-            self.last_focused_hwnd = Some(h);
-            if self.config.settings.mouse_follows_focus {
-                let c = dest.work_area.center();
-                warp_cursor(c.0, c.1);
-            }
+            self.record_focus(h);
+            self.maybe_warp_pointer(dest.work_area, cur_mon_id.as_deref(), Some(&dest.id));
             let name = display_short_name(dest).to_owned();
+            let glyph = self.hud_layout_glyph();
             CommandReply::ok(format!("focused {name}")).with_hud(
                 format!("Focus: {name}"),
                 None,
                 HudTone::Sky,
-                HudGlyph::Dot,
+                glyph,
             )
         } else {
             CommandReply::ok(format!("no tiled windows on {}", display_short_name(dest)))
@@ -2171,11 +2604,12 @@ impl Engine {
         }
         self.mark_session_dirty();
         self.reconcile_all(true);
+        let glyph = self.hud_layout_glyph();
         CommandReply::ok("flipped root split axis").with_hud(
             "Flipped Root Axis",
             None,
             HudTone::Sky,
-            HudGlyph::Dwindle,
+            glyph,
         )
     }
 
@@ -2303,11 +2737,12 @@ impl Engine {
                 self.schedule_async_settle();
             }
             self.mark_session_dirty();
+            let glyph = self.hud_layout_glyph();
             return CommandReply::ok("balanced split").with_hud(
                 "Balanced Split",
                 None,
                 HudTone::Sky,
-                HudGlyph::Dwindle,
+                glyph,
             );
         }
         CommandReply::ok("split already balanced")
@@ -2324,11 +2759,12 @@ impl Engine {
         if self.manual_floats.remove(&hwnd) {
             self.mark_session_dirty();
             self.reconcile_all(true);
+            let glyph = self.hud_layout_glyph();
             CommandReply::ok("tiled window").with_hud(
                 "Tiled Window",
                 None,
                 HudTone::Sky,
-                HudGlyph::Dwindle,
+                glyph,
             )
         } else {
             self.manual_floats.insert(hwnd);
@@ -2337,11 +2773,12 @@ impl Engine {
             }
             self.mark_session_dirty();
             self.reconcile_all(true);
+            let glyph = self.hud_layout_glyph();
             CommandReply::ok("floated window").with_hud(
                 "Floated Window",
                 None,
                 HudTone::Amber,
-                HudGlyph::Dot,
+                glyph,
             )
         }
     }
@@ -2392,6 +2829,179 @@ impl Engine {
         )
     }
 
+    fn cmd_toggle_pin(&mut self) -> CommandReply {
+        let Some(fg) = self.target_hwnd() else {
+            return CommandReply::err("no focused window");
+        };
+        self.toggle_pin_hwnd(fg)
+    }
+
+    pub fn toggle_pin_hwnd(&mut self, hwnd: u32) -> CommandReply {
+        if self.pinned_hwnds.remove(&hwnd) {
+            let _ = set_window_topmost(hwnd, false);
+            self.manual_floats.remove(&hwnd);
+            self.mark_session_dirty();
+            self.reconcile_all(true);
+            let glyph = self.hud_layout_glyph();
+            CommandReply::ok("unpinned window").with_hud(
+                "Unpinned Window",
+                Some("Returned to tiles".into()),
+                HudTone::Sky,
+                glyph,
+            )
+        } else {
+            self.scratchpad.retain(|e| e.hwnd != hwnd);
+            self.pinned_hwnds.insert(hwnd);
+            self.manual_floats.insert(hwnd);
+            if let Some(&orig) = self.original_frames.get(&hwnd) {
+                let _ = restore_window_frame(hwnd, orig);
+            }
+            let _ = set_window_topmost(hwnd, true);
+            self.mark_session_dirty();
+            self.reconcile_all(true);
+            let glyph = self.hud_layout_glyph();
+            CommandReply::ok("pinned window always-on-top").with_hud(
+                "Pinned On Top",
+                Some("Floating above tiles".into()),
+                HudTone::Violet,
+                glyph,
+            )
+        }
+    }
+
+    /// Spaceman Scratchpad (`Alt+Shift+\`): stash focused window into scratchpad (minimized safely),
+    /// or remove an already-stashed window back into normal tiling.
+    fn cmd_scratchpad_mark(&mut self) -> CommandReply {
+        let Some(fg) = self.target_hwnd() else {
+            return CommandReply::err("no focused window");
+        };
+        if let Some(pos) = self.scratchpad.iter().position(|e| e.hwnd == fg) {
+            self.scratchpad.remove(pos);
+            self.manual_floats.remove(&fg);
+            self.mark_session_dirty();
+            self.reconcile_all(true);
+            let glyph = self.hud_layout_glyph();
+            return CommandReply::ok("removed window from scratchpad").with_hud(
+                "Left Scratchpad",
+                Some(format!("{} stashed", self.scratchpad.len())),
+                HudTone::Sky,
+                glyph,
+            );
+        }
+
+        // Release pin if previously pinned.
+        if self.pinned_hwnds.remove(&fg) {
+            let _ = set_window_topmost(fg, false);
+        }
+        let cur_size = get_extended_frame_bounds(hwnd_from_u32(fg))
+            .or_else(|| get_window_rect(hwnd_from_u32(fg)))
+            .map(|r| (r.width, r.height));
+        let label = inspect_single_window(fg, &self.config, &self.displays)
+            .map(|w| w.exe)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "window".to_owned());
+
+        self.manual_floats.insert(fg);
+        self.scratchpad.push(ScratchpadEntry {
+            hwnd: fg,
+            remembered_size: cur_size,
+            shown: false,
+        });
+        let _ = minimize_window(fg);
+        self.mark_session_dirty();
+        self.reconcile_all(true);
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(format!("stashed {label} to scratchpad")).with_hud(
+            "Stashed to Scratchpad",
+            Some(format!("{label} · {} stashed", self.scratchpad.len())),
+            HudTone::Violet,
+            glyph,
+        )
+    }
+
+    /// Spaceman Scratchpad (`Alt+\`): hide the currently shown scratchpad window (rotating it to the
+    /// back) or summon the next stashed window centered at 3/4 of the active display.
+    pub fn cmd_scratchpad_toggle(&mut self) -> CommandReply {
+        // Prune any closed scratchpad windows first.
+        self.scratchpad
+            .retain(|e| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd_from_u32(e.hwnd)) != 0 });
+        if self.scratchpad.is_empty() {
+            return CommandReply::ok("scratchpad is empty").with_hud(
+                "Scratchpad Empty",
+                Some("Alt+Shift+\\ to stash".into()),
+                HudTone::Amber,
+                HudGlyph::Dot,
+            );
+        }
+
+        // If the focused window (or any currently shown scratchpad entry) is visible, hide & rotate it.
+        let fg = self.target_hwnd();
+        let shown_idx = fg
+            .and_then(|h| self.scratchpad.iter().position(|e| e.hwnd == h && e.shown))
+            .or_else(|| {
+                self.scratchpad.iter().position(|e| {
+                    e.shown
+                        && unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd_from_u32(
+                                e.hwnd,
+                            )) == 0
+                        }
+                })
+            });
+
+        if let Some(idx) = shown_idx {
+            let mut entry = self.scratchpad.remove(idx);
+            if let Some(r) = get_extended_frame_bounds(hwnd_from_u32(entry.hwnd))
+                .or_else(|| get_window_rect(hwnd_from_u32(entry.hwnd)))
+            {
+                entry.remembered_size = Some((r.width, r.height));
+            }
+            entry.shown = false;
+            let _ = minimize_window(entry.hwnd);
+            self.scratchpad.push(entry);
+            let glyph = self.hud_layout_glyph();
+            return CommandReply::ok("hid scratchpad window").with_hud(
+                "Scratchpad Hidden",
+                Some(format!("{} stashed", self.scratchpad.len())),
+                HudTone::Amber,
+                glyph,
+            );
+        }
+
+        // Summon front entry centered on active monitor (3/4 default share or remembered size).
+        let (work_area, _, _) = self.active_display_for_hud();
+        let entry = &mut self.scratchpad[0];
+        let target = scratchpad_summon_frame(work_area, entry.remembered_size);
+        let hwnd = entry.hwnd;
+        entry.shown = true;
+        let _ = summon_scratchpad_window(hwnd, target);
+        self.record_focus(hwnd);
+        let label = inspect_single_window(hwnd, &self.config, &self.displays)
+            .map(|w| w.exe)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "window".to_owned());
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(format!("summoned {label} from scratchpad")).with_hud(
+            "Scratchpad",
+            Some(label),
+            HudTone::Violet,
+            glyph,
+        )
+    }
+
+    fn cleanup_pins_and_scratchpad(&mut self) {
+        let pins: Vec<u32> = self.pinned_hwnds.drain().collect();
+        for h in pins {
+            let _ = set_window_topmost(h, false);
+        }
+        let stashed = std::mem::take(&mut self.scratchpad);
+        for e in stashed {
+            if !e.shown {
+                let _ = focus_window(e.hwnd);
+            }
+        }
+    }
+
     fn cmd_toggle_fullscreen(&mut self) -> CommandReply {
         let Some(fg) = self.target_hwnd() else {
             return CommandReply::err("no focused window");
@@ -2400,7 +3010,7 @@ impl Engine {
             return CommandReply::err("focused window is not tiled");
         };
         let enabled = if let Some(mon) = self.monitors.get_mut(&mon_id) {
-            if mon.monocle_hwnd == Some(fg) {
+            if mon.monocle_hwnd.is_some() {
                 mon.monocle_hwnd = None;
                 false
             } else {
@@ -2412,6 +3022,11 @@ impl Engine {
         };
         self.reconcile_all(true);
         let _ = focus_window(fg);
+        let glyph = self.hud_layout_glyph();
+        let tile_n = self
+            .monitors
+            .get(&mon_id)
+            .map_or(0, |m| m.tree.slots().len());
         CommandReply::ok(if enabled {
             "fullscreen layout on"
         } else {
@@ -2419,9 +3034,13 @@ impl Engine {
         })
         .with_hud(
             if enabled { "Monocle On" } else { "Monocle Off" },
-            None,
+            if enabled && tile_n > 1 {
+                Some(format!("{tile_n} stacked · Alt+` to cycle"))
+            } else {
+                None
+            },
             if enabled { HudTone::Violet } else { HudTone::Sky },
-            HudGlyph::Dwindle,
+            glyph,
         )
     }
 
@@ -2503,6 +3122,7 @@ impl Engine {
             let layout = self
                 .config
                 .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+            let tiles = self.normalized_tiles_for_monitor(&d.id);
             displays_out.push(FlyoutDisplayEntry {
                 name: short,
                 match_key,
@@ -2513,6 +3133,7 @@ impl Engine {
                 tile_count,
                 monocle,
                 ignored,
+                tiles,
             });
         }
 
@@ -2522,7 +3143,8 @@ impl Engine {
         for w in live_windows {
             let is_tiled = self.hwnd_to_slot.contains_key(&w.hwnd);
             let is_manual_float = self.manual_floats.contains(&w.hwnd);
-            if !is_tiled && !is_manual_float {
+            let is_pinned = self.pinned_hwnds.contains(&w.hwnd);
+            if !is_tiled && !is_manual_float && !is_pinned {
                 continue;
             }
             let mon_name = w
@@ -2535,11 +3157,12 @@ impl Engine {
                 exe: w.exe,
                 title: w.title,
                 monitor_name: mon_name,
-                floated: is_manual_float && !is_tiled,
+                floated: (is_manual_float || is_pinned) && !is_tiled,
+                pinned: is_pinned,
                 focused: focused_target == Some(w.hwnd),
             });
         }
-        // Tiled windows first, grouped by monitor, then manually floated windows.
+        // Tiled windows first, grouped by monitor, then manually floated/pinned windows.
         windows_out.sort_by(|a, b| {
             a.floated
                 .cmp(&b.floated)
@@ -2559,16 +3182,23 @@ impl Engine {
             version: env!("CARGO_PKG_VERSION"),
             paused: self.paused,
             fullscreen_suppressed: self.fullscreen_suppressed,
+            builtin_paused: self.builtin_paused,
             layout: self.config.settings.layout,
             gaps_inner: self.config.settings.gaps.inner,
             gaps_outer: self.config.settings.gaps.outer,
             single_window_max_width: self.config.settings.single_window_max_width,
             auto_pause_fullscreen: self.config.settings.auto_pause_fullscreen,
+            pause_on_builtin_display: self.config.settings.pause_on_builtin_display,
             restore_on_quit: self.config.settings.restore_on_quit,
             focus_follows_mouse: self.config.settings.focus_follows_mouse,
+            mouse_follows_focus: self.config.settings.mouse_follows_focus,
+            recent_focus: self.config.settings.recent_focus,
             show_hud: self.config.settings.show_hud,
+            hud_position: self.config.settings.hud_position,
             tiled_count: self.hwnd_to_slot.len(),
             manual_float_count: self.manual_floats.len(),
+            pinned_count: self.pinned_hwnds.len(),
+            scratchpad_count: self.scratchpad.len(),
             user_rule_count: self.config.rules.len(),
             user_rules,
             hotkey_count,
@@ -2586,6 +3216,37 @@ impl Engine {
         self.config.settings.show_hud = !self.config.settings.show_hud;
         let state = if self.config.settings.show_hud { "on" } else { "off" };
         self.persist_settings_notice(format!("Action HUD: {state}"))
+    }
+
+    pub fn toggle_hud_position(&mut self) -> String {
+        self.config.settings.hud_position = self.config.settings.hud_position.toggle();
+        self.persist_settings_notice(format!("HUD edge: {}", self.config.settings.hud_position.as_str()))
+    }
+
+    pub fn toggle_recent_focus(&mut self) -> String {
+        self.config.settings.recent_focus = !self.config.settings.recent_focus;
+        let state = if self.config.settings.recent_focus { "on" } else { "off" };
+        self.persist_settings_notice(format!("Recent focus: {state}"))
+    }
+
+    pub fn cycle_mouse_follows_focus(&mut self) -> String {
+        self.config.settings.mouse_follows_focus = self.config.settings.mouse_follows_focus.cycle();
+        self.persist_settings_notice(format!(
+            "Pointer follow: {}",
+            self.config.settings.mouse_follows_focus.as_str()
+        ))
+    }
+
+    pub fn toggle_pause_on_builtin(&mut self) -> String {
+        self.config.settings.pause_on_builtin_display = !self.config.settings.pause_on_builtin_display;
+        if !self.config.settings.pause_on_builtin_display {
+            self.builtin_paused = false;
+        }
+        if !self.paused {
+            self.reconcile_all(true);
+        }
+        let state = if self.config.settings.pause_on_builtin_display { "on" } else { "off" };
+        self.persist_settings_notice(format!("Pause on built-in: {state}"))
     }
 
     pub fn cycle_monitor_layout(&mut self, match_key: &str, current: LayoutMode) -> String {
@@ -2795,20 +3456,26 @@ impl Engine {
             "daemon_running": true,
             "paused": self.paused,
             "fullscreen_suppressed": self.fullscreen_suppressed,
+            "builtin_paused": self.builtin_paused,
             "displays_asleep": self.displays_asleep,
             "layout": self.config.settings.layout.as_str(),
             "displays": self.displays.len(),
             "tiled_windows": self.hwnd_to_slot.len(),
             "managed_windows": self.hwnd_to_slot.len() + self.manual_floats.len(),
             "manual_floats": self.manual_floats.len(),
+            "pinned_windows": self.pinned_hwnds.len(),
+            "scratchpad_windows": self.scratchpad.len(),
             "learned_minimums": self.minimum_sizes.len(),
             "uipi_skipped": self.access_denied_hwnds.len(),
             "proc_cache_entries": self.proc_cache.len(),
             "show_hud": self.config.settings.show_hud,
+            "hud_position": self.config.settings.hud_position.as_str(),
             "auto_pause_fullscreen": self.config.settings.auto_pause_fullscreen,
+            "pause_on_builtin_display": self.config.settings.pause_on_builtin_display,
             "restore_on_quit": self.config.settings.restore_on_quit,
             "focus_follows_mouse": self.config.settings.focus_follows_mouse,
-            "mouse_follows_focus": self.config.settings.mouse_follows_focus,
+            "mouse_follows_focus": self.config.settings.mouse_follows_focus.as_str(),
+            "recent_focus": self.config.settings.recent_focus,
             "single_window_max_width": self.config.settings.single_window_max_width,
             "single_window_max_height": self.config.settings.single_window_max_height,
             "gaps": self.config.settings.gaps,
@@ -2927,6 +3594,8 @@ impl Engine {
                 "tiled": tiled,
                 "floating": !tiled && (manual_float || w.eligibility == WindowEligibility::RuleFloat),
                 "manual_float": manual_float,
+                "pinned": self.pinned_hwnds.contains(&w.hwnd),
+                "in_scratchpad": self.is_in_scratchpad(w.hwnd),
                 "monocle": monocle,
                 "uipi_skipped": uipi_skipped,
                 "focused": focused_hwnd == Some(w.hwnd),
@@ -3224,6 +3893,20 @@ impl Engine {
                 );
             }
             if let Some(dir_s) = dir_raw.as_deref() {
+                if dir_s == "last" || dir_s == "back" {
+                    let reply = self.cmd_focus_last();
+                    return (
+                        reply.ok,
+                        serde_json::json!({
+                            "ok": reply.ok,
+                            "operation": "focus",
+                            "direction": "last",
+                            "message": reply.message,
+                            "focused_hwnd": self.target_hwnd(),
+                        }),
+                        false,
+                    );
+                }
                 if dir_s == "next" || dir_s == "prev" || dir_s == "previous" {
                     let prev = dir_s != "next";
                     if args.get("monitor").is_some()
@@ -3239,7 +3922,18 @@ impl Engine {
                             false,
                         );
                     }
-                    return self.cycle_focus_in_monitor(prev);
+                    let reply = self.cmd_focus_cycle(prev);
+                    return (
+                        reply.ok,
+                        serde_json::json!({
+                            "ok": reply.ok,
+                            "operation": "focus",
+                            "direction": if prev { "prev" } else { "next" },
+                            "focused_hwnd": self.target_hwnd(),
+                            "message": reply.message,
+                        }),
+                        false,
+                    );
                 }
                 match Direction::from_str(dir_s) {
                     Ok(dir) => {
@@ -3341,59 +4035,6 @@ impl Engine {
         (
             false,
             serde_json::json!({ "ok": false, "error": "invalid_operation", "operation": op, "expected": ["focus", "swap", "move", "rotate"] }),
-            false,
-        )
-    }
-
-    fn cycle_focus_in_monitor(&mut self, previous: bool) -> (bool, serde_json::Value, bool) {
-        let Some(mon_id) = self.resolve_monitor_id(None) else {
-            return (
-                false,
-                serde_json::json!({ "ok": false, "error": "no_active_monitor" }),
-                false,
-            );
-        };
-        let slots = self
-            .monitors
-            .get(&mon_id)
-            .map(|m| m.tree.slots())
-            .unwrap_or_default();
-        if slots.is_empty() {
-            return (
-                true,
-                serde_json::json!({ "ok": true, "message": "no tiled windows on active monitor" }),
-                false,
-            );
-        }
-        let cur_slot = self
-            .target_hwnd()
-            .and_then(|h| self.hwnd_to_slot.get(&h).copied());
-        let idx = cur_slot
-            .and_then(|s| slots.iter().position(|&cand| cand == s))
-            .unwrap_or(0);
-        let next_idx = if previous {
-            (idx + slots.len() - 1) % slots.len()
-        } else {
-            (idx + 1) % slots.len()
-        };
-        if let Some(&hwnd) = self.slot_to_hwnd.get(&slots[next_idx]) {
-            let msg = self.focus_specific_hwnd(hwnd);
-            return (
-                true,
-                serde_json::json!({
-                    "ok": true,
-                    "operation": "focus",
-                    "direction": if previous { "prev" } else { "next" },
-                    "hwnd": hwnd,
-                    "hwnd_hex": format!("{:#010x}", hwnd),
-                    "message": msg,
-                }),
-                false,
-            );
-        }
-        (
-            false,
-            serde_json::json!({ "ok": false, "error": "slot_hwnd_missing" }),
             false,
         )
     }
@@ -3523,6 +4164,20 @@ impl Engine {
             .trim()
             .to_ascii_lowercase();
 
+        if action == "scratchpad_toggle" {
+            let reply = self.cmd_scratchpad_toggle();
+            return (
+                reply.ok,
+                serde_json::json!({
+                    "ok": reply.ok,
+                    "action": "scratchpad_toggle",
+                    "scratchpad_count": self.scratchpad.len(),
+                    "message": reply.message,
+                }),
+                false,
+            );
+        }
+
         let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
             return (
                 false,
@@ -3532,6 +4187,53 @@ impl Engine {
         };
 
         match action.as_str() {
+            "pin" => {
+                if self.pinned_hwnds.contains(&hwnd) {
+                    return (
+                        true,
+                        serde_json::json!({ "ok": true, "action": "pin", "hwnd": hwnd, "pinned": true, "message": "already pinned" }),
+                        false,
+                    );
+                }
+                let reply = self.toggle_pin_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "pin", "hwnd": hwnd, "pinned": self.pinned_hwnds.contains(&hwnd), "message": reply.message }),
+                    false,
+                )
+            }
+            "unpin" => {
+                if !self.pinned_hwnds.contains(&hwnd) {
+                    return (
+                        true,
+                        serde_json::json!({ "ok": true, "action": "unpin", "hwnd": hwnd, "pinned": false, "message": "not pinned" }),
+                        false,
+                    );
+                }
+                let reply = self.toggle_pin_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "unpin", "hwnd": hwnd, "pinned": self.pinned_hwnds.contains(&hwnd), "message": reply.message }),
+                    false,
+                )
+            }
+            "toggle_pin" => {
+                let reply = self.toggle_pin_hwnd(hwnd);
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "toggle_pin", "hwnd": hwnd, "pinned": self.pinned_hwnds.contains(&hwnd), "message": reply.message }),
+                    false,
+                )
+            }
+            "scratchpad_mark" => {
+                let _ = self.focus_specific_hwnd(hwnd);
+                let reply = self.cmd_scratchpad_mark();
+                (
+                    reply.ok,
+                    serde_json::json!({ "ok": reply.ok, "action": "scratchpad_mark", "hwnd": hwnd, "scratchpad_count": self.scratchpad.len(), "message": reply.message }),
+                    false,
+                )
+            }
             "float" => {
                 let remember = args
                     .get("remember")
@@ -4354,6 +5056,7 @@ impl Engine {
                     .as_deref()
                 {
                     Some("float") => Some(config::RuleAction::Float),
+                    Some("pin") => Some(config::RuleAction::Pin),
                     Some("tile") => Some(config::RuleAction::Tile),
                     Some("ignore") => Some(config::RuleAction::Ignore),
                     Some(other) => {
@@ -4504,12 +5207,40 @@ impl Engine {
                     self.config.settings.focus_follows_mouse = v;
                     updated.push("focus_follows_mouse");
                 }
+                if let Some(mff) = src.get("mouse_follows_focus") {
+                    if let Some(b) = mff.as_bool() {
+                        self.config.settings.mouse_follows_focus = if b {
+                            MouseFollowsFocus::Window
+                        } else {
+                            MouseFollowsFocus::Off
+                        };
+                        updated.push("mouse_follows_focus");
+                    } else if let Some(s) = mff.as_str().and_then(MouseFollowsFocus::parse) {
+                        self.config.settings.mouse_follows_focus = s;
+                        updated.push("mouse_follows_focus");
+                    }
+                }
+                if let Some(v) = src.get("recent_focus").and_then(serde_json::Value::as_bool) {
+                    self.config.settings.recent_focus = v;
+                    updated.push("recent_focus");
+                }
                 if let Some(v) = src
-                    .get("mouse_follows_focus")
+                    .get("pause_on_builtin_display")
                     .and_then(serde_json::Value::as_bool)
                 {
-                    self.config.settings.mouse_follows_focus = v;
-                    updated.push("mouse_follows_focus");
+                    self.config.settings.pause_on_builtin_display = v;
+                    if !v {
+                        self.builtin_paused = false;
+                    }
+                    updated.push("pause_on_builtin_display");
+                }
+                if let Some(v) = src
+                    .get("hud_position")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(HudPosition::parse)
+                {
+                    self.config.settings.hud_position = v;
+                    updated.push("hud_position");
                 }
                 if let Some(v) = src
                     .get("auto_pause_fullscreen")
@@ -4667,12 +5398,18 @@ fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {
     }
 
     let ordered_keys: &[(&str, &str)] = &[
+        ("alt+`", "Cycle next window (tiles + floats)"),
+        ("alt+shift+`", "Cycle previous window"),
+        ("alt+backspace", "Focus previous window (back & forth)"),
         ("alt+shift+enter", "Promote tile to primary slot"),
         ("alt+shift+/", "Rotate tiles on monitor"),
         ("alt+shift+n", "Focus next monitor"),
         ("alt+shift+space", "Toggle float on focused tile"),
         ("alt+ctrl+space", "Float & remember app rule"),
-        ("alt+shift+f", "Toggle fullscreen / monocle"),
+        ("alt+shift+t", "Pin / unpin window always-on-top"),
+        ("alt+\\", "Summon / hide Scratchpad window"),
+        ("alt+shift+\\", "Send window to / from Scratchpad"),
+        ("alt+shift+f", "Toggle stacked Monocle fullscreen"),
         ("alt+/", "Flip root split axis"),
         ("alt+-", "Shrink focused tile"),
         ("alt+=", "Grow focused tile"),
@@ -4755,4 +5492,41 @@ fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str) -> Option
                     "built-in" | "builtin" | "built-in display" | "internal"
                 ))
     })
+}
+
+/// Exact Spaceman `scratchpad::summon_frame` geometry: centered on `area` at remembered size or
+/// 3/4 of the display, clamped to `[320x240, area]`.
+#[must_use]
+fn scratchpad_summon_frame(area: Rect, size: Option<(i32, i32)>) -> Rect {
+    let (w, h) = size.unwrap_or((area.width * 3 / 4, area.height * 3 / 4));
+    let w = w.max(320).min(area.width);
+    let h = h.max(240).min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratchpad_summon_frame_centers_at_three_quarters_and_clamps() {
+        let area = Rect::new(0, 32, 3840, 2128);
+        assert_eq!(
+            scratchpad_summon_frame(area, None),
+            Rect::new(480, 298, 2880, 1596)
+        );
+        assert_eq!(
+            scratchpad_summon_frame(area, Some((1200, 800))),
+            Rect::new(1320, 696, 1200, 800)
+        );
+        assert_eq!(
+            scratchpad_summon_frame(area, Some((9999, 9999))),
+            area
+        );
+    }
 }

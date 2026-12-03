@@ -1126,7 +1126,7 @@ pub fn tools_spec() -> Vec<Value> {
             "Focus or swap tiled windows directionally (left/right/up/down/next/prev), focus/swap by HWND or app name, focus next/prev monitor, or rotate tiles.",
             json!({
                 "operation": { "type": "string", "enum": ["focus", "swap", "move", "rotate"], "description": "Operation to perform (default focus)" },
-                "direction": { "type": "string", "enum": ["left", "right", "up", "down", "next", "prev"], "description": "Spatial or tree-order direction" },
+                "direction": { "type": "string", "enum": ["left", "right", "up", "down", "next", "prev", "last"], "description": "Spatial, tree-order, or back-and-forth direction" },
                 "hwnd": { "type": ["integer", "string"], "description": "Target window HWND (decimal integer or 0x... hex string)" },
                 "target_hwnd": { "type": ["integer", "string"], "description": "Second HWND for direct two-window swap" },
                 "app": { "type": "string", "description": "Executable name substring (e.g. 'code.exe' or 'chrome')" },
@@ -1144,7 +1144,7 @@ pub fn tools_spec() -> Vec<Value> {
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["float", "unfloat", "toggle_float", "move_to_monitor", "resize_ratio", "promote_master", "toggle_fullscreen", "close_excluded_check"],
+                    "enum": ["float", "unfloat", "toggle_float", "pin", "unpin", "toggle_pin", "scratchpad_toggle", "scratchpad_mark", "move_to_monitor", "resize_ratio", "promote_master", "toggle_fullscreen", "close_excluded_check"],
                     "description": "Window action to execute"
                 },
                 "hwnd": { "type": ["integer", "string"], "description": "Optional window HWND (defaults to focused window)" },
@@ -1219,7 +1219,7 @@ pub fn tools_spec() -> Vec<Value> {
                 "class": { "type": "string", "description": "Win32 window class name" },
                 "title_contains": { "type": "string", "description": "Case-insensitive window title substring" },
                 "aumid": { "type": "string", "description": "UWP Application User Model ID substring" },
-                "rule_action": { "type": "string", "enum": ["float", "tile", "ignore"], "description": "Rule effect for add_rule / set_float_rule" },
+                "rule_action": { "type": "string", "enum": ["float", "pin", "tile", "ignore"], "description": "Rule effect for add_rule / set_float_rule" },
                 "monitor": { "type": "string", "description": "Target monitor name/'Built-in' for app routing or monitor ignore" },
                 "index": { "type": "integer", "minimum": 0, "description": "0-based rule index for remove_rule / remove_ignore" }
             }),
@@ -1244,10 +1244,13 @@ pub fn tools_spec() -> Vec<Value> {
                         "inner_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
                         "outer_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
                         "show_hud": { "type": "boolean" },
+                        "hud_position": { "type": "string", "enum": ["top", "bottom"] },
                         "auto_pause_fullscreen": { "type": "boolean" },
+                        "pause_on_builtin_display": { "type": "boolean" },
                         "restore_on_quit": { "type": "boolean" },
                         "focus_follows_mouse": { "type": "boolean" },
-                        "mouse_follows_focus": { "type": "boolean" },
+                        "mouse_follows_focus": { "type": ["string", "boolean"], "enum": ["off", "display", "window", true, false] },
+                        "recent_focus": { "type": "boolean" },
                         "use_default_rules": { "type": "boolean" },
                         "preview_opacity": { "type": "integer", "minimum": 0, "maximum": 255 },
                         "preview_color": { "type": "string" },
@@ -1983,6 +1986,7 @@ fn standalone_rules_tool(args: &Value) -> (bool, Value) {
             } else {
                 match args.get("rule_action").and_then(Value::as_str) {
                     Some("float") => Some(RuleAction::Float),
+                    Some("pin") => Some(RuleAction::Pin),
                     Some("tile") => Some(RuleAction::Tile),
                     Some("ignore") => Some(RuleAction::Ignore),
                     None if action == "set_float_rule" => Some(RuleAction::Float),
@@ -2091,6 +2095,30 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
             }
             if let Some(v) = src.get("show_hud").and_then(Value::as_bool) {
                 cfg.settings.show_hud = v;
+            }
+            if let Some(v) = src
+                .get("hud_position")
+                .and_then(Value::as_str)
+                .and_then(config::HudPosition::parse)
+            {
+                cfg.settings.hud_position = v;
+            }
+            if let Some(v) = src.get("recent_focus").and_then(Value::as_bool) {
+                cfg.settings.recent_focus = v;
+            }
+            if let Some(v) = src.get("pause_on_builtin_display").and_then(Value::as_bool) {
+                cfg.settings.pause_on_builtin_display = v;
+            }
+            if let Some(mff) = src.get("mouse_follows_focus") {
+                if let Some(b) = mff.as_bool() {
+                    cfg.settings.mouse_follows_focus = if b {
+                        config::MouseFollowsFocus::Window
+                    } else {
+                        config::MouseFollowsFocus::Off
+                    };
+                } else if let Some(s) = mff.as_str().and_then(config::MouseFollowsFocus::parse) {
+                    cfg.settings.mouse_follows_focus = s;
+                }
             }
             if let Some(v) = src.get("auto_pause_fullscreen").and_then(Value::as_bool) {
                 cfg.settings.auto_pause_fullscreen = v;

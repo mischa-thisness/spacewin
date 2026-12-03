@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
-    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
+    VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +121,7 @@ fn parse_vk(token: &str) -> Result<u32, String> {
         "space" => VK_SPACE as u32,
         "enter" | "return" => VK_RETURN as u32,
         "tab" => VK_TAB as u32,
+        "backspace" | "back" => VK_BACK as u32,
         "esc" | "escape" => VK_ESCAPE as u32,
         "left" => VK_LEFT as u32,
         "up" => VK_UP as u32,

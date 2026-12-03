@@ -40,8 +40,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 
+use crate::config::{HudPosition, MouseFollowsFocus};
 use crate::core::LayoutMode;
 use crate::engine::FlyoutSnapshot;
+use crate::win32::tray::NormalizedTile;
 
 pub const WM_FLYOUT_ACTION: u32 = WM_APP + 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -68,9 +70,14 @@ pub enum FlyoutAction {
     AdjustOuterGap(i32),
     SetSingleMaxWidth(i32),
     ToggleAutoPauseFullscreen,
+    TogglePauseOnBuiltin,
     ToggleRestoreOnQuit,
     ToggleFocusFollowsMouse,
+    CycleMouseFollowsFocus,
+    ToggleRecentFocus,
     ToggleShowHud,
+    ToggleHudPosition,
+    ScratchpadToggle,
     CycleMonitorLayout(String, LayoutMode),
     ToggleMonitorIgnore(String, bool),
     RemoveUserRule(usize),
@@ -80,6 +87,7 @@ pub enum FlyoutAction {
     FlipAxis,
     FocusWindow(u32),
     ToggleFloatWindow(u32),
+    TogglePinWindow(u32),
     FloatRememberWindow(u32),
     Refresh,
     OpenConfig,
@@ -419,7 +427,7 @@ fn compute_desired_height_dip(tab: FlyoutTab, snap: Option<&FlyoutSnapshot>) -> 
             } else {
                 0.0
             };
-            466.0 + err_extra
+            528.0 + err_extra
         }
         FlyoutTab::Windows => {
             let Some(s) = snap else {
@@ -1214,6 +1222,8 @@ fn draw_flyout_ui(
         (AMBER_SOFT, AMBER, "Paused")
     } else if snap.fullscreen_suppressed {
         (VIOLET_SOFT, VIOLET, "Game Active")
+    } else if snap.builtin_paused {
+        (AMBER_SOFT, AMBER, "Built-in Pause")
     } else {
         (ACCENT_SOFT_BG, ACCENT_SKY, "Active")
     };
@@ -1241,13 +1251,19 @@ fn draw_flyout_ui(
         DT_CENTER,
     );
 
+    let sp_suffix = if snap.scratchpad_count > 0 {
+        format!(" · {} stash", snap.scratchpad_count)
+    } else {
+        String::new()
+    };
     let sub = format!(
-        "{} · {} display{} · {} tile{}",
+        "{} · {} display{} · {} tile{}{}",
         state_label,
         snap.displays.len(),
         if snap.displays.len() == 1 { "" } else { "s" },
         snap.tiled_count,
-        if snap.tiled_count == 1 { "" } else { "s" }
+        if snap.tiled_count == 1 { "" } else { "s" },
+        sp_suffix
     );
     c.text(
         &sub,
@@ -1259,6 +1275,20 @@ fn draw_flyout_ui(
 
     // Primary Pause/Resume pill on right
     let pause_rect = DipRect::new(w - PAD_DIP - 88.0, 18.0, 88.0, 28.0);
+    if snap.scratchpad_count > 0 {
+        let sp_rect = DipRect::new(pause_rect.x - 74.0, 21.0, 68.0, 22.0);
+        draw_button(
+            c,
+            f,
+            sp_rect,
+            &format!("Stash ({})", snap.scratchpad_count),
+            false,
+            hovered,
+            pressed,
+            regions,
+            HitTarget::Action(FlyoutAction::ScratchpadToggle),
+        );
+    }
     let pause_idx = push_region(regions, pause_rect, HitTarget::Action(FlyoutAction::TogglePause));
     let pause_is_hov = hovered == Some(pause_idx);
     let pause_is_prs = pressed == Some(pause_idx);
@@ -1651,7 +1681,7 @@ fn draw_control_tab(
     y += sp_card.h + 10.0;
 
     // --- Behavior Toggles Card ---
-    let tog_card = DipRect::new(x, y, w, 130.0);
+    let tog_card = DipRect::new(x, y, w, 192.0);
     c.rounded_rect(tog_card, 10.0, BG_CARD, Some(BORDER_SUBTLE));
     draw_toggle_row(
         c,
@@ -1672,9 +1702,9 @@ fn draw_control_tab(
         x + 12.0,
         y + 36.0,
         w - 24.0,
-        "Restore window frames on quit",
-        snap.restore_on_quit,
-        FlyoutAction::ToggleRestoreOnQuit,
+        "Recency-aware directional focus",
+        snap.recent_focus,
+        FlyoutAction::ToggleRecentFocus,
         hovered,
         regions,
     );
@@ -1685,9 +1715,9 @@ fn draw_control_tab(
         x + 12.0,
         y + 68.0,
         w - 24.0,
-        "Focus follows mouse",
-        snap.focus_follows_mouse,
-        FlyoutAction::ToggleFocusFollowsMouse,
+        "Restore window frames on quit",
+        snap.restore_on_quit,
+        FlyoutAction::ToggleRestoreOnQuit,
         hovered,
         regions,
     );
@@ -1698,11 +1728,82 @@ fn draw_control_tab(
         x + 12.0,
         y + 100.0,
         w - 24.0,
-        "Show transient Action HUD",
-        snap.show_hud,
-        FlyoutAction::ToggleShowHud,
+        "Focus follows mouse",
+        snap.focus_follows_mouse,
+        FlyoutAction::ToggleFocusFollowsMouse,
         hovered,
         regions,
+    );
+    c.hline(x + 12.0, y + 130.0, w - 24.0, BORDER_SUBTLE);
+    // Row 5: Action HUD toggle + Top/Bottom edge pill (Spaceman hud_position parity)
+    c.text(
+        "Action HUD",
+        DipRect::new(x + 12.0, y + 132.0, 120.0, 28.0),
+        f.body,
+        TEXT_PRIMARY,
+        DT_LEFT,
+    );
+    let edge_label = match snap.hud_position {
+        HudPosition::Top => "Top",
+        HudPosition::Bottom => "Bottom",
+    };
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + w - 118.0, y + 135.0, 56.0, 22.0),
+        edge_label,
+        false,
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::ToggleHudPosition),
+    );
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + w - 58.0, y + 135.0, 46.0, 22.0),
+        if snap.show_hud { "On" } else { "Off" },
+        snap.show_hud,
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::ToggleShowHud),
+    );
+    c.hline(x + 12.0, y + 162.0, w - 24.0, BORDER_SUBTLE);
+    // Row 6: Pointer Follow mode (Off / Display / Window) + Built-in Pause pill
+    c.text(
+        "Pointer / Built-in",
+        DipRect::new(x + 12.0, y + 164.0, 130.0, 26.0),
+        f.body,
+        TEXT_PRIMARY,
+        DT_LEFT,
+    );
+    let mff_label = match snap.mouse_follows_focus {
+        MouseFollowsFocus::Off => "Follow: Off",
+        MouseFollowsFocus::Display => "Follow: Disp",
+        MouseFollowsFocus::Window => "Follow: Win",
+    };
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + w - 180.0, y + 166.0, 86.0, 22.0),
+        mff_label,
+        snap.mouse_follows_focus.is_enabled(),
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::CycleMouseFollowsFocus),
+    );
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + w - 90.0, y + 166.0, 78.0, 22.0),
+        if snap.pause_on_builtin_display { "Built-in Off" } else { "Built-in On" },
+        snap.pause_on_builtin_display,
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::TogglePauseOnBuiltin),
     );
 }
 
@@ -1756,15 +1857,19 @@ fn draw_windows_tab(
             if i > 0 {
                 c.hline(x + 12.0, dy, w - 24.0, BORDER_SUBTLE);
             }
-            c.circle(
-                x + 18.0,
-                dy + 17.0,
-                3.5,
-                if d.ignored { TEXT_MUTED } else { ACCENT_SKY },
+            draw_live_mini_layout(
+                c,
+                x + 10.0,
+                dy + 9.0,
+                22.0,
+                16.0,
+                &d.tiles,
+                d.monocle,
+                d.ignored || snap.paused,
             );
             c.text(
                 &d.name,
-                DipRect::new(x + 28.0, dy + 2.0, 128.0, 16.0),
+                DipRect::new(x + 38.0, dy + 2.0, 122.0, 16.0),
                 f.small_semi,
                 if d.ignored { TEXT_SECONDARY } else { TEXT_PRIMARY },
                 DT_LEFT,
@@ -1772,7 +1877,7 @@ fn draw_windows_tab(
             let spec = format!("{}×{} · {}%", d.width, d.height, d.scale_pct);
             c.text(
                 &spec,
-                DipRect::new(x + 28.0, dy + 17.0, 128.0, 14.0),
+                DipRect::new(x + 38.0, dy + 17.0, 122.0, 14.0),
                 f.small,
                 TEXT_MUTED,
                 DT_LEFT,
@@ -1890,12 +1995,18 @@ fn draw_windows_tab(
                 row_r.x + 12.0,
                 row_r.y + 20.0,
                 3.5,
-                if win.floated { AMBER } else { ACCENT_SKY },
+                if win.pinned {
+                    VIOLET
+                } else if win.floated {
+                    AMBER
+                } else {
+                    ACCENT_SKY
+                },
             );
 
             // Text area (leaves room for action pills on right)
-            let right_reserve = if win.floated { 56.0 } else { 104.0 };
-            let text_w = (row_r.w - 24.0 - right_reserve).max(80.0);
+            let right_reserve = if win.floated { 96.0 } else { 142.0 };
+            let text_w = (row_r.w - 24.0 - right_reserve).max(70.0);
             let title = if win.title.is_empty() {
                 win.exe.as_str()
             } else {
@@ -1912,19 +2023,43 @@ fn draw_windows_tab(
                 "{} · {}{}",
                 win.exe,
                 win.monitor_name,
-                if win.floated { " · Floating" } else { "" }
+                if win.pinned {
+                    " · Pinned"
+                } else if win.floated {
+                    " · Floating"
+                } else {
+                    ""
+                }
             );
             c.text(
                 &meta,
                 DipRect::new(row_r.x + 22.0, row_r.y + 21.0, text_w, 14.0),
                 f.small,
-                if win.floated { AMBER } else { TEXT_MUTED },
+                if win.pinned {
+                    VIOLET
+                } else if win.floated {
+                    AMBER
+                } else {
+                    TEXT_MUTED
+                },
                 DT_LEFT,
             );
 
             // Action pills
             if visible_in_clip {
                 if win.floated {
+                    let pin_r = DipRect::new(row_r.x + row_r.w - 92.0, row_r.y + 9.0, 38.0, 22.0);
+                    draw_button(
+                        c,
+                        f,
+                        pin_r,
+                        if win.pinned { "Unpin" } else { "Pin" },
+                        win.pinned,
+                        hovered,
+                        pressed,
+                        regions,
+                        HitTarget::Action(FlyoutAction::TogglePinWindow(win.hwnd)),
+                    );
                     let tile_r = DipRect::new(row_r.x + row_r.w - 50.0, row_r.y + 9.0, 42.0, 22.0);
                     draw_button(
                         c,
@@ -1938,6 +2073,18 @@ fn draw_windows_tab(
                         HitTarget::Action(FlyoutAction::ToggleFloatWindow(win.hwnd)),
                     );
                 } else {
+                    let pin_r = DipRect::new(row_r.x + row_r.w - 136.0, row_r.y + 9.0, 34.0, 22.0);
+                    draw_button(
+                        c,
+                        f,
+                        pin_r,
+                        "Pin",
+                        false,
+                        hovered,
+                        pressed,
+                        regions,
+                        HitTarget::Action(FlyoutAction::TogglePinWindow(win.hwnd)),
+                    );
                     let float_r = DipRect::new(row_r.x + row_r.w - 98.0, row_r.y + 9.0, 44.0, 22.0);
                     draw_button(
                         c,
@@ -2195,6 +2342,47 @@ fn draw_button(
     };
     c.rounded_rect(r, 7.0, bg, border);
     c.text(label, r, f.small_semi, fg, DT_CENTER);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_live_mini_layout(
+    c: &mut Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tiles: &[NormalizedTile],
+    monocle: bool,
+    muted: bool,
+) {
+    let border = if muted {
+        TEXT_MUTED
+    } else if monocle {
+        VIOLET
+    } else {
+        TEXT_SECONDARY
+    };
+    if monocle && !muted {
+        c.rounded_rect(DipRect::new(x, y, w, h), 3.0, VIOLET, Some(VIOLET));
+        return;
+    }
+    c.rounded_rect(DipRect::new(x, y, w, h), 3.0, BG_TRACK, Some(border));
+    if muted || tiles.is_empty() {
+        return;
+    }
+    let pad = 2.0;
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = (w - pad * 2.0).max(2.0);
+    let ih = (h - pad * 2.0).max(2.0);
+    for t in tiles {
+        let tx = ix + (f32::from(t.x) / 1000.0) * iw;
+        let ty = iy + (f32::from(t.y) / 1000.0) * ih;
+        let tw = ((f32::from(t.w) / 1000.0) * iw - 1.0).max(1.5);
+        let th = ((f32::from(t.h) / 1000.0) * ih - 1.0).max(1.5);
+        let fill = if t.focused { ACCENT_SKY } else { BORDER_STRONG };
+        c.rounded_rect(DipRect::new(tx, ty, tw, th), 1.0, fill, None);
+    }
 }
 
 fn draw_dwindle_glyph(c: &mut Canvas<'_>, x: f32, y: f32, size: f32, accent: Rgb) {

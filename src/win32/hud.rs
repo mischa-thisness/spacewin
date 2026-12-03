@@ -26,7 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::config::HudPosition;
 use crate::core::Rect;
+use crate::win32::tray::NormalizedTile;
 
 const HUD_TTL: Duration = Duration::from_millis(850);
 
@@ -39,11 +41,16 @@ pub enum HudTone {
     Coral,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HudGlyph {
     Dwindle,
     Columns,
     Dot,
+    LiveLayout {
+        tiles: Vec<NormalizedTile>,
+        monocle: bool,
+        paused: bool,
+    },
 }
 
 pub struct ActionHud {
@@ -149,17 +156,19 @@ impl ActionHud {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         work_area: Rect,
         dpi: u32,
+        position: HudPosition,
         title: &str,
         subtitle: Option<&str>,
         tone: HudTone,
-        glyph: HudGlyph,
+        glyph: &HudGlyph,
     ) {
         let scale = ((dpi.max(72)) as f32) / 96.0;
-        if render_hud_capsule(self.hwnd, work_area, scale, title, subtitle, tone, glyph) {
+        if render_hud_capsule(self.hwnd, work_area, scale, position, title, subtitle, tone, glyph) {
             if !self.visible {
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -276,10 +285,11 @@ fn render_hud_capsule(
     hwnd: HWND,
     work_area: Rect,
     scale: f32,
+    position: HudPosition,
     title: &str,
     subtitle: Option<&str>,
     tone: HudTone,
-    glyph: HudGlyph,
+    glyph: &HudGlyph,
 ) -> bool {
     unsafe {
         let mem_dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -412,6 +422,50 @@ fn render_hud_capsule(
                     (0xE2, 0xE8, 0xF0),
                 );
             }
+            HudGlyph::LiveLayout {
+                tiles,
+                monocle,
+                paused,
+            } => {
+                // Spaceman-style miniature live layout glyph (20×14 DIPs, highlighting focused tile!)
+                let lw = (20.0 * scale).round() as i32;
+                let lh = (14.0 * scale).round() as i32;
+                let lx = (12.0 * scale).round() as i32;
+                let ly = (h - lh) / 2;
+                let bw = (1.5 * scale).round().max(1.0) as i32;
+                let frame_rgb = if *paused { (0x8E, 0x8E, 0x93) } else { (0xE2, 0xE8, 0xF0) };
+                if *monocle && !*paused {
+                    fill_opaque_rect(pixels, w, h, Rect::new(lx, ly, lw, lh), accent);
+                } else {
+                    // Frame border
+                    fill_opaque_rect(pixels, w, h, Rect::new(lx, ly, lw, bw), frame_rgb);
+                    fill_opaque_rect(pixels, w, h, Rect::new(lx, ly + lh - bw, lw, bw), frame_rgb);
+                    fill_opaque_rect(pixels, w, h, Rect::new(lx, ly, bw, lh), frame_rgb);
+                    fill_opaque_rect(pixels, w, h, Rect::new(lx + lw - bw, ly, bw, lh), frame_rgb);
+                    if *paused {
+                        let bar_w = (2.0 * scale).round().max(2.0) as i32;
+                        let bar_h = (6.0 * scale).round().max(4.0) as i32;
+                        let gap = (2.5 * scale).round().max(2.0) as i32;
+                        let bx = lx + (lw - (bar_w * 2 + gap)) / 2;
+                        let by = ly + (lh - bar_h) / 2;
+                        fill_opaque_rect(pixels, w, h, Rect::new(bx, by, bar_w, bar_h), accent);
+                        fill_opaque_rect(pixels, w, h, Rect::new(bx + bar_w + gap, by, bar_w, bar_h), accent);
+                    } else {
+                        let ix = lx + bw + 1;
+                        let iy = ly + bw + 1;
+                        let iw = (lw - (bw + 1) * 2).max(2);
+                        let ih = (lh - (bw + 1) * 2).max(2);
+                        for t in tiles {
+                            let tx = ix + ((i32::from(t.x) * iw) / 1000);
+                            let ty = iy + ((i32::from(t.y) * ih) / 1000);
+                            let tw = ((i32::from(t.w) * iw) / 1000 - 1).max(1);
+                            let th = ((i32::from(t.h) * ih) / 1000 - 1).max(1);
+                            let col = if t.focused { accent } else { (0x4A, 0x58, 0x70) };
+                            fill_opaque_rect(pixels, w, h, Rect::new(tx, ty, tw, th), col);
+                        }
+                    }
+                }
+            }
             HudGlyph::Dot => {
                 let dot_cx = 20.0 * scale;
                 let dot_cy = (h as f32) * 0.5;
@@ -485,7 +539,11 @@ fn render_hud_capsule(
         }
 
         let dst_x = work_area.x + (work_area.width - w) / 2;
-        let dst_y = work_area.y + (16.0 * scale).round() as i32;
+        let edge_pad = (16.0 * scale).round() as i32;
+        let dst_y = match position {
+            HudPosition::Top => work_area.y + edge_pad,
+            HudPosition::Bottom => (work_area.y + work_area.height - h - edge_pad).max(work_area.y + edge_pad),
+        };
         let dst_pt = POINT { x: dst_x, y: dst_y };
         let size = SIZE { cx: w, cy: h };
         let src_pt = POINT { x: 0, y: 0 };
