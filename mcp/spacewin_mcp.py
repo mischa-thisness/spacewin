@@ -966,6 +966,25 @@ AGENT_PROTECTED_SETTINGS = (
     "agent_expose_titles",
 )
 
+# Settings spacewin_config set applies (mirrors agent_server::AGENT_WRITABLE_SETTINGS, which the
+# daemon and spacewin.exe --mcp share); the tool schema lists exactly these.
+AGENT_WRITABLE_SETTINGS = (
+    "layout",
+    "single_window_max_width",
+    "single_window_max_height",
+    "resize_step",
+    "inner_gap",
+    "outer_gap",
+    "focus_follows_mouse",
+    "mouse_follows_focus",
+    "auto_pause_fullscreen",
+    "restore_on_quit",
+    "use_default_rules",
+    "show_hud",
+    "preview_opacity",
+    "preview_color",
+)
+
 
 def remote_token_is_strong(token: str) -> bool:
     t = (token or "").strip()
@@ -2107,7 +2126,26 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "Read ~/.config/spacewin/config.toml (secret tokens automatically redacted), update settings (gaps, single_window_max_width, show_hud, auto_pause_fullscreen, etc.), or hot-reload from disk. The agent_* access settings (agent_mcp_enabled, agent_mcp_port, agent_bind_host, agent_remote_token, agent_allow_plaintext_remote, agent_expose_titles) are refused: only the user can change them by editing config.toml.",
         {
             "action": {"type": "string", "enum": ["get", "set", "reload"]},
-            "settings": {"type": "object"},
+            "settings": {
+                "type": "object",
+                "description": "Settings object to update when action=set",
+                "properties": {
+                    "layout": {"type": "string", "enum": ["dwindle", "columns"]},
+                    "single_window_max_width": {"type": "integer", "minimum": 0, "maximum": 3840},
+                    "single_window_max_height": {"type": "integer", "minimum": 0, "maximum": 2160},
+                    "resize_step": {"type": "integer", "minimum": 10, "maximum": 500},
+                    "inner_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+                    "outer_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+                    "show_hud": {"type": "boolean"},
+                    "auto_pause_fullscreen": {"type": "boolean"},
+                    "restore_on_quit": {"type": "boolean"},
+                    "focus_follows_mouse": {"type": "boolean"},
+                    "mouse_follows_focus": {"type": "boolean"},
+                    "use_default_rules": {"type": "boolean"},
+                    "preview_opacity": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "preview_color": {"type": "string"},
+                },
+            },
         },
         required=["action"],
         read_only=False,
@@ -2316,6 +2354,67 @@ def _opt_str(args: Dict[str, Any], key: str) -> Optional[str]:
         return None
     s = str(v).strip()
     return s if s else None
+
+
+def _arg_given(args: Dict[str, Any], key: str) -> bool:
+    """Whether args names key with a value other than None, False or an empty string."""
+    v = args.get(key)
+    if v is None or v is False:
+        return False
+    if isinstance(v, str):
+        return bool(v.strip())
+    return True
+
+
+# Window-targeting arguments the pipe commands cannot honour: they act on the foreground window.
+_TARGET_ARGS = ("hwnd", "target_hwnd", "app", "exe", "title_contains")
+
+
+def _requires_live_daemon(tool: str, unsupported: List[str]) -> Tuple[bool, Dict[str, Any]]:
+    """Refuse a fallback call the pipe / config.toml path cannot do with the daemon's meaning.
+    Mirrors agent_server::requires_live_daemon; returned before anything is changed."""
+    return False, {
+        "ok": False,
+        "error": "requires_live_daemon_http",
+        "tool": tool,
+        "unsupported": unsupported,
+        "hint": "The SpaceWin daemon's HTTP endpoint is not reachable, and the Named Pipe / config.toml fallback cannot do this with the same meaning. Start the daemon (or fix agent_mcp_port) and retry; nothing was changed.",
+    }
+
+
+def standalone_window_pipe_command(name: str, args: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+    """Pipe command with the same meaning as the daemon's spacewin_focus_or_swap /
+    spacewin_window_action, or (None, arguments that make that impossible). Mirrors
+    agent_server::standalone_window_pipe_command."""
+    targets = [k for k in _TARGET_ARGS if _arg_given(args, k)]
+    if name == "spacewin_focus_or_swap":
+        op = str(args.get("operation") or args.get("action") or "focus").strip().lower()
+        direction = str(args.get("direction") or "").strip().lower()
+        monitor_scope = args.get("monitor") is not None or str(args.get("scope") or "").strip().lower() == "monitor"
+        if op == "rotate":
+            return "rotate", []  # the daemon's rotate ignores window targets as well
+        if targets:
+            return None, targets
+        if op in ("swap", "move") and direction in ("left", "right", "up", "down"):
+            return f"move {direction}", []
+        if op == "focus" and direction in ("left", "right", "up", "down"):
+            return f"focus {direction}", []
+        if op == "focus" and direction in ("next", "prev", "previous") and monitor_scope:
+            return f"focus-monitor {direction}", []
+        if op in ("focus", "swap", "move"):
+            return None, ["direction"]
+        return None, ["operation"]
+    action = str(args.get("action") or "").strip().lower()
+    if action in ("float", "unfloat", "toggle_float", "promote_master", "toggle_fullscreen") and targets:
+        return None, targets
+    # float/unfloat set a state; the pipe's `float` toggles, which would un-float a floating
+    # window. `float-remember` floats (never un-floats) but also writes a [[rules]] entry.
+    if action == "float" and args.get("remember") is True:
+        return "float-remember", []
+    simple = {"toggle_float": "float", "promote_master": "promote", "toggle_fullscreen": "fullscreen"}
+    if action in simple:
+        return simple[action], []
+    return None, ["action"]
 
 
 class InvalidArgument(ValueError):
@@ -2545,21 +2644,12 @@ def _execute_standalone_tool(
         return False, {"ok": False, "error": "daemon_not_running"}
 
     if name == "spacewin_focus_or_swap":
-        op = str(args.get("operation") or args.get("action") or "focus").strip().lower()
-        direction = str(args.get("direction") or "").strip().lower()
-        pipe_cmd = ""
-        if op == "rotate":
-            pipe_cmd = "rotate"
-        elif op in ("swap", "move") and direction in ("left", "right", "up", "down"):
-            pipe_cmd = f"move {direction}"
-        elif op == "focus" and direction in ("left", "right", "up", "down"):
-            pipe_cmd = f"focus {direction}"
-        elif op == "focus" and direction in ("next", "prev") and args.get("scope") == "monitor":
-            pipe_cmd = f"focus-monitor {direction}"
-        if pipe_cmd:
-            pipe = send_named_pipe(pipe_cmd, disable_proxy=disable_proxy)
-            if pipe is not None:
-                return bool(pipe.get("ok")), pipe
+        pipe_cmd, unsupported = standalone_window_pipe_command(name, args)
+        if pipe_cmd is None:
+            return _requires_live_daemon(name, unsupported)
+        pipe = send_named_pipe(pipe_cmd, disable_proxy=disable_proxy)
+        if pipe is not None:
+            return bool(pipe.get("ok")), pipe
         return False, {
             "ok": False,
             "error": "daemon_not_running",
@@ -2582,17 +2672,12 @@ def _execute_standalone_tool(
                 "mode": "standalone_rule_check",
                 "matched_user_rules": matched_rules,
             }
-        pipe_map = {
-            "float": "float-remember" if args.get("remember") else "float",
-            "unfloat": "float",
-            "toggle_float": "float",
-            "promote_master": "promote",
-            "toggle_fullscreen": "fullscreen",
-        }
-        if action in pipe_map:
-            pipe = send_named_pipe(pipe_map[action], disable_proxy=disable_proxy)
-            if pipe is not None:
-                return bool(pipe.get("ok")), pipe
+        pipe_cmd, unsupported = standalone_window_pipe_command(name, args)
+        if pipe_cmd is None:
+            return _requires_live_daemon(name, unsupported)
+        pipe = send_named_pipe(pipe_cmd, disable_proxy=disable_proxy)
+        if pipe is not None:
+            return bool(pipe.get("ok")), pipe
         return False, {
             "ok": False,
             "error": "daemon_not_running",
@@ -2604,10 +2689,35 @@ def _execute_standalone_tool(
         changes: List[str] = []
         mode = _opt_str(args, "mode")
         monitor = _opt_str(args, "monitor")
+        # Splits live only in the daemon: the pipe's `balance` evens out one split, not the
+        # monitor, and `flip-axis` acts on the active monitor only.
+        unsupported = []
+        if _arg_given(args, "equalize") or _arg_given(args, "balance"):
+            unsupported.append("equalize")
+        if _arg_given(args, "flip_axis") and monitor:
+            unsupported.append("monitor")
+        if unsupported:
+            return _requires_live_daemon(name, unsupported)
+        if mode and mode.lower() not in ("toggle", "dwindle", "columns"):
+            return False, {"ok": False, "error": "invalid_layout_mode", "mode": mode}
+        if _arg_given(args, "flip_axis"):
+            # First, so an unreachable daemon leaves config.toml untouched.
+            pipe = send_named_pipe("flip-axis", disable_proxy=disable_proxy)
+            if pipe is None:
+                return False, {"ok": False, "error": "daemon_not_running", "hint": "flip_axis needs the SpaceWin daemon."}
+            if not pipe.get("ok"):
+                return False, pipe
         if mode:
             ml = mode.lower()
             if ml == "toggle":
-                next_mode = "columns" if settings.get("layout", "dwindle") == "dwindle" else "dwindle"
+                current = str(settings.get("layout", "dwindle"))
+                if monitor:
+                    # Toggle the monitor's own override, as the daemon does, not the global layout.
+                    for m in cfg.get("monitors") or []:
+                        if str(m.get("match", "")).strip().lower() == monitor.lower() and m.get("layout"):
+                            current = str(m["layout"]).strip().lower()
+                            break
+                next_mode = "columns" if current == "dwindle" else "dwindle"
             elif ml in ("dwindle", "columns"):
                 next_mode = ml
             else:
@@ -2653,12 +2763,8 @@ def _execute_standalone_tool(
         if changes:
             save_config(cfg)
             send_named_pipe("reload", disable_proxy=disable_proxy)
-        if args.get("flip_axis"):
-            send_named_pipe("flip-axis", disable_proxy=disable_proxy)
-            changes.append("flip_axis")
-        if args.get("equalize") or args.get("balance"):
-            send_named_pipe("balance", disable_proxy=disable_proxy)
-            changes.append("equalize")
+        if _arg_given(args, "flip_axis"):
+            changes.append("flipped_root_axis")
 
         return True, {
             "ok": True,
@@ -4674,6 +4780,51 @@ def run_self_test() -> int:
             assert audit_summary("spacewin_window_action", {"action": "close_excluded_check"}) is None
             assert audit_summary("spacewin_window_action", {"action": "float"}) == "tool=spacewin_window_action action=float"
             assert not any(k in json.dumps(cfg_props) for k in ("agent_bind_host", "agent_mcp_port"))
+
+            # One config whitelist: the schema lists exactly the settings `set` applies, and
+            # every one of them is applied (the daemon shares agent_server::AGENT_WRITABLE_SETTINGS).
+            assert set(cfg_props["settings"]["properties"]) == set(AGENT_WRITABLE_SETTINGS), sorted(cfg_props["settings"]["properties"])
+            cfg_before = tmp_cfg.read_bytes()
+            every = {
+                "layout": "columns", "single_window_max_width": 2000, "single_window_max_height": 1200,
+                "resize_step": 40, "inner_gap": 6, "outer_gap": 7, "focus_follows_mouse": True,
+                "mouse_follows_focus": True, "auto_pause_fullscreen": False, "restore_on_quit": False,
+                "use_default_rules": False, "show_hud": False, "preview_opacity": 99, "preview_color": "#123456",
+            }
+            assert set(every) == set(AGENT_WRITABLE_SETTINGS)
+            ok_all, all_set = execute_standalone_tool("spacewin_config", {"action": "set", "settings": every}, disable_proxy=True)
+            assert ok_all and len(all_set["updated"]) == len(AGENT_WRITABLE_SETTINGS), all_set
+            written = load_config(tmp_cfg)["settings"]
+            assert written["layout"] == "columns" and written["resize_step"] == 40 and written["preview_color"] == "#123456"
+            assert written["gaps"]["inner"] == 6 and written["restore_on_quit"] is False
+            tmp_cfg.write_bytes(cfg_before)
+
+            # Fallback window and layout calls never change their meaning: what the pipe cannot do
+            # exactly is refused up front with requires_live_daemon_http, and nothing is changed.
+            swpc = standalone_window_pipe_command
+            assert swpc("spacewin_window_action", {"action": "float"}) == (None, ["action"])
+            assert swpc("spacewin_window_action", {"action": "unfloat"}) == (None, ["action"])
+            assert swpc("spacewin_window_action", {"action": "float", "remember": True}) == ("float-remember", [])
+            assert swpc("spacewin_window_action", {"action": "toggle_float"}) == ("float", [])
+            assert swpc("spacewin_window_action", {"action": "toggle_float", "hwnd": "0x1234"}) == (None, ["hwnd"])
+            assert swpc("spacewin_window_action", {"action": "promote_master", "app": "code"}) == (None, ["app"])
+            assert swpc("spacewin_window_action", {"action": "move_to_monitor", "monitor": "Built-in"}) == (None, ["action"])
+            assert swpc("spacewin_focus_or_swap", {"operation": "focus"}) == (None, ["direction"])
+            assert swpc("spacewin_focus_or_swap", {"operation": "focus", "direction": "next"}) == (None, ["direction"])
+            assert swpc("spacewin_focus_or_swap", {"operation": "focus", "direction": "next", "scope": "monitor"}) == ("focus-monitor next", [])
+            assert swpc("spacewin_focus_or_swap", {"operation": "swap", "direction": "left", "target_hwnd": 5}) == (None, ["target_hwnd"])
+            assert swpc("spacewin_focus_or_swap", {"operation": "move", "direction": "up"}) == ("move up", [])
+            assert swpc("spacewin_focus_or_swap", {"operation": "rotate", "app": "code"}) == ("rotate", [])
+            for tool, targs in (
+                ("spacewin_window_action", {"action": "unfloat"}),
+                ("spacewin_focus_or_swap", {"operation": "focus", "app": "code"}),
+                ("spacewin_layout_mode", {"equalize": True, "inner_gap": 3}),
+                ("spacewin_layout_mode", {"flip_axis": True, "monitor": "Built-in"}),
+            ):
+                refused = execute_standalone_tool(tool, targs, disable_proxy=True)
+                assert refused[0] is False and refused[1]["error"] == "requires_live_daemon_http", (tool, refused)
+            assert tmp_cfg.read_bytes() == cfg_before, "a refused fallback call changed config.toml"
+            assert execute_standalone_tool("spacewin_window_action", {"action": "toggle_float"}, disable_proxy=True)[1]["error"] == "daemon_not_running"
 
             # Remote mode: strong token, Tailscale address unless plaintext is opted into, 401 backoff.
             strong = "placeholder-remote-token-0123456789abcdef"

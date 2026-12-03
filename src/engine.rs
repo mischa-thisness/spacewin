@@ -4585,113 +4585,16 @@ impl Engine {
                     );
                 }
                 let before = self.config.settings.clone();
-                let mut updated = Vec::new();
-                if let Some(layout_s) = src.get("layout").and_then(serde_json::Value::as_str) {
-                    match LayoutMode::from_str(layout_s) {
-                        Ok(m) => {
-                            self.config.settings.layout = m;
-                            updated.push("layout");
-                        }
-                        Err(e) => {
-                            return (
-                                false,
-                                serde_json::json!({ "ok": false, "error": "invalid_layout", "detail": e }),
-                                false,
-                            );
-                        }
-                    }
-                }
-                if let Some(v) = src
-                    .get("single_window_max_width")
-                    .and_then(serde_json::Value::as_i64)
+                let updated =
+                    match crate::agent_server::apply_agent_settings(&mut self.config.settings, src)
+                    {
+                        Ok(updated) => updated,
+                        Err(err) => return (false, err, false),
+                    };
+                if updated.contains(&"auto_pause_fullscreen")
+                    && !self.config.settings.auto_pause_fullscreen
                 {
-                    self.config.settings.single_window_max_width = (v as i32).clamp(0, 3840);
-                    updated.push("single_window_max_width");
-                }
-                if let Some(v) = src
-                    .get("single_window_max_height")
-                    .and_then(serde_json::Value::as_i64)
-                {
-                    self.config.settings.single_window_max_height = (v as i32).clamp(0, 2160);
-                    updated.push("single_window_max_height");
-                }
-                if let Some(v) = src.get("resize_step").and_then(serde_json::Value::as_i64) {
-                    self.config.settings.resize_step = (v as i32).clamp(10, 500);
-                    updated.push("resize_step");
-                }
-                if let Some(v) = src
-                    .get("inner_gap")
-                    .or_else(|| src.get("gaps").and_then(|g| g.get("inner")))
-                    .and_then(serde_json::Value::as_i64)
-                {
-                    self.config.settings.gaps.inner =
-                        (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
-                    updated.push("gaps.inner");
-                }
-                if let Some(v) = src
-                    .get("outer_gap")
-                    .or_else(|| src.get("gaps").and_then(|g| g.get("outer")))
-                    .and_then(serde_json::Value::as_i64)
-                {
-                    self.config.settings.gaps.outer =
-                        (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
-                    updated.push("gaps.outer");
-                }
-                if let Some(v) = src
-                    .get("focus_follows_mouse")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.focus_follows_mouse = v;
-                    updated.push("focus_follows_mouse");
-                }
-                if let Some(v) = src
-                    .get("mouse_follows_focus")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.mouse_follows_focus = v;
-                    updated.push("mouse_follows_focus");
-                }
-                if let Some(v) = src
-                    .get("auto_pause_fullscreen")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.auto_pause_fullscreen = v;
-                    if !v {
-                        self.fullscreen_suppressed = false;
-                    }
-                    updated.push("auto_pause_fullscreen");
-                }
-                if let Some(v) = src
-                    .get("restore_on_quit")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.restore_on_quit = v;
-                    updated.push("restore_on_quit");
-                }
-                if let Some(v) = src
-                    .get("use_default_rules")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.use_default_rules = v;
-                    updated.push("use_default_rules");
-                }
-                if let Some(v) = src.get("show_hud").and_then(serde_json::Value::as_bool) {
-                    self.config.settings.show_hud = v;
-                    updated.push("show_hud");
-                }
-                if let Some(v) = src
-                    .get("preview_opacity")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    self.config.settings.preview_opacity = v.min(255) as u8;
-                    updated.push("preview_opacity");
-                }
-                if let Some(v) = src
-                    .get("preview_color")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.config.settings.preview_color = v.trim().to_owned();
-                    updated.push("preview_color");
+                    self.fullscreen_suppressed = false;
                 }
                 if updated.is_empty() {
                     return (
@@ -4858,7 +4761,7 @@ pub(crate) fn display_short_name(d: &DisplayInfo) -> &str {
     }
 }
 
-fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str) -> Option<&'a DisplayInfo> {
+pub(crate) fn find_display_by_query<'a>(displays: &'a [DisplayInfo], query: &str) -> Option<&'a DisplayInfo> {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return None;

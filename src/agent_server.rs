@@ -113,6 +113,98 @@ pub fn protected_settings_error(keys: &[&str]) -> Value {
     })
 }
 
+/// Settings `spacewin_config set` applies, in the order it applies them. The daemon and the
+/// standalone fallback both go through [`apply_agent_settings`], and `mcp/spacewin_mcp.py`
+/// mirrors this list (`AGENT_WRITABLE_SETTINGS`); the tool schema must list exactly these.
+pub const AGENT_WRITABLE_SETTINGS: &[&str] = &[
+    "layout",
+    "single_window_max_width",
+    "single_window_max_height",
+    "resize_step",
+    "inner_gap",
+    "outer_gap",
+    "focus_follows_mouse",
+    "mouse_follows_focus",
+    "auto_pause_fullscreen",
+    "restore_on_quit",
+    "use_default_rules",
+    "show_hud",
+    "preview_opacity",
+    "preview_color",
+];
+
+/// Apply a `spacewin_config set` payload to `settings` and name what changed (`gaps.inner` and
+/// `gaps.outer` for the gap keys, which are also read from a nested `gaps` object). Keys outside
+/// [`AGENT_WRITABLE_SETTINGS`] and values of the wrong type are ignored; an invalid `layout`
+/// is an error and leaves `settings` untouched.
+pub fn apply_agent_settings(
+    settings: &mut config::SettingsConfig,
+    src: &Value,
+) -> Result<Vec<&'static str>, Value> {
+    let mut next = settings.clone();
+    let mut updated = Vec::new();
+    if let Some(layout_s) = src.get("layout").and_then(Value::as_str) {
+        match layout_s.parse::<LayoutMode>() {
+            Ok(m) => {
+                next.layout = m;
+                updated.push("layout");
+            }
+            Err(e) => return Err(json!({ "ok": false, "error": "invalid_layout", "detail": e })),
+        }
+    }
+    if let Some(v) = src.get("single_window_max_width").and_then(Value::as_i64) {
+        next.single_window_max_width = (v as i32).clamp(0, 3840);
+        updated.push("single_window_max_width");
+    }
+    if let Some(v) = src.get("single_window_max_height").and_then(Value::as_i64) {
+        next.single_window_max_height = (v as i32).clamp(0, 2160);
+        updated.push("single_window_max_height");
+    }
+    if let Some(v) = src.get("resize_step").and_then(Value::as_i64) {
+        next.resize_step = (v as i32).clamp(10, 500);
+        updated.push("resize_step");
+    }
+    if let Some(v) = src
+        .get("inner_gap")
+        .or_else(|| src.get("gaps").and_then(|g| g.get("inner")))
+        .and_then(Value::as_i64)
+    {
+        next.gaps.inner = (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
+        updated.push("gaps.inner");
+    }
+    if let Some(v) = src
+        .get("outer_gap")
+        .or_else(|| src.get("gaps").and_then(|g| g.get("outer")))
+        .and_then(Value::as_i64)
+    {
+        next.gaps.outer = (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+        updated.push("gaps.outer");
+    }
+    for (key, slot) in [
+        ("focus_follows_mouse", &mut next.focus_follows_mouse),
+        ("mouse_follows_focus", &mut next.mouse_follows_focus),
+        ("auto_pause_fullscreen", &mut next.auto_pause_fullscreen),
+        ("restore_on_quit", &mut next.restore_on_quit),
+        ("use_default_rules", &mut next.use_default_rules),
+        ("show_hud", &mut next.show_hud),
+    ] {
+        if let Some(v) = src.get(key).and_then(Value::as_bool) {
+            *slot = v;
+            updated.push(key);
+        }
+    }
+    if let Some(v) = src.get("preview_opacity").and_then(Value::as_u64) {
+        next.preview_opacity = v.min(255) as u8;
+        updated.push("preview_opacity");
+    }
+    if let Some(v) = src.get("preview_color").and_then(Value::as_str) {
+        next.preview_color = v.trim().to_owned();
+        updated.push("preview_color");
+    }
+    *settings = next;
+    Ok(updated)
+}
+
 /// Whether `token` is strong enough to guard a non-loopback listener.
 #[must_use]
 pub fn remote_token_is_strong(token: &str) -> bool {
@@ -3100,31 +3192,11 @@ impl AgentBackend for StandaloneAgentBackend {
             "spacewin_config" => standalone_config_tool(&args),
             "spacewin_layout_mode" => standalone_layout_mode_tool(&args),
             "spacewin_focus_or_swap" | "spacewin_window_action" => {
-                let pipe_cmd = match tool_name {
-                    "spacewin_focus_or_swap" => {
-                        let op = args.get("operation").and_then(Value::as_str).unwrap_or("focus");
-                        let dir = args.get("direction").and_then(Value::as_str).unwrap_or("right");
-                        if op == "rotate" {
-                            "rotate".to_owned()
-                        } else if op == "swap" || op == "move" {
-                            format!("move {dir}")
-                        } else {
-                            format!("focus {dir}")
-                        }
-                    }
-                    _ => {
-                        let act = args.get("action").and_then(Value::as_str).unwrap_or("");
-                        match act {
-                            "float" | "unfloat" | "toggle_float" => "float".to_owned(),
-                            "promote_master" => "promote".to_owned(),
-                            "toggle_fullscreen" => "fullscreen".to_owned(),
-                            _ => String::new(),
-                        }
-                    }
+                let pipe_cmd = match standalone_window_pipe_command(tool_name, &args) {
+                    Ok(cmd) => cmd,
+                    Err(unsupported) => return requires_live_daemon(tool_name, &unsupported),
                 };
-                if !pipe_cmd.is_empty()
-                    && let Some(reply) = Self::try_pipe(&pipe_cmd)
-                {
+                if let Some(reply) = Self::try_pipe(&pipe_cmd) {
                     let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
                     return (ok, reply);
                 }
@@ -3294,35 +3366,261 @@ fn load_config_for_write(path: &std::path::Path) -> Result<config::Config, Value
     })
 }
 
+/// Error for a fallback call that asks for something only the daemon's live state can do.
+/// Returned before anything is changed, so the call has no partial effect.
+fn requires_live_daemon(tool: &str, unsupported: &[&str]) -> (bool, Value) {
+    (
+        false,
+        json!({
+            "ok": false,
+            "error": "requires_live_daemon_http",
+            "tool": tool,
+            "unsupported": unsupported,
+            "hint": "The SpaceWin daemon's HTTP endpoint is not reachable, and the Named Pipe / config.toml fallback cannot do this with the same meaning. Start the daemon (or fix agent_mcp_port) and retry; nothing was changed.",
+        }),
+    )
+}
+
+/// Whether `args` names `key` with a value other than `null`, `false` or an empty string.
+fn arg_given(args: &Value, key: &str) -> bool {
+    match args.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Window-targeting arguments the pipe commands cannot honour: they always act on the
+/// foreground window.
+const TARGET_ARGS: &[&str] = &["hwnd", "target_hwnd", "app", "exe", "title_contains"];
+
+/// Map `spacewin_focus_or_swap` / `spacewin_window_action` to a pipe command with the same
+/// meaning as the daemon's tool, or name the arguments that make that impossible.
+fn standalone_window_pipe_command(
+    tool_name: &str,
+    args: &Value,
+) -> Result<String, Vec<&'static str>> {
+    let targets: Vec<&'static str> = TARGET_ARGS
+        .iter()
+        .copied()
+        .filter(|k| arg_given(args, k))
+        .collect();
+    if tool_name == "spacewin_focus_or_swap" {
+        let op = args
+            .get("operation")
+            .or_else(|| args.get("action"))
+            .and_then(Value::as_str)
+            .unwrap_or("focus")
+            .trim()
+            .to_ascii_lowercase();
+        let dir = args
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let monitor_scope = args.get("monitor").is_some()
+            || args
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("monitor"));
+        if op == "rotate" {
+            // The daemon's rotate ignores window targets as well.
+            return Ok("rotate".to_owned());
+        }
+        if !targets.is_empty() {
+            return Err(targets);
+        }
+        return match (op.as_str(), dir.as_str()) {
+            ("swap" | "move", "left" | "right" | "up" | "down") => Ok(format!("move {dir}")),
+            ("focus", "left" | "right" | "up" | "down") => Ok(format!("focus {dir}")),
+            ("focus", "next" | "prev" | "previous") if monitor_scope => {
+                Ok(format!("focus-monitor {dir}"))
+            }
+            // No direction (the daemon refuses that too), or next/prev in tree order.
+            ("focus" | "swap" | "move", _) => Err(vec!["direction"]),
+            _ => Err(vec!["operation"]),
+        };
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let remember = args
+        .get("remember")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match action.as_str() {
+        // `float` and `unfloat` set a state; the pipe only has a toggle, which would un-float
+        // an already floating window. `float-remember` floats (never un-floats) but also writes
+        // a [[rules]] entry, so it only stands in for `float` with `remember=true`.
+        "float" if remember && targets.is_empty() => Ok("float-remember".to_owned()),
+        "float" | "unfloat" if targets.is_empty() => Err(vec!["action"]),
+        "toggle_float" if targets.is_empty() => Ok("float".to_owned()),
+        "promote_master" if targets.is_empty() => Ok("promote".to_owned()),
+        "toggle_fullscreen" if targets.is_empty() => Ok("fullscreen".to_owned()),
+        "float" | "unfloat" | "toggle_float" | "promote_master" | "toggle_fullscreen" => {
+            Err(targets)
+        }
+        _ => Err(vec!["action"]),
+    }
+}
+
 fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
+    // Splits live only in the daemon; the pipe's `balance` evens out one split, not the monitor.
+    let monitor_q = args
+        .get("monitor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut unsupported = Vec::new();
+    if arg_given(args, "equalize") || arg_given(args, "balance") {
+        unsupported.push("equalize");
+    }
+    if arg_given(args, "flip_axis") && monitor_q.is_some() {
+        // `flip-axis` acts on the active monitor only.
+        unsupported.push("monitor");
+    }
+    if !unsupported.is_empty() {
+        return requires_live_daemon("spacewin_layout_mode", &unsupported);
+    }
+    if let Some(mode_s) = args.get("mode").and_then(Value::as_str)
+        && !mode_s.trim().eq_ignore_ascii_case("toggle")
+        && mode_s.trim().parse::<LayoutMode>().is_err()
+    {
+        return (
+            false,
+            json!({ "ok": false, "error": "invalid_layout_mode" }),
+        );
+    }
+
     let path = config::config_path();
     let mut cfg = match load_config_for_write(&path) {
         Ok(cfg) => cfg,
         Err(e) => return (false, e),
     };
+    // Same monitor choice as the daemon's flip_axis without `monitor` (focused window, then
+    // cursor). Done first so an unreachable daemon leaves config.toml untouched.
+    let flipped = arg_given(args, "flip_axis");
+    if flipped {
+        match StandaloneAgentBackend::try_pipe("flip-axis") {
+            Some(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {}
+            Some(reply) => return (false, reply),
+            None => {
+                return (
+                    false,
+                    json!({ "ok": false, "error": "daemon_not_running", "hint": "flip_axis needs the SpaceWin daemon." }),
+                );
+            }
+        }
+    }
     let before = cfg.settings.clone();
+    let mut changes: Vec<String> = Vec::new();
+    let mut monitor_override: Option<(String, LayoutMode)> = None;
     if let Some(mode_s) = args.get("mode").and_then(Value::as_str) {
-        if mode_s.eq_ignore_ascii_case("toggle") {
-            cfg.settings.layout = cfg.settings.layout.toggle();
-        } else if let Ok(m) = mode_s.parse::<LayoutMode>() {
-            cfg.settings.layout = m;
+        let mode_s = mode_s.trim();
+        let explicit = if mode_s.eq_ignore_ascii_case("toggle") {
+            None
         } else {
-            return (false, json!({ "ok": false, "error": "invalid_layout_mode" }));
+            match mode_s.parse::<LayoutMode>() {
+                Ok(m) => Some(m),
+                Err(_) => {
+                    return (
+                        false,
+                        json!({ "ok": false, "error": "invalid_layout_mode" }),
+                    );
+                }
+            }
+        };
+        if let Some(mq) = monitor_q {
+            // Same match key and toggle base as the daemon's per-monitor override.
+            let displays = enumerate_displays();
+            let target = crate::engine::find_display_by_query(&displays, mq);
+            let match_key = target.map_or_else(
+                || mq.to_owned(),
+                |d| {
+                    if d.is_builtin {
+                        "Built-in".to_owned()
+                    } else {
+                        crate::engine::display_short_name(d).to_owned()
+                    }
+                },
+            );
+            let current = target.map_or(cfg.settings.layout, |d| {
+                cfg.layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin)
+            });
+            let next = explicit.unwrap_or_else(|| current.toggle());
+            changes.push(format!("monitor {match_key} layout={}", next.as_str()));
+            monitor_override = Some((match_key, next));
+        } else {
+            let next = explicit.unwrap_or_else(|| cfg.settings.layout.toggle());
+            cfg.settings.layout = next;
+            changes.push(format!("layout={}", next.as_str()));
         }
     }
     if let Some(v) = args.get("inner_gap").and_then(Value::as_i64) {
         cfg.settings.gaps.inner = (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
+        changes.push(format!("inner_gap={}", cfg.settings.gaps.inner));
     }
     if let Some(v) = args.get("outer_gap").and_then(Value::as_i64) {
         cfg.settings.gaps.outer = (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+        changes.push(format!("outer_gap={}", cfg.settings.gaps.outer));
+    }
+    for (key, slot) in [
+        ("top_gap", &mut cfg.settings.gaps.top),
+        ("bottom_gap", &mut cfg.settings.gaps.bottom),
+        ("left_gap", &mut cfg.settings.gaps.left),
+        ("right_gap", &mut cfg.settings.gaps.right),
+    ] {
+        if let Some(val) = args.get(key) {
+            if val.is_null() {
+                *slot = None;
+                changes.push(format!("{key}=inherit"));
+            } else if let Some(n) = val.as_i64() {
+                let clamped = (n as i32).clamp(0, crate::core::spacing::EDGE_MAX);
+                *slot = Some(clamped);
+                changes.push(format!("{key}={clamped}"));
+            }
+        }
     }
     if let Some(v) = args.get("single_window_max_width").and_then(Value::as_i64) {
         cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
+        changes.push(format!(
+            "single_window_max_width={}",
+            cfg.settings.single_window_max_width
+        ));
     }
-    if let Err(e) = config::save_settings(&path, &before, &cfg.settings) {
-        return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
+    if let Some(v) = args.get("single_window_max_height").and_then(Value::as_i64) {
+        cfg.settings.single_window_max_height = (v as i32).clamp(0, 2160);
+        changes.push(format!(
+            "single_window_max_height={}",
+            cfg.settings.single_window_max_height
+        ));
     }
-    let _ = ipc::send_command("reload");
+    if let Some((match_key, next)) = &monitor_override
+        && let Err(e) = config::upsert_monitor_override(&path, match_key, Some(*next), None)
+    {
+        return (
+            false,
+            json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+        );
+    }
+    if cfg.settings != before
+        && let Err(e) = config::save_settings(&path, &before, &cfg.settings)
+    {
+        return (
+            false,
+            json!({ "ok": false, "error": "config_save_failed", "detail": e }),
+        );
+    }
+    if !changes.is_empty() {
+        let _ = ipc::send_command("reload");
+    }
+    if flipped {
+        changes.push("flipped_root_axis".to_owned());
+    }
     (
         true,
         json!({
@@ -3330,6 +3628,8 @@ fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
             "layout": cfg.settings.layout.as_str(),
             "gaps": cfg.settings.gaps,
             "single_window_max_width": cfg.settings.single_window_max_width,
+            "single_window_max_height": cfg.settings.single_window_max_height,
+            "changes": changes,
         }),
     )
 }
@@ -3363,26 +3663,24 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
                 Err(e) => return (false, e),
             };
             let before = cfg.settings.clone();
-            if let Some(v) = src.get("single_window_max_width").and_then(Value::as_i64) {
-                cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
-            }
-            if let Some(v) = src.get("inner_gap").and_then(Value::as_i64) {
-                cfg.settings.gaps.inner = (v as i32).clamp(0, crate::core::spacing::INNER_MAX);
-            }
-            if let Some(v) = src.get("outer_gap").and_then(Value::as_i64) {
-                cfg.settings.gaps.outer = (v as i32).clamp(0, crate::core::spacing::EDGE_MAX);
-            }
-            if let Some(v) = src.get("show_hud").and_then(Value::as_bool) {
-                cfg.settings.show_hud = v;
-            }
-            if let Some(v) = src.get("auto_pause_fullscreen").and_then(Value::as_bool) {
-                cfg.settings.auto_pause_fullscreen = v;
+            let updated = match apply_agent_settings(&mut cfg.settings, src) {
+                Ok(updated) => updated,
+                Err(e) => return (false, e),
+            };
+            if updated.is_empty() {
+                return (
+                    false,
+                    json!({ "ok": false, "error": "no_recognized_settings" }),
+                );
             }
             if let Err(e) = config::save_settings(&path, &before, &cfg.settings) {
                 return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
             }
             let _ = ipc::send_command("reload");
-            (true, json!({ "ok": true, "config": cfg.redacted_json() }))
+            (
+                true,
+                json!({ "ok": true, "updated": updated, "config": cfg.redacted_json() }),
+            )
         }
         other => (false, json!({ "ok": false, "error": "invalid_action", "action": other })),
     }
@@ -4283,6 +4581,141 @@ mod tests {
             Some("tool=? action=?")
         );
         assert_eq!(audit_word(&"a".repeat(49)), "?");
+    }
+
+    #[test]
+    fn config_set_whitelist_matches_the_schema_and_applies_every_key() {
+        let schema = tools_spec()
+            .into_iter()
+            .find(|t| t["name"] == "spacewin_config")
+            .unwrap();
+        let mut listed: Vec<&str> = schema["inputSchema"]["properties"]["settings"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        listed.sort_unstable();
+        let mut writable = AGENT_WRITABLE_SETTINGS.to_vec();
+        writable.sort_unstable();
+        assert_eq!(listed, writable);
+
+        let mut settings = config::SettingsConfig::default();
+        let every = json!({
+            "layout": "columns", "single_window_max_width": 2000, "single_window_max_height": 1200,
+            "resize_step": 40, "inner_gap": 6, "outer_gap": 7, "focus_follows_mouse": true,
+            "mouse_follows_focus": true, "auto_pause_fullscreen": false, "restore_on_quit": false,
+            "use_default_rules": false, "show_hud": false, "preview_opacity": 99, "preview_color": " #123456 ",
+        });
+        let updated = apply_agent_settings(&mut settings, &every).unwrap();
+        assert_eq!(updated.len(), AGENT_WRITABLE_SETTINGS.len());
+        assert_eq!(settings.layout, LayoutMode::Columns);
+        assert_eq!(settings.resize_step, 40);
+        assert_eq!(settings.single_window_max_height, 1200);
+        assert_eq!((settings.gaps.inner, settings.gaps.outer), (6, 7));
+        assert!(settings.focus_follows_mouse && settings.mouse_follows_focus);
+        assert!(!settings.restore_on_quit && !settings.use_default_rules && !settings.show_hud);
+        assert_eq!(settings.preview_opacity, 99);
+        assert_eq!(settings.preview_color, "#123456");
+
+        // Nested gaps are read too; a bad layout changes nothing.
+        let mut nested = config::SettingsConfig::default();
+        assert_eq!(
+            apply_agent_settings(&mut nested, &json!({ "gaps": { "inner": 3 } })).unwrap(),
+            vec!["gaps.inner"]
+        );
+        assert_eq!(nested.gaps.inner, 3);
+        let before = nested.clone();
+        let err = apply_agent_settings(
+            &mut nested,
+            &json!({ "show_hud": false, "layout": "spiral" }),
+        )
+        .unwrap_err();
+        assert_eq!(err["error"], "invalid_layout");
+        assert_eq!(nested, before);
+    }
+
+    #[test]
+    fn fallback_window_commands_keep_the_daemon_meaning_or_refuse() {
+        let cmd = |tool: &str, args: Value| standalone_window_pipe_command(tool, &args);
+        let wa = "spacewin_window_action";
+        let fs = "spacewin_focus_or_swap";
+        // float/unfloat set a state; the pipe only toggles.
+        assert_eq!(cmd(wa, json!({ "action": "float" })), Err(vec!["action"]));
+        assert_eq!(cmd(wa, json!({ "action": "unfloat" })), Err(vec!["action"]));
+        assert_eq!(
+            cmd(wa, json!({ "action": "float", "remember": true })),
+            Ok("float-remember".to_owned())
+        );
+        assert_eq!(
+            cmd(wa, json!({ "action": "toggle_float" })),
+            Ok("float".to_owned())
+        );
+        assert_eq!(
+            cmd(wa, json!({ "action": "toggle_float", "hwnd": "0x1234" })),
+            Err(vec!["hwnd"])
+        );
+        assert_eq!(
+            cmd(wa, json!({ "action": "promote_master", "app": "code" })),
+            Err(vec!["app"])
+        );
+        assert_eq!(
+            cmd(wa, json!({ "action": "toggle_fullscreen", "hwnd": null })),
+            Ok("fullscreen".to_owned())
+        );
+        assert_eq!(
+            cmd(
+                wa,
+                json!({ "action": "move_to_monitor", "monitor": "Built-in" })
+            ),
+            Err(vec!["action"])
+        );
+        // No silent default direction, no tree-order next/prev, no ignored targets.
+        assert_eq!(cmd(fs, json!({})), Err(vec!["direction"]));
+        assert_eq!(
+            cmd(fs, json!({ "operation": "focus", "direction": "next" })),
+            Err(vec!["direction"])
+        );
+        assert_eq!(
+            cmd(
+                fs,
+                json!({ "operation": "focus", "direction": "prev", "scope": "monitor" })
+            ),
+            Ok("focus-monitor prev".to_owned())
+        );
+        assert_eq!(
+            cmd(fs, json!({ "operation": "focus", "direction": "left" })),
+            Ok("focus left".to_owned())
+        );
+        assert_eq!(
+            cmd(fs, json!({ "operation": "swap", "direction": "up" })),
+            Ok("move up".to_owned())
+        );
+        assert_eq!(
+            cmd(
+                fs,
+                json!({ "operation": "swap", "direction": "left", "target_hwnd": 5 })
+            ),
+            Err(vec!["target_hwnd"])
+        );
+        assert_eq!(
+            cmd(fs, json!({ "operation": "focus", "app": "code" })),
+            Err(vec!["app"])
+        );
+        assert_eq!(
+            cmd(fs, json!({ "operation": "rotate", "app": "code" })),
+            Ok("rotate".to_owned())
+        );
+
+        // Layout requests the fallback cannot honour are refused before config.toml is read.
+        for args in [
+            json!({ "equalize": true, "inner_gap": 3 }),
+            json!({ "flip_axis": true, "monitor": "Built-in" }),
+        ] {
+            let (ok, reply) = standalone_layout_mode_tool(&args);
+            assert!(!ok);
+            assert_eq!(reply["error"], "requires_live_daemon_http", "{args}");
+        }
     }
 
     #[test]
