@@ -30,7 +30,6 @@ import json
 import math
 import os
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -1178,17 +1177,41 @@ def send_named_pipe(command: str, *, disable_proxy: bool = False) -> Optional[Di
         return None
 
 
-def find_spacewin_cli() -> Optional[str]:
-    repo_root = Path(__file__).resolve().parent.parent
+CLI_EXE_NAME = "spacewin.exe"
+
+
+def _cli_candidate_ok(path: Path) -> bool:
+    """An absolute path to a file named exactly spacewin.exe (never .bat / .cmd / another name)."""
+    return path.is_absolute() and path.name.lower() == CLI_EXE_NAME and path.is_file()
+
+
+def find_spacewin_cli(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Absolute path of spacewin.exe for the offline `inspect --json` fallback, or None.
+
+    Order: SPACEWIN_CLI, the folder of this script, its repo's publish/ and target/ builds,
+    then the absolute folders on PATH. The current directory is never searched (MCP clients
+    often start this bridge inside an untrusted workspace) and PATHEXT is not applied.
+    """
+    env = os.environ if env is None else env
+    explicit = (env.get("SPACEWIN_CLI") or "").strip().strip('"')
+    if explicit:
+        p = Path(explicit)
+        return str(p) if _cli_candidate_ok(p) else None
+    here = Path(__file__).resolve().parent
     candidates = [
-        repo_root / "publish" / "spacewin.exe",
-        repo_root / "target" / "release" / "spacewin.exe",
-        repo_root / "target" / "debug" / "spacewin.exe",
+        here / CLI_EXE_NAME,
+        here.parent / "publish" / CLI_EXE_NAME,
+        here.parent / "target" / "release" / CLI_EXE_NAME,
+        here.parent / "target" / "debug" / CLI_EXE_NAME,
     ]
+    for entry in (env.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if entry and Path(entry).is_absolute():
+            candidates.append(Path(entry) / CLI_EXE_NAME)
     for c in candidates:
-        if c.exists():
+        if _cli_candidate_ok(c):
             return str(c)
-    return shutil.which("spacewin")
+    return None
 
 
 def run_cli_inspect(*, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
@@ -3071,6 +3094,26 @@ def _self_test_bridge_caching(tmp_cfg: Path) -> None:
                 os.environ[k] = v
 
 
+def _self_test_cli_lookup(tmpdir: Path) -> None:
+    """The offline CLI fallback never runs a spacewin.* planted in the working directory."""
+    ws = tmpdir / "workspace"
+    ws.mkdir()
+    for name in ("spacewin.exe", "spacewin.cmd", "spacewin.bat"):
+        (ws / name).write_bytes(b"")
+    old_cwd = os.getcwd()
+    os.chdir(ws)
+    try:
+        for env in ({"PATH": "."}, {"PATH": ""}, {"PATH": "workspace" + os.pathsep + "."}):
+            found = find_spacewin_cli(env)
+            assert found is None or Path(found).parent.resolve() != ws.resolve(), f"cwd searched: {found}"
+        assert find_spacewin_cli({"SPACEWIN_CLI": "spacewin.exe"}) is None, "relative SPACEWIN_CLI accepted"
+        assert find_spacewin_cli({"SPACEWIN_CLI": str(ws / "spacewin.cmd")}) is None, "non-.exe SPACEWIN_CLI accepted"
+        assert find_spacewin_cli({"SPACEWIN_CLI": str(ws / "spacewin.exe")}) == str(ws / "spacewin.exe")
+        assert find_spacewin_cli({"PATH": str(ws)}) is not None, "absolute PATH folder not searched"
+    finally:
+        os.chdir(old_cwd)
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
@@ -3117,6 +3160,7 @@ def run_self_test() -> int:
             assert display_path(Path("D:/elsewhere/config.toml"), prof) == "...\\config.toml"
             _self_test_daemon_transport()
             _self_test_bridge_caching(tmp_cfg)
+            _self_test_cli_lookup(Path(tmpdir))
             assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
             assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
 
