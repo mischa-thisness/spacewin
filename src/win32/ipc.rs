@@ -34,9 +34,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree, TRUE,
-    WAIT_OBJECT_0,
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    LocalFree, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -55,7 +55,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentThread, INFINITE, OpenThreadToken, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentThread, INFINITE, OpenMutexW, OpenThreadToken,
+    SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -128,6 +129,26 @@ impl SingleInstanceGuard {
         }
         Ok(Self { handle })
     }
+}
+
+/// Whether a SpaceWin daemon holds the single-instance mutex in this session, checked without
+/// creating it. A mutex created by an elevated daemon can refuse a non-elevated open; that
+/// still means a daemon is running.
+#[must_use]
+pub fn daemon_running() -> bool {
+    mutex_exists(MUTEX_NAME)
+}
+
+fn mutex_exists(name: &str) -> bool {
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, FALSE, name.as_ptr()) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    true
 }
 
 impl Drop for SingleInstanceGuard {
@@ -717,6 +738,20 @@ pub fn send_command(command: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn mutex_exists_sees_a_named_mutex_only_while_it_is_open() {
+        let name = format!(r"Local\SpaceWin_test-mutex-{}", std::process::id());
+        assert!(!mutex_exists(&name));
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        assert!(!handle.is_null());
+        assert!(mutex_exists(&name));
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert!(!mutex_exists(&name));
+    }
 
     #[test]
     fn mutating_pipe_verbs_are_audited_without_arguments() {

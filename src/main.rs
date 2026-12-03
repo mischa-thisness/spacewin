@@ -4,6 +4,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use spacewin::agent_server;
 use spacewin::config;
@@ -14,6 +15,8 @@ use spacewin::win32::window::{detect_conflicts, snapshot_windows};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+/// How long `spacewin start` waits for the new daemon to take its single-instance mutex.
+const DAEMON_START_WAIT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     spacewin::log::install_panic_hook("spacewin");
@@ -87,11 +90,17 @@ fn spawn_daemon(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .collect();
 
+    // A second daemon would only exit on the single-instance mutex, so say so up front.
+    if ipc::daemon_running() {
+        println!("SpaceWin daemon is already running; nothing started (`spacewin quit` stops it).");
+        return Ok(());
+    }
+
     // Ensure config exists before launching daemon.
     let cfg_path = config::config_path();
     let _ = config::ensure_default_config(&cfg_path)?;
 
-    Command::new(&daemon_exe)
+    let mut child = Command::new(&daemon_exe)
         .args(&pass_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -100,8 +109,8 @@ fn spawn_daemon(args: &[String]) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("failed to launch {}: {e}", daemon_exe.display()))?;
 
-    println!(
-        "SpaceWin daemon started ({}{}).",
+    let launched = format!(
+        "{}{}",
         daemon_exe.display(),
         if pass_args.is_empty() {
             String::new()
@@ -109,7 +118,35 @@ fn spawn_daemon(args: &[String]) -> Result<(), String> {
             format!(" {}", pass_args.join(" "))
         }
     );
-    Ok(())
+    // The daemon takes the single-instance mutex once config.toml has loaded. Wait for that,
+    // or for the child to exit, so a daemon that quits at once is not reported as started.
+    let deadline = Instant::now() + DAEMON_START_WAIT;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("failed to watch the daemon process: {e}"))?
+        {
+            if ipc::daemon_running() {
+                println!("SpaceWin daemon is already running (another instance started first).");
+                return Ok(());
+            }
+            return Err(format!(
+                "the daemon exited during startup ({status}); see {}",
+                config::log_path().display()
+            ));
+        }
+        if ipc::daemon_running() {
+            println!("SpaceWin daemon started ({launched}).");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            println!(
+                "SpaceWin daemon launched ({launched}) but not confirmed yet; check `spacewin status`."
+            );
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn resolve_daemon_exe() -> Result<PathBuf, String> {
@@ -266,7 +303,8 @@ fn print_help() {
         r#"SpaceWin v{} — Native Windows 11 Automatic Window Reframer
 
 USAGE:
-  spacewin [start|daemon] [--paused] [--no-tray]  Launch background tray daemon + MCP (:18439)
+  spacewin [start|daemon] [--paused] [--no-tray]  Launch background tray daemon + MCP (:18439);
+                                                  does nothing if a daemon already runs
   spacewin inspect [--json]                       Read-only live display & window diagnostic
   spacewin check-conflicts                        Detect FancyZones / Snap Assist / other WMs
   spacewin config <path|init>                     Show or create config.toml

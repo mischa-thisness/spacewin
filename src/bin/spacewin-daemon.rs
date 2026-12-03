@@ -26,6 +26,7 @@ fn main() -> ExitCode {
         };
     }
     if let Some(pos) = args.iter().position(|a| a == "--mcp-config") {
+        attach_parent_console();
         let client = args.get(pos + 1).map(String::as_str).unwrap_or("http");
         return match agent_server::format_mcp_config(client) {
             Ok(json) => {
@@ -61,6 +62,23 @@ fn main() -> ExitCode {
         Err(err) => {
             sw_log!("daemon fatal: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// This is a GUI-subsystem binary, so started from a terminal it has no stdout and
+/// `--mcp-config` output would vanish. Borrow the parent's console in that case; leave
+/// redirected handles (pipe or file) alone. `spacewin.exe --mcp-config` is the primary form:
+/// a shell does not wait for a GUI program, so this output can land after the next prompt.
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }

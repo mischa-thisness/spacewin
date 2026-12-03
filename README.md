@@ -103,7 +103,7 @@ The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; othe
   ```json
   { "mcpServers": { "spacewin": { "command": "python", "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"] } } }
   ```
-- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`. The HTTP variants embed your Bearer token, so treat their output as a secret.
+- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`. The HTTP variants embed your Bearer token, so treat their output as a secret. Use `spacewin.exe` for this, not `spacewin-daemon.exe`: the daemon is a GUI program, so a shell does not wait for it and its output can land after the next prompt.
 
 ### MCP Tools, Resources & Prompts
 
@@ -342,7 +342,7 @@ spacewin check-conflicts     # Check FancyZones / Snap Assist conflicts
 spacewin --mcp               # Run native zero-Python stdio MCP server
 spacewin --mcp-config http   # Print MCP client JSON incl. Bearer header (http|stdio|claude|cursor|antigravity|codex|vscode)
 spacewin --new-token         # Print a random 64-character token for agent_remote_token (remote access)
-spacewin                     # Launch background daemon + tray + embedded MCP (:18439)
+spacewin                     # Launch background daemon + tray + embedded MCP (:18439); says so if one already runs
 spacewin --paused            # Launch daemon paused (toggle via Alt+Shift+P or tray)
 spacewin status | windows | displays | tree
 spacewin ui | show-ui | hide-ui
