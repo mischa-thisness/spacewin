@@ -21,7 +21,7 @@ use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::io::{FromRawSocket, RawSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2582,12 +2582,57 @@ fn kill_switch_reply(raw_json: &str) -> Option<Value> {
     }
 }
 
+/// After the daemon could not be reached, the stdio bridge skips further attempts for this
+/// long, so each message does not pay for another probe. Meanwhile the standalone backend
+/// still reaches a running daemon over its Named Pipe.
+const DAEMON_PROBE_BACKOFF: Duration = Duration::from_secs(2);
+
+/// When the stdio bridge may next try the daemon's HTTP listener.
+#[derive(Debug, Default)]
+struct ProbeBackoff {
+    retry_at: Option<Instant>,
+}
+
+impl ProbeBackoff {
+    fn should_try(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    fn record(&mut self, outcome: &DaemonProxy, now: Instant) {
+        self.retry_at = match outcome {
+            DaemonProxy::Unreachable => Some(now + DAEMON_PROBE_BACKOFF),
+            DaemonProxy::Failed | DaemonProxy::Reply(..) => None,
+        };
+    }
+}
+
+static DAEMON_PROBE: Mutex<ProbeBackoff> = Mutex::new(ProbeBackoff { retry_at: None });
+
 fn proxy_line_to_daemon_http(raw_json: &str) -> Option<(u16, String)> {
-    let cfg = config::load_config(&config::config_path()).unwrap_or_default();
+    let mut probe = DAEMON_PROBE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !probe.should_try(Instant::now()) {
+        return None;
+    }
+    let cfg = StandaloneAgentBackend::load_cfg();
     let port = cfg.settings.effective_mcp_port();
     let token = client_auth_token(&cfg, false).unwrap_or_default();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
-    proxy_line_to_http(addr, &token, raw_json)
+    let outcome = proxy_line_to_http(addr, &token, raw_json);
+    probe.record(&outcome, Instant::now());
+    match outcome {
+        DaemonProxy::Reply(status, body) => Some((status, body)),
+        DaemonProxy::Unreachable | DaemonProxy::Failed => None,
+    }
+}
+
+/// Outcome of handing one stdio line to the daemon's HTTP listener.
+#[derive(Debug)]
+enum DaemonProxy {
+    /// No listener of ours on the port, or the connection was refused: nothing was sent.
+    Unreachable,
+    /// Connected, but the exchange failed.
+    Failed,
+    Reply(u16, String),
 }
 
 /// Whether the listener on loopback `addr` may be handed the Bearer token: only when it runs
@@ -2610,12 +2655,25 @@ fn daemon_listener_trusted(addr: SocketAddr) -> bool {
     }
 }
 
-fn proxy_line_to_http(addr: SocketAddr, token: &str, raw_json: &str) -> Option<(u16, String)> {
+fn proxy_line_to_http(addr: SocketAddr, token: &str, raw_json: &str) -> DaemonProxy {
     if !daemon_listener_trusted(addr) {
-        return None;
+        return DaemonProxy::Unreachable;
     }
-    let port = addr.port();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return DaemonProxy::Unreachable;
+    };
+    match exchange_with_daemon(stream, addr.port(), token, raw_json) {
+        Some((status, body)) => DaemonProxy::Reply(status, body),
+        None => DaemonProxy::Failed,
+    }
+}
+
+fn exchange_with_daemon(
+    mut stream: TcpStream,
+    port: u16,
+    token: &str,
+    raw_json: &str,
+) -> Option<(u16, String)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
@@ -2649,21 +2707,39 @@ fn proxy_line_to_http(addr: SocketAddr, token: &str, raw_json: &str) -> Option<(
 
 struct StandaloneAgentBackend;
 
+/// config.toml as the stdio bridge last parsed it, keyed by path and text. `run_stdio_mcp`
+/// needs the config several times per message (proxy port and token, kill switch, backend);
+/// an unchanged file is then only read, not parsed again.
+static STDIO_CONFIG: Mutex<Option<(std::path::PathBuf, String, Config)>> = Mutex::new(None);
+
 impl StandaloneAgentBackend {
     fn load_cfg() -> Config {
         let p = config::config_path();
         if !p.exists() {
             return Config::default();
         }
-        config::load_config(&p).unwrap_or_else(|_| {
-            // The defaults have the kill switch on. Keep a hand-set `agent_mcp_enabled = false`
-            // even when another part of the file does not parse, and fail closed when the file
-            // cannot be read at all, so a broken config never re-opens the agent surface.
+        // The defaults have the kill switch on. Fail closed when the file cannot be read at
+        // all, and keep a hand-set `agent_mcp_enabled = false` even when another part of the
+        // file does not parse, so a broken config never re-opens the agent surface.
+        let Ok(raw) = fs_guard::read_to_string(&p) else {
             let mut cfg = Config::default();
-            cfg.settings.agent_mcp_enabled =
-                fs_guard::read_to_string(&p).is_ok_and(|raw| !raw_config_disables_agents(&raw));
+            cfg.settings.agent_mcp_enabled = false;
+            return cfg;
+        };
+        let mut cache = STDIO_CONFIG.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((path, text, cfg)) = cache.as_ref()
+            && *path == p
+            && *text == raw
+        {
+            return cfg.clone();
+        }
+        let cfg = config::parse_config(&raw, &p).unwrap_or_else(|_| {
+            let mut cfg = Config::default();
+            cfg.settings.agent_mcp_enabled = !raw_config_disables_agents(&raw);
             cfg
-        })
+        });
+        *cache = Some((p, raw, cfg.clone()));
+        cfg
     }
 
     fn try_pipe(cmd: &str) -> Option<Value> {
@@ -3986,7 +4062,9 @@ mod tests {
         assert!(daemon_listener_trusted(addr));
 
         let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        let (status, body) = proxy_line_to_http(addr, LOCAL_TOKEN, ping).expect("proxied");
+        let DaemonProxy::Reply(status, body) = proxy_line_to_http(addr, LOCAL_TOKEN, ping) else {
+            panic!("not proxied");
+        };
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 1);
 
@@ -4001,7 +4079,26 @@ mod tests {
             }
         }
         assert!(closed, "listener still registered after shutdown");
-        assert!(proxy_line_to_http(addr, LOCAL_TOKEN, ping).is_none());
+        assert!(matches!(
+            proxy_line_to_http(addr, LOCAL_TOKEN, ping),
+            DaemonProxy::Unreachable
+        ));
+    }
+
+    #[test]
+    fn stdio_proxy_backs_off_only_while_the_daemon_is_unreachable() {
+        let t0 = Instant::now();
+        let mut probe = ProbeBackoff::default();
+        assert!(probe.should_try(t0));
+        probe.record(&DaemonProxy::Unreachable, t0);
+        assert!(!probe.should_try(t0 + Duration::from_millis(500)));
+        assert!(probe.should_try(t0 + DAEMON_PROBE_BACKOFF));
+        // A daemon that answered, even with an error, is tried again on the next message.
+        probe.record(&DaemonProxy::Failed, t0);
+        assert!(probe.should_try(t0));
+        probe.record(&DaemonProxy::Unreachable, t0);
+        probe.record(&DaemonProxy::Reply(200, String::new()), t0);
+        assert!(probe.should_try(t0));
     }
 
     #[test]

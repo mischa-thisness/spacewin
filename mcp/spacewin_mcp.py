@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import hmac
 import ipaddress
 import json
@@ -308,6 +309,13 @@ def dump_config_toml(cfg: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Parsed config.toml per path, keyed by the file's text. The stdio loop and the --http
+# handler ask for the config on every message; a file that has not changed is then only
+# read, not parsed again. Callers get their own deep copy and may mutate it.
+_config_cache: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+_config_cache_lock = threading.Lock()
+
+
 def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
     p = path or config_path()
     base: Dict[str, Any] = {
@@ -324,6 +332,11 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
             # Unreadable config: keep the kill switch closed rather than assume the default.
             base["settings"]["agent_mcp_enabled"] = False
             return base
+        key = str(p)
+        with _config_cache_lock:
+            hit = _config_cache.get(key)
+        if hit is not None and hit[0] == text:
+            return copy.deepcopy(hit[1])
         try:
             parsed = parse_toml(text)
             base["version"] = int(parsed.get("version", 1))
@@ -344,6 +357,8 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
             # agent_mcp_enabled = false (mirrors raw_config_disables_agents in Rust).
             if raw_config_disables_agents(text):
                 base["settings"]["agent_mcp_enabled"] = False
+        with _config_cache_lock:
+            _config_cache[key] = (text, copy.deepcopy(base))
     return base
 
 
@@ -944,7 +959,15 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 # (urllib has no implicit loopback bypass, so the token would reach the proxy) and no redirects.
 _DAEMON_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
 
+# Connect limit for the daemon; the reply itself may take up to the read timeout.
+DAEMON_CONNECT_TIMEOUT_S = 1.0
 DAEMON_READ_TIMEOUT_S = 8.0
+# After the daemon could not be reached, skip further attempts for this long so each stdio
+# message does not pay for another probe. Meanwhile the standalone path still reaches a
+# running daemon over its Named Pipe.
+DAEMON_PROBE_BACKOFF_S = 2.0
+_daemon_probe_retry_at = 0.0
+_daemon_probe_lock = threading.Lock()
 
 
 def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str]) -> Optional[Tuple[int, str]]:
@@ -957,15 +980,17 @@ def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str])
         import ssl
 
         conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, parts.port or 443, timeout=DAEMON_READ_TIMEOUT_S, context=ssl.create_default_context()
+            host, parts.port or 443, timeout=DAEMON_CONNECT_TIMEOUT_S, context=ssl.create_default_context()
         )
     else:
-        conn = http.client.HTTPConnection(host, parts.port or 80, timeout=DAEMON_READ_TIMEOUT_S)
+        conn = http.client.HTTPConnection(host, parts.port or 80, timeout=DAEMON_CONNECT_TIMEOUT_S)
     try:
         try:
             conn.connect()
         except OSError:
             return None
+        if conn.sock is not None:
+            conn.sock.settimeout(DAEMON_READ_TIMEOUT_S)
         # Same Host value urllib would send (the daemon checks it against its allowlist).
         conn.request("POST", (parts.path or "") + path, body=body, headers={"Host": parts.netloc, **headers})
         resp = conn.getresponse()
@@ -980,25 +1005,39 @@ def proxy_to_daemon_http(
     disable_proxy: bool = False,
     port_override: Optional[int] = None,
 ) -> Optional[Tuple[int, str]]:
+    global _daemon_probe_retry_at
     if disable_proxy or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in _TRUTHY:
         return None
+    with _daemon_probe_lock:
+        if time.monotonic() < _daemon_probe_retry_at:
+            return None
     base_url = daemon_base_url(port_override)
-    if base_url is None or not _daemon_target_trusted(base_url):
+    if base_url is None:
         return None
-    token = auth_token()
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    reached = False
     try:
-        result = _daemon_post(base_url, "/mcp", raw_line.encode("utf-8"), headers)
-    except Exception:
+        if not _daemon_target_trusted(base_url):
+            return None
+        token = auth_token()
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            result = _daemon_post(base_url, "/mcp", raw_line.encode("utf-8"), headers)
+        except Exception:
+            # Connected, but the exchange failed: fall back for this message only.
+            reached = True
+            return None
+        if result is None:
+            return None
+        reached = True
+        status, body = result
+        if 200 <= status < 300 or status in (400, 401, 403, 503):
+            return status, body
         return None
-    if result is None:
-        return None
-    status, body = result
-    if 200 <= status < 300 or status in (400, 401, 403, 503):
-        return status, body
-    return None
+    finally:
+        with _daemon_probe_lock:
+            _daemon_probe_retry_at = 0.0 if reached else time.monotonic() + DAEMON_PROBE_BACKOFF_S
 
 
 def _current_session_id() -> Optional[int]:
@@ -2992,6 +3031,46 @@ def _self_test_daemon_transport() -> None:
                 os.environ[k] = v
 
 
+def _self_test_bridge_caching(tmp_cfg: Path) -> None:
+    """config.toml is parsed once per change, and an unreachable daemon is not re-probed per message."""
+    global _daemon_probe_retry_at
+    first = load_config(tmp_cfg)
+    first["rules"].append({"exe": "mutated.exe"})
+    again = load_config(tmp_cfg)
+    assert again is not first and {"exe": "mutated.exe"} not in again["rules"], "cached config shared with callers"
+    text = tmp_cfg.read_text(encoding="utf-8")
+    tmp_cfg.write_text(text.replace("show_hud = true", "show_hud = false"), encoding="utf-8")
+    assert load_config(tmp_cfg)["settings"]["show_hud"] is False, "external edit not picked up"
+    tmp_cfg.write_text(text, encoding="utf-8")
+    assert load_config(tmp_cfg)["settings"]["show_hud"] is True
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+    saved = {k: os.environ.get(k) for k in ("SPACEWIN_DISABLE_PROXY", "SPACEWIN_MCP_URL")}
+    try:
+        os.environ.pop("SPACEWIN_DISABLE_PROXY", None)
+        os.environ["SPACEWIN_MCP_URL"] = f"http://127.0.0.1:{closed_port}"
+        with _daemon_probe_lock:
+            _daemon_probe_retry_at = 0.0
+        started = time.monotonic()
+        assert proxy_to_daemon_http('{"jsonrpc":"2.0","id":1,"method":"ping"}') is None
+        assert time.monotonic() - started < DAEMON_CONNECT_TIMEOUT_S + 1.0, "unbounded connect to a closed port"
+        with _daemon_probe_lock:
+            assert _daemon_probe_retry_at > time.monotonic(), "no back-off after an unreachable daemon"
+        started = time.monotonic()
+        assert proxy_to_daemon_http('{"jsonrpc":"2.0","id":2,"method":"ping"}') is None
+        assert time.monotonic() - started < 0.05, "daemon re-probed during back-off"
+    finally:
+        with _daemon_probe_lock:
+            _daemon_probe_retry_at = 0.0
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
@@ -3037,6 +3116,7 @@ def run_self_test() -> int:
             assert display_path(prof / ".config" / "spacewin" / "config.toml", prof) == "%USERPROFILE%\\.config\\spacewin\\config.toml"
             assert display_path(Path("D:/elsewhere/config.toml"), prof) == "...\\config.toml"
             _self_test_daemon_transport()
+            _self_test_bridge_caching(tmp_cfg)
             assert handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, disable_proxy=True) is None
             assert handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, disable_proxy=True)["result"] == {}
 

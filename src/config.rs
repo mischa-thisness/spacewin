@@ -681,8 +681,13 @@ pub fn ensure_default_config(path: &Path) -> Result<bool, String> {
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_config(&raw, path)
+}
+
+/// Parse config.toml text already read from `path` (used only in error messages).
+pub fn parse_config(raw: &str, path: &Path) -> Result<Config, String> {
     let cfg: Config =
-        toml::from_str(&raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+        toml::from_str(raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
     if cfg.version != 1 {
         return Err(format!(
             "unsupported config version {} in {} (expected 1)",
