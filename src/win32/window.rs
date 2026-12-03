@@ -462,6 +462,15 @@ pub fn is_window_zoomed(hwnd: u32) -> bool {
     unsafe { IsZoomed(hwnd_from_u32(hwnd)) != 0 }
 }
 
+/// Is this window visible and not cloaked (for example on another virtual desktop)? Only such
+/// a window may be shown or activated on restore without surprising the user.
+#[must_use]
+pub fn is_window_shown_uncloaked(hwnd: u32) -> bool {
+    let h = hwnd_from_u32(hwnd);
+    let visible = unsafe { IsWindowVisible(h) != 0 };
+    visible && !is_window_cloaked(h)
+}
+
 #[must_use]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // HWND is an opaque Win32 handle, not a Rust pointer.
 pub fn is_window_cloaked(hwnd: HWND) -> bool {

@@ -34,7 +34,8 @@ use crate::win32::preview::PreviewOverlay;
 use crate::win32::window::{
     ProcessCache, WindowEligibility, WindowInfo, get_extended_frame_bounds, get_window_rect,
     hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_foreign_top_level_window,
-    is_own_process_hwnd, is_shell_hwnd, is_window_zoomed, snapshot_windows_cached,
+    is_own_process_hwnd, is_shell_hwnd, is_window_shown_uncloaked, is_window_zoomed,
+    snapshot_windows_cached,
 };
 
 const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -2760,10 +2761,16 @@ impl Engine {
 
     /// Put a window back as it was before tiling: maximised again if it was maximised (with its
     /// old restore size), otherwise at its saved visible rect.
+    ///
+    /// Maximising shows and activates the window, so a hidden window (an app closed to the
+    /// tray keeps its frame entry) or a cloaked one (another virtual desktop) only gets its
+    /// rect back instead of popping up or switching desktops.
     fn restore_original_frame(&self, hwnd: u32, rect: Rect) -> ApplyOutcome {
         match self.original_maximized.get(&hwnd) {
-            Some(&normal) => restore_window_maximized(hwnd, normal),
-            None => restore_window_frame(hwnd, rect),
+            Some(&normal) if is_window_shown_uncloaked(hwnd) => {
+                restore_window_maximized(hwnd, normal)
+            }
+            _ => restore_window_frame(hwnd, rect),
         }
     }
 
