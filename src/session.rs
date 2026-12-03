@@ -52,6 +52,10 @@ pub struct SavedMonitor {
 pub struct SavedOriginalFrame {
     pub sig: SavedWindowSig,
     pub rect: Rect,
+    /// Set when the window was maximised before tiling: its restored ("normal") rect in
+    /// workspace coordinates, so restore can maximise it again. Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_normal: Option<Rect>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -122,6 +126,18 @@ mod tests {
     use crate::core::{Axis, SlotId};
 
     #[test]
+    fn original_frames_without_maximized_state_still_load() {
+        // Files written before maximised state was recorded have no `maximized_normal`.
+        let raw = r#"{"sig":{"hwnd":4660,"exe":"notepad.exe","launched_at":1},
+            "rect":{"x":10,"y":20,"width":800,"height":600}}"#;
+        let frame: SavedOriginalFrame = serde_json::from_str(raw).expect("old frame parses");
+        assert_eq!(frame.rect, Rect::new(10, 20, 800, 600));
+        assert_eq!(frame.maximized_normal, None);
+        let json = serde_json::to_string(&frame).expect("serialize");
+        assert!(!json.contains("maximized_normal"));
+    }
+
+    #[test]
     fn session_roundtrips_and_rejects_stale_hwnd_reuse() {
         let dir = std::env::temp_dir().join(format!("spacewin-session-test-{}", std::process::id()));
         let path = dir.join("session.json");
@@ -149,6 +165,7 @@ mod tests {
             original_frames: vec![SavedOriginalFrame {
                 sig: sig.clone(),
                 rect: Rect::new(100, 100, 1200, 800),
+                maximized_normal: Some(Rect::new(200, 150, 900, 600)),
             }],
             manual_floats: vec![sig.clone()],
             home_monitors: vec![SavedHomeMonitor {

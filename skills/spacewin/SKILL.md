@@ -36,4 +36,4 @@ Use this skill whenever the user wants to inspect, arrange, focus, swap, resize,
 - **Non-Destructive by Default:** Never close user windows; `close_excluded_check` is strictly a read-only eligibility/rule diagnostic.
 - **Zero Cloud & Secret Hygiene:** Never print or log `agent_remote_token` or `SPACEWIN_MCP_TOKEN`; `spacewin://config` automatically redacts tokens.
 - **Access Settings Belong to the User:** `spacewin_config set` refuses `agent_mcp_enabled`, `agent_mcp_port`, `agent_bind_host`, `agent_remote_token`, `agent_allow_plaintext_remote` and `agent_expose_titles` with `setting_not_agent_writable`. Do not try to work around it; ask the user to edit `config.toml` if a change is really needed.
-- **Reversible Workspace Edits:** When experimenting with a major rearrangement, remember that `spacewin_reframe(restore_frames=true)` restores original pre-tiling window frames cleanly.
+- **Reversible Workspace Edits:** When experimenting with a major rearrangement, remember that `spacewin_reframe(restore_frames=true)` restores original pre-tiling window frames cleanly (windows that were maximised before tiling come back maximised, with their old restore size).

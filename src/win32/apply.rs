@@ -3,7 +3,7 @@
 use std::mem::zeroed;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, FALSE, GetLastError, HWND, POINT, TRUE,
+    ERROR_ACCESS_DENIED, FALSE, GetLastError, HWND, POINT, RECT, TRUE,
 };
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -12,10 +12,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
-    EndDeferWindowPos, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    EndDeferWindowPos, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowPlacement,
     GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
-    SM_SWAPBUTTON, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    SM_SWAPBUTTON, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
+    ShowWindowAsync, WINDOWPLACEMENT,
 };
 
 use crate::core::Rect;
@@ -359,6 +360,56 @@ pub fn restore_window_frame(hwnd_id: u32, target: Rect) -> ApplyOutcome {
     let visible = get_extended_frame_bounds(hwnd).unwrap_or(outer);
     let swp = inflate_for_insets(target, compute_insets(outer, visible));
     apply_single_swp(hwnd_id, hwnd, visible, target, swp, 2, false).outcome
+}
+
+fn window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut wp: WINDOWPLACEMENT = unsafe { zeroed() };
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    (unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0).then_some(wp)
+}
+
+/// The window's restored ("normal") rect from `GetWindowPlacement`, in workspace coordinates.
+/// For a maximised window this is the size the restore button returns it to.
+#[must_use]
+pub fn normal_placement_rect(hwnd_id: u32) -> Option<Rect> {
+    let r = window_placement(hwnd_from_u32(hwnd_id))?.rcNormalPosition;
+    let rect = Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
+    (rect.width > 0 && rect.height > 0).then_some(rect)
+}
+
+/// Return a window that was maximised before tiling to that state: `normal` (from
+/// [`normal_placement_rect`]) becomes its restored rect again and it is maximised on the
+/// monitor that rect is on. `SetWindowPlacement` keeps the result on a visible monitor.
+pub fn restore_window_maximized(hwnd_id: u32, normal: Rect) -> ApplyOutcome {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return ApplyOutcome::Gone;
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return ApplyOutcome::Hung;
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        return ApplyOutcome::Unchanged;
+    }
+    let Some(mut wp) = window_placement(hwnd) else {
+        return ApplyOutcome::Failed(unsafe { GetLastError() });
+    };
+    wp.showCmd = SW_SHOWMAXIMIZED as u32;
+    wp.rcNormalPosition = RECT {
+        left: normal.x,
+        top: normal.y,
+        right: normal.right(),
+        bottom: normal.bottom(),
+    };
+    if unsafe { SetWindowPlacement(hwnd, &wp) } == 0 {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_ACCESS_DENIED {
+            ApplyOutcome::AccessDenied
+        } else {
+            ApplyOutcome::Failed(err)
+        };
+    }
+    ApplyOutcome::Applied
 }
 
 /// Focus `hwnd_id` without injecting synthetic Alt keystrokes (anti-cheat & menu-bar safe).

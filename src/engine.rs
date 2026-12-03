@@ -25,7 +25,7 @@ use crate::session::{
 use crate::sw_log;
 use crate::win32::apply::{
     ApplyOutcome, ApplyResult, apply_placements, cursor_pos, focus_window, foreground_hwnd,
-    restore_window_frame, warp_cursor,
+    normal_placement_rect, restore_window_frame, restore_window_maximized, warp_cursor,
 };
 use crate::win32::displays::{DisplayInfo, display_at_point, enumerate_displays};
 use crate::win32::events::{WinEventKind, set_dragging_hint, set_location_watch};
@@ -281,6 +281,8 @@ pub struct Engine {
     external_move_at: HashMap<u32, Instant>,
     access_denied_hwnds: HashSet<u32>,
     original_frames: HashMap<u32, Rect>,
+    /// Restored ("normal") rect of windows that were maximised before tiling.
+    original_maximized: HashMap<u32, Rect>,
     minimum_sizes: HashMap<u32, (i32, i32)>,
     active_gesture: Option<ActiveGesture>,
     reconcile_due: Option<Instant>,
@@ -325,6 +327,7 @@ impl Engine {
             external_move_at: HashMap::new(),
             access_denied_hwnds: HashSet::new(),
             original_frames: HashMap::new(),
+            original_maximized: HashMap::new(),
             minimum_sizes: HashMap::new(),
             active_gesture: None,
             reconcile_due: if start_paused {
@@ -360,6 +363,9 @@ impl Engine {
                 && entry.sig.matches_live(w.hwnd, &w.exe, w.launched_at)
             {
                 self.original_frames.insert(w.hwnd, entry.rect);
+                if let Some(normal) = entry.maximized_normal {
+                    self.original_maximized.insert(w.hwnd, normal);
+                }
                 restored_frames += 1;
             }
         }
@@ -465,6 +471,7 @@ impl Engine {
                 self.window_sigs.get(&hwnd).map(|sig| SavedOriginalFrame {
                     sig: sig.clone(),
                     rect,
+                    maximized_normal: self.original_maximized.get(&hwnd).copied(),
                 })
             })
             .collect();
@@ -911,6 +918,7 @@ impl Engine {
         self.external_move_at.remove(&hwnd);
         self.access_denied_hwnds.remove(&hwnd);
         self.original_frames.remove(&hwnd);
+        self.original_maximized.remove(&hwnd);
         self.minimum_sizes.remove(&hwnd);
         self.home_monitor.remove(&hwnd);
         self.routed_hwnds.remove(&hwnd);
@@ -1074,6 +1082,12 @@ impl Engine {
                     self.original_frames.entry(win.hwnd)
                 {
                     e.insert(win.visible_rect);
+                    // Tiling un-maximises it; keep what restore needs to maximise it again.
+                    if win.is_maximized
+                        && let Some(normal) = normal_placement_rect(win.hwnd)
+                    {
+                        self.original_maximized.insert(win.hwnd, normal);
+                    }
                     state_mutated = true;
                 }
                 self.home_monitor
@@ -2555,7 +2569,7 @@ impl Engine {
             self.manual_floats.insert(hwnd);
             self.untrack_tiled(hwnd);
             if let Some(&orig) = self.original_frames.get(&hwnd) {
-                let _ = restore_window_frame(hwnd, orig);
+                let _ = self.restore_original_frame(hwnd, orig);
             }
             self.mark_session_dirty();
             self.reconcile_all(true);
@@ -2593,7 +2607,7 @@ impl Engine {
         self.manual_floats.insert(hwnd);
         self.untrack_tiled(hwnd);
         if let Some(&orig) = self.original_frames.get(&hwnd) {
-            let _ = restore_window_frame(hwnd, orig);
+            let _ = self.restore_original_frame(hwnd, orig);
         }
         self.mark_session_dirty();
         self.reconcile_all(true);
@@ -2687,17 +2701,33 @@ impl Engine {
             .copied()
             .unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
         let mut restored = 0;
+        // Maximising activates a window; give focus back to whatever had it.
+        let focused = foreground_hwnd();
+        let mut maximized_any = false;
         let snapshot: Vec<(u32, Rect)> = self.original_frames.iter().map(|(&h, &r)| (h, r)).collect();
         for (hwnd, orig) in snapshot {
             let safe = crate::core::geometry::onto_displays(orig, &displays, fallback);
+            maximized_any |= self.original_maximized.contains_key(&hwnd);
             if matches!(
-                restore_window_frame(hwnd, safe),
+                self.restore_original_frame(hwnd, safe),
                 ApplyOutcome::Applied | ApplyOutcome::Constrained { .. }
             ) {
                 restored += 1;
             }
         }
+        if maximized_any && let Some(fg) = focused {
+            let _ = focus_window(fg);
+        }
         restored
+    }
+
+    /// Put a window back as it was before tiling: maximised again if it was maximised (with its
+    /// old restore size), otherwise at its saved visible rect.
+    fn restore_original_frame(&self, hwnd: u32, rect: Rect) -> ApplyOutcome {
+        match self.original_maximized.get(&hwnd) {
+            Some(&normal) => restore_window_maximized(hwnd, normal),
+            None => restore_window_frame(hwnd, rect),
+        }
     }
 
     /// Build a live, self-contained UI snapshot for the SpaceWin tray flyout.
