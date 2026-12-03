@@ -23,12 +23,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import difflib
 import hmac
 import ipaddress
+import itertools
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -120,90 +124,165 @@ def display_path(path: Path, profile: Optional[Path] = None) -> str:
         return f"...\\{name}" if name else "..."
 
 
-def _parse_toml_scalar(raw: str) -> Any:
-    val = raw.strip()
-    # Strip trailing inline comment outside quotes
-    in_quote: Optional[str] = None
-    escaped = False
-    clean_chars: List[str] = []
-    for ch in val:
-        if escaped:
-            clean_chars.append(ch)
-            escaped = False
+_TOML_UNESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\", "e": "\x1b"}
+
+
+def _toml_unescape(raw: str) -> str:
+    out: List[str] = []
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
             continue
-        if ch == "\\" and in_quote == '"':
-            clean_chars.append(ch)
-            escaped = True
-            continue
-        if ch in ('"', "'"):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
-                in_quote = None
-            clean_chars.append(ch)
-            continue
-        if ch == "#" and in_quote is None:
-            break
-        clean_chars.append(ch)
-    val = "".join(clean_chars).strip()
-    if not val:
-        return ""
-    if val == "true":
-        return True
-    if val == "false":
-        return False
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-        if val.startswith('"'):
+        nxt = raw[i + 1]
+        if nxt in _TOML_UNESCAPES:
+            out.append(_TOML_UNESCAPES[nxt])
+            i += 2
+        elif nxt in "uU":
+            width = 4 if nxt == "u" else 8
             try:
-                return json.loads(val)
-            except Exception:
-                return val[1:-1]
-        return val[1:-1]
-    if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_toml_scalar(part) for part in inner.split(",") if part.strip()]
+                out.append(chr(int(raw[i + 2 : i + 2 + width], 16)))
+            except ValueError:
+                out.append(raw[i : i + 2 + width])
+            i += 2 + width
+        elif nxt in " \t\r\n":  # line-ending backslash in a multi-line basic string
+            i += 1
+            while i < n and raw[i] in " \t\r\n":
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_FB_TOKEN_RE = re.compile(r"[^\s,\]}#]+")
+
+
+def _fb_skip(s: str, pos: int) -> int:
+    """Skip whitespace, newlines and comments (inside arrays and inline tables)."""
+    while pos < len(s):
+        if s[pos] in " \t\r\n,":
+            pos += 1
+        elif s[pos] == "#":
+            nl = s.find("\n", pos)
+            pos = len(s) if nl < 0 else nl + 1
+        else:
+            break
+    return pos
+
+
+def _fb_value(s: str, pos: int) -> Tuple[Any, int]:
+    """Parse one TOML value at s[pos] for the Python 3.9/3.10 fallback reader."""
+    while pos < len(s) and s[pos] in " \t":
+        pos += 1
+    if pos >= len(s):
+        return "", pos
+    for quote in ('"""', "'''"):
+        if s.startswith(quote, pos):
+            end = s.find(quote, pos + 3)
+            end = len(s) if end < 0 else end
+            while s.startswith(quote[0], end + 3):
+                end += 1
+            body = s[pos + 3 : end]
+            if body.startswith("\r\n"):
+                body = body[2:]
+            elif body.startswith("\n"):
+                body = body[1:]
+            return (_toml_unescape(body) if quote == '"""' else body), end + 3
+    ch = s[pos]
+    if ch == '"':
+        k = pos + 1
+        while k < len(s) and s[k] != '"':
+            k += 2 if s[k] == "\\" else 1
+        return _toml_unescape(s[pos + 1 : k]), k + 1
+    if ch == "'":
+        k = s.find("'", pos + 1)
+        k = len(s) if k < 0 else k
+        return s[pos + 1 : k], k + 1
+    if ch == "[":
+        items: List[Any] = []
+        pos = _fb_skip(s, pos + 1)
+        while pos < len(s) and s[pos] != "]":
+            item, pos = _fb_value(s, pos)
+            items.append(item)
+            pos = _fb_skip(s, pos)
+        return items, pos + 1
+    if ch == "{":
+        table: Dict[str, Any] = {}
+        pos = _fb_skip(s, pos + 1)
+        while pos < len(s) and s[pos] != "}":
+            got = _parse_key_parts(s, pos)
+            if got is None or got[1] >= len(s) or s[got[1]] != "=":
+                break
+            item, pos = _fb_value(s, got[1] + 1)
+            target = table
+            for part in got[0][:-1]:
+                nxt = target.setdefault(part, {})
+                target = nxt if isinstance(nxt, dict) else {}
+            target[got[0][-1]] = item
+            pos = _fb_skip(s, pos)
+        return table, pos + 1
+    m = _FB_TOKEN_RE.match(s, pos)
+    token = m.group(0) if m else ""
+    end = m.end() if m else pos + 1
+    if token in ("true", "false"):
+        return token == "true", end
     try:
-        return int(val)
+        return int(token.replace("_", ""), 0) if token[:2].lower() in ("0x", "0o", "0b") else int(token.replace("_", "")), end
     except ValueError:
         pass
     try:
-        return float(val)
+        return float(token.replace("_", "")), end
     except ValueError:
-        return val
+        return token, end
 
 
 def _fallback_parse_toml(text: str) -> Dict[str, Any]:
-    """Minimal stdlib TOML parser for SpaceWin's config.toml schema on Python 3.9/3.10."""
+    """Stdlib TOML reader for SpaceWin's config.toml on Python 3.9/3.10 (no tomllib): comments,
+    quoted keys (such as "alt+="), multi-line arrays and inline tables. Read-only: save_config
+    refuses to edit an existing file without tomllib."""
     root: Dict[str, Any] = {}
     current: Dict[str, Any] = root
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[[") and line.endswith("]]"):
-            key = line[2:-2].strip()
-            arr = root.setdefault(key, [])
-            if isinstance(arr, list):
-                tbl: Dict[str, Any] = {}
-                arr.append(tbl)
-                current = tbl
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-            target = root
-            for part in section.split("."):
-                part = part.strip()
+    lines = text.splitlines()
+
+    def descend(parts: List[str]) -> Dict[str, Any]:
+        target = root
+        for part in parts:
+            nxt = target.setdefault(part, {})
+            if isinstance(nxt, list):
+                nxt = nxt[-1] if nxt and isinstance(nxt[-1], dict) else {}
+            target = nxt if isinstance(nxt, dict) else {}
+        return target
+
+    i = 0
+    while i < len(lines):
+        kv = _key_line(lines[i])
+        if kv is not None:
+            parts, col = kv
+            end, _ = _scan_value(lines, i, col)
+            chunk = "\n".join([lines[i][col:], *lines[i + 1 : end + 1]])
+            target = current
+            for part in parts[:-1]:
                 nxt = target.setdefault(part, {})
-                if isinstance(nxt, dict):
-                    target = nxt
-            current = target
+                target = nxt if isinstance(nxt, dict) else {}
+            target[parts[-1]] = _fb_value(chunk, 0)[0]
+            i = end + 1
             continue
-        if "=" in line:
-            k_raw, v_raw = line.split("=", 1)
-            key = k_raw.strip().strip('"').strip("'")
-            current[key] = _parse_toml_scalar(v_raw)
+        hdr = _header_line(lines[i])
+        if hdr is not None:
+            kind, name = hdr
+            parts = name.split(".")
+            if kind == "aot":
+                parent = descend(parts[:-1])
+                arr = parent.setdefault(parts[-1], [])
+                current = {}
+                if isinstance(arr, list):
+                    arr.append(current)
+            else:
+                current = descend(parts)
+        i += 1
     return root
 
 
@@ -342,15 +421,38 @@ _config_cache: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 _config_cache_lock = threading.Lock()
 
 
-def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
-    p = path or config_path()
-    base: Dict[str, Any] = {
+def _default_config() -> Dict[str, Any]:
+    return {
         "version": 1,
         "settings": {**DEFAULT_SETTINGS, "gaps": dict(DEFAULT_SETTINGS["gaps"])},
         "hotkeys": {"enabled": True, "defaults": True, "bindings": {}},
         "monitors": [],
         "rules": [],
     }
+
+
+def _normalize_config(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """Defaults merged with a parsed config.toml, the shape load_config returns."""
+    base = _default_config()
+    base["version"] = int(parsed.get("version", 1))
+    if isinstance(parsed.get("settings"), dict):
+        raw_s = dict(parsed["settings"])
+        raw_gaps = raw_s.pop("gaps", None)
+        base["settings"].update(raw_s)
+        if isinstance(raw_gaps, dict):
+            base["settings"]["gaps"].update(raw_gaps)
+    if isinstance(parsed.get("hotkeys"), dict):
+        base["hotkeys"].update(parsed["hotkeys"])
+    if isinstance(parsed.get("monitors"), list):
+        base["monitors"] = list(parsed["monitors"])
+    if isinstance(parsed.get("rules"), list):
+        base["rules"] = list(parsed["rules"])
+    return base
+
+
+def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = path or config_path()
+    base = _default_config()
     if p.exists():
         try:
             text = p.read_text(encoding="utf-8")
@@ -364,20 +466,7 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
         if hit is not None and hit[0] == text:
             return copy.deepcopy(hit[1])
         try:
-            parsed = parse_toml(text)
-            base["version"] = int(parsed.get("version", 1))
-            if isinstance(parsed.get("settings"), dict):
-                raw_s = dict(parsed["settings"])
-                raw_gaps = raw_s.pop("gaps", None)
-                base["settings"].update(raw_s)
-                if isinstance(raw_gaps, dict):
-                    base["settings"]["gaps"].update(raw_gaps)
-            if isinstance(parsed.get("hotkeys"), dict):
-                base["hotkeys"].update(parsed["hotkeys"])
-            if isinstance(parsed.get("monitors"), list):
-                base["monitors"] = list(parsed["monitors"])
-            if isinstance(parsed.get("rules"), list):
-                base["rules"] = list(parsed["rules"])
+            base = _normalize_config(parse_toml(text))
         except Exception:
             # A file that does not parse must not re-open the agent surface: keep a hand-set
             # agent_mcp_enabled = false (mirrors raw_config_disables_agents in Rust).
@@ -396,34 +485,446 @@ def raw_config_disables_agents(text: str) -> bool:
     return False
 
 
-def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
-    """Rewrite config.toml from `cfg`. Raises ConfigWriteError, writing nothing, when the
-    current file cannot be read or parsed (load_config then returned defaults, so writing
-    would replace the user's rules and settings) or when the new text would not parse.
-    The parse checks need tomllib (Python 3.11+); on 3.9/3.10 only an unreadable file is refused."""
-    p = path or config_path()
-    if p.exists():
-        try:
-            existing = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as e:
-            raise ConfigWriteError(f"{display_path(p)} could not be read ({type(e).__name__}); not overwriting it") from e
-        if tomllib is not None:
+# --- Comment-preserving config.toml edits -----------------------------------------------
+# save_config never regenerates an existing file. It diffs the wanted config against what the
+# file holds and changes only the keys, [[rules]] and [[monitors]] entries that differ, so
+# comments, ordering and keys this bridge does not know survive. The result is parsed again
+# and must mean exactly the wanted config; otherwise nothing is written.
+
+_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+_MONITOR_KEYS = ("match", "layout", "inner_gap", "outer_gap", "single_window_max_width", "single_window_max_height", "ignore")
+_RULE_KEYS = ("exe", "class", "title_contains", "aumid", "action", "monitor")
+_tmp_counter = itertools.count(1)
+
+
+def _toml_key(key: str) -> str:
+    return key if _BARE_KEY_RE.fullmatch(key) else _toml_str(key)
+
+
+def _parse_key_parts(s: str, pos: int) -> Optional[Tuple[List[str], int]]:
+    """Parse a (possibly dotted) TOML key starting at s[pos]; returns (parts, index after it)."""
+    parts: List[str] = []
+    n = len(s)
+    while True:
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        if pos >= n:
+            return None
+        if s[pos] == '"':
+            k = pos + 1
+            while k < n and s[k] != '"':
+                k += 2 if s[k] == "\\" else 1
+            if k >= n:
+                return None
             try:
-                tomllib.loads(existing)
+                parts.append(json.loads(s[pos : k + 1]))
+            except ValueError:
+                return None
+            pos = k + 1
+        elif s[pos] == "'":
+            k = s.find("'", pos + 1)
+            if k < 0:
+                return None
+            parts.append(s[pos + 1 : k])
+            pos = k + 1
+        else:
+            m = _BARE_KEY_RE.match(s, pos)
+            if not m:
+                return None
+            parts.append(m.group(0))
+            pos = m.end()
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        if pos < n and s[pos] == ".":
+            pos += 1
+            continue
+        return parts, pos
+
+
+def _key_line(line: str) -> Optional[Tuple[List[str], int]]:
+    """(key parts, index just after '=') for a `key = value` line, else None."""
+    stripped = line.lstrip()
+    if not stripped or stripped[0] in "#[":
+        return None
+    got = _parse_key_parts(line, len(line) - len(stripped))
+    if got is None or got[1] >= len(line) or line[got[1]] != "=":
+        return None
+    return got[0], got[1] + 1
+
+
+def _header_line(line: str) -> Optional[Tuple[str, str]]:
+    """("table" | "aot", dotted name) for a `[table]` or `[[array]]` header line."""
+    s = line.strip()
+    if not s.startswith("["):
+        return None
+    aot = s.startswith("[[")
+    got = _parse_key_parts(s, 2 if aot else 1)
+    if got is None:
+        return None
+    parts, pos = got
+    close = "]]" if aot else "]"
+    if not s.startswith(close, pos):
+        return None
+    rest = s[pos + len(close) :].strip()
+    if rest and not rest.startswith("#"):
+        return None
+    return ("aot" if aot else "table"), ".".join(parts)
+
+
+def _scan_value(lines: List[str], i: int, col: int) -> Tuple[int, int]:
+    """Where the value that starts at lines[i][col] ends: (last line index, column of a trailing
+    comment on that line or -1). Follows strings, multi-line strings, arrays and inline tables."""
+    depth = 0
+    ml: Optional[str] = None
+    j, c = i, col
+    while j < len(lines):
+        line = lines[j]
+        n = len(line)
+        comment = -1
+        while c < n:
+            if ml is not None:
+                if line.startswith(ml, c):
+                    c += 3
+                    while c < n and line[c] == ml[0]:
+                        c += 1
+                    ml = None
+                elif ml == '"""' and line[c] == "\\":
+                    c += 2
+                else:
+                    c += 1
+                continue
+            ch = line[c]
+            if ch == "#":
+                comment = c
+                break
+            if line.startswith('"""', c) or line.startswith("'''", c):
+                ml = line[c : c + 3]
+                c += 3
+            elif ch == '"':
+                c += 1
+                while c < n and line[c] != '"':
+                    c += 2 if line[c] == "\\" else 1
+                c += 1
+            elif ch == "'":
+                end = line.find("'", c + 1)
+                c = n if end < 0 else end + 1
+            else:
+                if ch in "[{":
+                    depth += 1
+                elif ch in "]}":
+                    depth -= 1
+                c += 1
+        if ml is None and depth <= 0:
+            return j, comment
+        j += 1
+        c = 0
+    return len(lines) - 1, -1
+
+
+class _TomlLines:
+    """config.toml as lines, with just enough structure to edit keys and [[array]] entries."""
+
+    def __init__(self, text: str) -> None:
+        self.newline = "\r\n" if "\r\n" in text else "\n"
+        self.trailing_newline = text.endswith(("\n", "\r"))
+        self.lines = text.splitlines()
+
+    def text(self) -> str:
+        out = self.newline.join(self.lines)
+        return out + self.newline if (self.trailing_newline or not out) else out
+
+    def segments(self) -> List[Dict[str, Any]]:
+        segs: List[Dict[str, Any]] = []
+        cur: Dict[str, Any] = {"kind": "root", "name": "", "header": -1, "keys": []}
+        i = 0
+        while i < len(self.lines):
+            kv = _key_line(self.lines[i])
+            if kv is not None:
+                end, comment = _scan_value(self.lines, i, kv[1])
+                cur["keys"].append({"parts": kv[0], "start": i, "end": end, "col": kv[1], "comment": comment})
+                i = end + 1
+                continue
+            hdr = _header_line(self.lines[i])
+            if hdr is not None:
+                cur["stop"] = i
+                segs.append(cur)
+                cur = {"kind": hdr[0], "name": hdr[1], "header": i, "keys": []}
+            i += 1
+        cur["stop"] = len(self.lines)
+        segs.append(cur)
+        return segs
+
+    def _find(self, table: str, aot_index: Optional[int]) -> Optional[Dict[str, Any]]:
+        segs = self.segments()
+        if aot_index is not None:
+            aots = [s for s in segs if s["kind"] == "aot" and s["name"] == table]
+            return aots[aot_index] if aot_index < len(aots) else None
+        for s in segs:
+            if s["kind"] in ("root", "table") and s["name"] == table:
+                return s
+        return None
+
+    def aot_count(self, name: str) -> int:
+        return sum(1 for s in self.segments() if s["kind"] == "aot" and s["name"] == name)
+
+    @staticmethod
+    def _last_line(seg: Dict[str, Any]) -> int:
+        """Index of the last line that belongs to the segment's header or keys."""
+        return seg["keys"][-1]["end"] if seg["keys"] else seg["header"]
+
+    def set_key(self, table: str, key: str, val: str, aot_index: Optional[int] = None) -> None:
+        seg = self._find(table, aot_index)
+        if seg is None:
+            if aot_index is not None:
+                raise ConfigWriteError(f"[[{table}]] entry {aot_index} not found in config.toml")
+            # New table: after its parent table's section when there is one, else at the end.
+            parent = table.rsplit(".", 1)[0] if "." in table else None
+            pos = len(self.lines)
+            for s in self.segments():
+                if parent is not None and (s["name"] == parent or s["name"].startswith(parent + ".")) and s["kind"] == "table":
+                    pos = self._last_line(s) + 1
+            block = [f"[{'.'.join(_toml_key(p) for p in table.split('.'))}]", f"{_toml_key(key)} = {val}"]
+            if pos > 0 and self.lines[pos - 1].strip():
+                block.insert(0, "")
+            self.lines[pos:pos] = block
+            return
+        for kv in seg["keys"]:
+            if kv["parts"] == [key]:
+                prefix = self.lines[kv["start"]][: kv["col"]].rstrip()
+                new = f"{prefix} {val}"
+                if kv["comment"] >= 0 and kv["start"] == kv["end"]:
+                    line = self.lines[kv["end"]]
+                    before = line[: kv["comment"]]
+                    new += (before[len(before.rstrip()) :] or " ") + line[kv["comment"] :]
+                self.lines[kv["start"] : kv["end"] + 1] = [new]
+                return
+        if seg["keys"]:
+            last = seg["keys"][-1]
+            ref = self.lines[last["start"]]
+            indent = ref[: len(ref) - len(ref.lstrip())]
+            pos = last["end"] + 1
+        else:
+            indent = ""
+            pos = seg["header"] + 1
+        self.lines.insert(pos, f"{indent}{_toml_key(key)} = {val}")
+
+    def remove_key(self, table: str, key: str, aot_index: Optional[int] = None) -> None:
+        seg = self._find(table, aot_index)
+        if seg is None:
+            return
+        for kv in seg["keys"]:
+            if kv["parts"] == [key]:
+                del self.lines[kv["start"] : kv["end"] + 1]
+                return
+
+    def delete_aot(self, name: str, index: int) -> None:
+        seg = self._find(name, index)
+        if seg is None:
+            raise ConfigWriteError(f"[[{name}]] entry {index} not found in config.toml")
+        start = seg["header"]
+        del self.lines[start : self._last_line(seg) + 1]
+        if 0 < start <= len(self.lines) and not self.lines[start - 1].strip() and (start == len(self.lines) or not self.lines[start].strip()):
+            del self.lines[start - 1]
+
+    def insert_aot(self, name: str, index: int, body: List[str]) -> None:
+        aots = [s for s in self.segments() if s["kind"] == "aot" and s["name"] == name]
+        header = f"[[{_toml_key(name)}]]"
+        if index < len(aots):
+            pos = aots[index]["header"]
+            block = [header, *body, ""]
+        else:
+            pos = self._last_line(aots[-1]) + 1 if aots else len(self.lines)
+            block = [header, *body]
+            if pos > 0 and self.lines[pos - 1].strip():
+                block.insert(0, "")
+        self.lines[pos:pos] = block
+
+
+def _toml_value_for_edit(val: Any, where: str) -> str:
+    if isinstance(val, dict) or (isinstance(val, list) and any(isinstance(v, (dict, list)) for v in val)):
+        raise ConfigWriteError(f"cannot write the nested value of {where}; edit config.toml by hand")
+    return _toml_val(val)
+
+
+def _patch_table(doc: _TomlLines, table: str, old: Dict[str, Any], new: Dict[str, Any], aot_index: Optional[int] = None) -> None:
+    for key, val in new.items():
+        if val is None:
+            if old.get(key) is not None:
+                doc.remove_key(table, key, aot_index)
+        elif key not in old or old[key] != val or type(old[key]) is not type(val):
+            doc.set_key(table, key, _toml_value_for_edit(val, f"{table}.{key}"), aot_index)
+    for key in old:
+        if key not in new:
+            doc.remove_key(table, key, aot_index)
+
+
+def _entry_body(entry: Dict[str, Any], order: Tuple[str, ...], where: str) -> List[str]:
+    keys = [k for k in order if k in entry] + [k for k in entry if k not in order]
+    return [f"{_toml_key(k)} = {_toml_value_for_edit(entry[k], where)}" for k in keys if entry[k] is not None]
+
+
+def _patch_array(doc: _TomlLines, name: str, old: List[Any], new: List[Any], order: Tuple[str, ...]) -> None:
+    if old == new:
+        return
+    if not all(isinstance(e, dict) for e in list(old) + list(new)) or doc.aot_count(name) != len(old):
+        raise ConfigWriteError(
+            f"`{name}` in config.toml is not written as [[{name}]] tables, so it cannot be edited without "
+            "rewriting it; edit it by hand or start the SpaceWin daemon"
+        )
+    key = lambda e: json.dumps(e, sort_keys=True)  # noqa: E731
+    ops = difflib.SequenceMatcher(None, [key(e) for e in old], [key(e) for e in new], autojunk=False).get_opcodes()
+    for tag, i1, i2, j1, j2 in reversed(ops):
+        if tag == "equal":
+            continue
+        # Entries replaced one for one are edited in place (keeping their comments); only the
+        # surplus is deleted or inserted. Later indices first, so earlier ones stay valid.
+        common = min(i2 - i1, j2 - j1) if tag == "replace" else 0
+        for k in reversed(range(i1 + common, i2)):
+            doc.delete_aot(name, k)
+        for k, entry in enumerate(new[j1 + common : j2]):
+            doc.insert_aot(name, i1 + common + k, _entry_body(entry, order, f"[[{name}]]"))
+        for k in range(common):
+            _patch_table(doc, name, old[i1 + k], new[j1 + k], aot_index=i1 + k)
+
+
+def patch_config_text(text: str, old: Dict[str, Any], new: Dict[str, Any]) -> str:
+    """Edit config.toml `text` (whose normalised content is `old`) so that it holds `new`,
+    touching only what differs."""
+    doc = _TomlLines(text)
+    _patch_table(doc, "", {"version": old.get("version", 1)}, {"version": new.get("version", 1)})
+    old_s, new_s = dict(old.get("settings") or {}), dict(new.get("settings") or {})
+    old_g, new_g = old_s.pop("gaps", None) or {}, new_s.pop("gaps", None) or {}
+    _patch_table(doc, "settings", old_s, new_s)
+    _patch_table(doc, "settings.gaps", old_g, new_g)
+    old_h, new_h = dict(old.get("hotkeys") or {}), dict(new.get("hotkeys") or {})
+    old_b, new_b = old_h.pop("bindings", None) or {}, new_h.pop("bindings", None) or {}
+    _patch_table(doc, "hotkeys", old_h, new_h)
+    _patch_table(doc, "hotkeys.bindings", old_b, new_b)
+    _patch_array(doc, "monitors", list(old.get("monitors") or []), list(new.get("monitors") or []), _MONITOR_KEYS)
+    _patch_array(doc, "rules", list(old.get("rules") or []), list(new.get("rules") or []), _RULE_KEYS)
+    return doc.text()
+
+
+@contextlib.contextmanager
+def config_file_lock(p: Path, timeout: float = 5.0) -> Any:
+    """Advisory lock on `<config>.lock` around a read-modify-write of config.toml. The Rust
+    writers (config::ConfigLock) lock byte 0 of the same file, so the daemon, `spacewin --mcp`
+    and this bridge never interleave their edits."""
+    lock_path = p.with_name(p.name + ".lock")
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+    except OSError:
+        yield  # cannot create the lock file; the write itself reports any real problem
+        return
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:  # pragma: no cover - non-Windows hosts
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ConfigWriteError(f"{display_path(p)} is being changed by another SpaceWin process; try again")
+                time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def _replace_file(p: Path, content: str) -> None:
+    """Write `content` to a uniquely named temp file and rename it over `p`, retrying the
+    rename while antivirus or the indexer briefly holds the file. Never writes `p` in place."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{next(_tmp_counter)}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
+    except OSError as e:
+        raise ConfigWriteError(f"could not save {display_path(p)} ({type(e).__name__}); the file is unchanged") from e
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Store `cfg` in config.toml. An existing file is edited in place (see patch_config_text):
+    comments, ordering and unknown keys are kept. Raises ConfigWriteError, writing nothing, when
+    the file cannot be read or parsed (load_config then returned defaults, so writing would
+    replace the user's rules and settings), when tomllib is missing (Python 3.9/3.10 cannot
+    check its edits), or when the edited text would not parse back to exactly `cfg`."""
+    p = path or config_path()
+    with config_file_lock(p):
+        if p.exists():
+            try:
+                existing = p.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                raise ConfigWriteError(f"{display_path(p)} could not be read ({type(e).__name__}); not overwriting it") from e
+            if tomllib is None:
+                raise ConfigWriteError(
+                    "changing an existing config.toml from this bridge needs Python 3.11+ (tomllib), which can "
+                    "check the edit; start the SpaceWin daemon, use `spacewin --mcp`, or edit the file by hand"
+                )
+            try:
+                current = tomllib.loads(existing)
             except tomllib.TOMLDecodeError as e:
                 raise ConfigWriteError(
                     f"{display_path(p)} is not valid TOML ({e}); fix it by hand first. Not overwriting it, so its rules and settings are kept"
                 ) from e
-    content = dump_config_toml(cfg)
-    if tomllib is not None:
-        try:
-            tomllib.loads(content)
-        except tomllib.TOMLDecodeError as e:
-            raise ConfigWriteError(f"refusing to write a config.toml that would not parse ({e})") from e
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".toml.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, p)
+            content = patch_config_text(existing, _normalize_config(current), cfg)
+            if content == existing:
+                return
+            try:
+                result = tomllib.loads(content)
+            except tomllib.TOMLDecodeError as e:
+                raise ConfigWriteError(
+                    f"config.toml uses a layout this bridge cannot edit safely ({e}); edit it by hand or start the SpaceWin daemon"
+                ) from e
+            if _normalize_config(result) != _normalize_config(cfg):
+                raise ConfigWriteError(
+                    "config.toml uses a layout this bridge cannot edit safely; edit it by hand or start the SpaceWin daemon"
+                )
+        else:
+            content = dump_config_toml(cfg)
+            if tomllib is not None:
+                try:
+                    tomllib.loads(content)
+                except tomllib.TOMLDecodeError as e:
+                    raise ConfigWriteError(f"refusing to write a config.toml that would not parse ({e})") from e
+        _replace_file(p, content)
 
 
 def effective_port(cfg: Optional[Dict[str, Any]] = None) -> int:
@@ -3337,10 +3838,150 @@ def _self_test_toml_writer(tmpdir: Path) -> None:
                 os.environ["SPACEWIN_CONFIG"] = saved
         assert ok is False and payload["error"] == "config_write_refused", payload
         assert broken.read_text(encoding="utf-8") == broken_text
+        _self_test_config_edits(tmpdir)
+    else:
+        try:
+            save_config(load_config(good), good)
+            raise AssertionError("save_config edited an existing config.toml without tomllib")
+        except ConfigWriteError:
+            pass
+    _self_test_fallback_reader()
+
+
+_EDIT_FIXTURE = """# hand-written header comment
+version = 1
+
+[settings]
+layout = "dwindle"  # trailing comment
+inner_gap = 3
+ignore_monitors = [
+  "Left",  # multi-line array
+  "Right",
+]
+
+[settings.gaps]
+inner = 0
+outer = 0
+
+[hotkeys.bindings]
+"alt+=" = "resize grow"
+'alt+shift+=' = "balance"
+
+[[monitors]]
+match = "Built-in"
+layout = "columns"
+
+# user rules
+[[rules]]
+exe = "first.exe"
+action = "float"
+
+[[rules]]
+# second rule comment
+exe = "second.exe"
+action = "tile"
+"""
+
+
+def _self_test_config_edits(tmpdir: Path) -> None:
+    """save_config edits only what changed: comments, unknown keys and layout survive."""
+    p = tmpdir / "edits.toml"
+    p.write_text(_EDIT_FIXTURE, encoding="utf-8")
+    cfg = load_config(p)
+    cfg["settings"]["layout"] = "columns"
+    cfg["settings"]["show_hud"] = False
+    cfg["settings"]["gaps"]["inner"] = 8
+    cfg["settings"]["gaps"]["top"] = 4
+    cfg["monitors"][0]["layout"] = "dwindle"
+    cfg["monitors"].append({"match": "DELL", "ignore": True})
+    cfg["rules"].pop(0)
+    cfg["rules"].append({"exe": "third.exe", "action": "ignore"})
+    save_config(cfg, p)
+    text = p.read_text(encoding="utf-8")
+    for kept in ("# hand-written header comment", "# trailing comment", "inner_gap = 3", "# multi-line array", "# second rule comment", '"alt+=" = "resize grow"', "# user rules"):
+        assert kept in text, (kept, text)
+    assert "first.exe" not in text and 'layout = "columns"  # trailing comment' in text, text
+    assert load_config(p) == cfg, (load_config(p), cfg)
+    assert text.index('match = "DELL"') < text.index("# user rules"), text
+    # Saving an unchanged config does not touch the file.
+    before = p.stat().st_mtime_ns
+    save_config(load_config(p), p)
+    assert p.stat().st_mtime_ns == before and p.read_text(encoding="utf-8") == text
+    # No temp files are left behind.
+    assert not [f for f in tmpdir.iterdir() if f.name.endswith(".tmp")], list(tmpdir.iterdir())
+
+    # Inline-array rules cannot be edited without rewriting them: refuse, keep the file.
+    inline = tmpdir / "inline.toml"
+    inline_text = 'rules = [{ exe = "keep.exe", action = "float" }]\n\n[settings]\nlayout = "dwindle"\n'
+    inline.write_text(inline_text, encoding="utf-8")
+    c = load_config(inline)
+    c["rules"].append({"exe": "new.exe", "action": "float"})
+    try:
+        save_config(c, inline)
+        raise AssertionError("save_config rewrote an inline rules array")
+    except ConfigWriteError:
+        pass
+    assert inline.read_text(encoding="utf-8") == inline_text
+    c = load_config(inline)
+    c["settings"]["layout"] = "columns"
+    save_config(c, inline)
+    assert load_config(inline)["rules"] == [{"exe": "keep.exe", "action": "float"}]
+
+    # Without tomllib (Python 3.9/3.10) an existing file is never edited.
+    global tomllib
+    saved_tomllib = tomllib
+    tomllib = None
+    try:
+        c = load_config(p)
+        c["settings"]["show_hud"] = True
+        try:
+            save_config(c, p)
+            raise AssertionError("save_config edited config.toml without tomllib")
+        except ConfigWriteError:
+            pass
+    finally:
+        tomllib = saved_tomllib
+    assert p.read_text(encoding="utf-8") == text
+
+    # A held lock makes a second writer give up instead of interleaving.
+    with config_file_lock(p):
+        held = threading.Thread(target=lambda: _expect_lock_timeout(p))
+        held.start()
+        held.join()
+
+
+def _expect_lock_timeout(p: Path) -> None:
+    try:
+        with config_file_lock(p, timeout=0.2):
+            raise AssertionError("config lock was not exclusive")
+    except ConfigWriteError:
+        pass
+
+
+def _self_test_fallback_reader() -> None:
+    """The Python 3.9/3.10 reader matches tomllib on the shapes config.toml uses."""
+    parsed = _fallback_parse_toml(_EDIT_FIXTURE)
+    assert parsed["hotkeys"]["bindings"] == {"alt+=": "resize grow", "alt+shift+=": "balance"}, parsed["hotkeys"]
+    assert parsed["settings"]["ignore_monitors"] == ["Left", "Right"], parsed["settings"]
+    assert parsed["settings"]["layout"] == "dwindle" and parsed["rules"][1]["exe"] == "second.exe"
+    inline = _fallback_parse_toml('rules = [{ exe = "a,b.exe", action = "float" }, { class = "X" }]\n[settings]\nignore_monitors = ["a, b", \'c\']\n')
+    assert inline["rules"] == [{"exe": "a,b.exe", "action": "float"}, {"class": "X"}], inline
+    assert inline["settings"]["ignore_monitors"] == ["a, b", "c"], inline
+    if tomllib is not None:
+        for text in (_EDIT_FIXTURE, dump_config_toml(_default_config())):
+            assert _fallback_parse_toml(text) == tomllib.loads(text)
 
 
 def run_self_test() -> int:
     """Isolated end-to-end verification using a temp config dir (zero mutation to user config)."""
+    if tomllib is None:
+        # Python 3.9/3.10: the bridge only reads an existing config.toml (edits need tomllib to be
+        # checked), so the tool-level write tests below do not apply. Check the reader and refusal.
+        with tempfile.TemporaryDirectory(prefix="spacewin-mcp-selftest-") as tmpdir:
+            _self_test_toml_writer(Path(tmpdir))
+        print("[PASS] config.toml fallback reader and write refusal (no tomllib: Python < 3.11)")
+        print("ALL SPACEWIN MCP SELF-TESTS PASSED (reduced set for Python < 3.11).")
+        return 0
     orig_cfg = os.environ.get("SPACEWIN_CONFIG")
     orig_tok = os.environ.get("SPACEWIN_MCP_TOKEN")
     orig_dis = os.environ.get("SPACEWIN_DISABLE_PROXY")
