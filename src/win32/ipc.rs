@@ -152,7 +152,8 @@ pub struct IpcRequest {
 /// How long a request thread waits for the daemon thread to pick a queued request up before
 /// cancelling it (pipe IPC; the HTTP backend uses its own value).
 pub const IPC_QUEUE_TIMEOUT: Duration = Duration::from_secs(4);
-/// How long a request thread keeps waiting once the daemon has started running the request.
+/// How long a pipe request thread keeps waiting once the daemon has started running the
+/// request (the pipe clients block on the reply; the HTTP backend uses a much shorter value).
 pub const DAEMON_RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CLAIM_PENDING: u8 = 0;

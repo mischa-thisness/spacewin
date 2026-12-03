@@ -495,6 +495,11 @@ pub struct AgentDaemonRequest {
 /// How long an HTTP worker waits for the daemon thread to pick a queued request up before
 /// cancelling it.
 const AGENT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much longer an HTTP worker waits once the daemon has started the request. Kept short
+/// so the whole wait stays under the stdio bridges' read timeouts (6 s in `spacewin --mcp`,
+/// 8 s in `spacewin_mcp.py`): a bridge whose read times out falls back to the Named Pipe and
+/// would send the same request again, applying it twice. A late answer is `"applied": null`.
+const AGENT_RUN_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub trait AgentBackend: Send + Sync + 'static {
     fn dispatch_tool(&self, tool_name: &str, args: Value) -> (bool, Value);
@@ -740,12 +745,7 @@ impl DaemonAgentBackend {
         unsafe {
             let _ = PostMessageW(self.notify_hwnd as HWND, WM_AGENT_WAKE, 0, 0);
         }
-        match ipc::wait_for_reply(
-            &reply_rx,
-            &claim,
-            AGENT_QUEUE_TIMEOUT,
-            ipc::DAEMON_RUN_TIMEOUT,
-        ) {
+        match ipc::wait_for_reply(&reply_rx, &claim, AGENT_QUEUE_TIMEOUT, AGENT_RUN_TIMEOUT) {
             Ok(reply) => reply,
             Err(ipc::ReplyTimeout::Cancelled) => (
                 false,
