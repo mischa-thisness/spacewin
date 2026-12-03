@@ -536,6 +536,19 @@ impl DaemonAgentHandle {
                     "embedded MCP HTTP server NOT listening: {err}. Another process (for example another user's SpaceWin) may hold the port; set a free agent_mcp_port in config.toml. Until then `spacewin status` shows mcp_addr: null and stdio clients use the Named Pipe."
                 );
             }
+            ListenerChange::Rebound { from, to } => {
+                sw_log!(
+                    "agent_mcp_port / agent_bind_host changed: embedded AI Agent / MCP server moved from http://{from} to http://{to}"
+                );
+            }
+            ListenerChange::RebindFailed { err, kept } => match kept {
+                Some(addr) => sw_log!(
+                    "agent_mcp_port / agent_bind_host changed but the new address cannot be bound ({err}); still listening on http://{addr}. `spacewin status` shows the live mcp_addr; stdio clients that follow config.toml use the Named Pipe until the address is free."
+                ),
+                None => sw_log!(
+                    "agent_mcp_port / agent_bind_host changed but the new address cannot be bound ({err}) and the previous one could not be reopened: embedded MCP HTTP server NOT listening. `spacewin status` shows mcp_addr: null and stdio clients use the Named Pipe."
+                ),
+            },
         }
     }
 
@@ -555,6 +568,8 @@ impl DaemonAgentHandle {
 
 struct ActiveListener {
     addr: SocketAddr,
+    /// The `host:port` string this listener was bound from (`desired_bind_addr`).
+    bind: String,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -564,12 +579,39 @@ enum ListenerChange {
     Started(SocketAddr),
     Stopped(SocketAddr),
     BindFailed(String),
+    /// `agent_mcp_port` or `agent_bind_host` changed and the listener moved.
+    Rebound {
+        from: SocketAddr,
+        to: SocketAddr,
+    },
+    /// The new address could not be bound; `kept` is the previous address if it was reopened.
+    RebindFailed {
+        err: String,
+        kept: Option<SocketAddr>,
+    },
 }
 
 /// The daemon's HTTP listener, if one is currently bound. Starting and stopping follows the
-/// `agent_mcp_enabled` kill switch; a changed port or bind host still needs a daemon restart.
+/// `agent_mcp_enabled` kill switch, and a changed `agent_mcp_port` / `agent_bind_host` moves
+/// the listener to the new address without a daemon restart.
 #[derive(Default)]
 struct ListenerSlot(Mutex<Option<ActiveListener>>);
+
+/// Bind `bind_str` and start serving it, retrying once: a listener closed a moment ago may
+/// still be releasing the port.
+fn start_listener<B: AgentBackend>(bind_str: &str, backend: &Arc<B>) -> Result<ActiveListener, String> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut bound = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
+    if bound.is_err() {
+        thread::sleep(Duration::from_millis(100));
+        bound = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
+    }
+    bound.map(|addr| ActiveListener {
+        addr,
+        bind: bind_str.to_owned(),
+        shutdown,
+    })
+}
 
 impl ListenerSlot {
     fn reconcile<B: AgentBackend>(
@@ -585,21 +627,44 @@ impl ListenerSlot {
                 stop_http_server(&active.shutdown, active.addr);
                 ListenerChange::Stopped(active.addr)
             }
-            (None, Some(bind_str)) => {
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let mut bound =
-                    spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
-                if bound.is_err() {
-                    // A listener closed a moment ago may still be releasing the port.
-                    thread::sleep(Duration::from_millis(100));
-                    bound = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
+            (None, Some(bind_str)) => match start_listener(bind_str, backend) {
+                Ok(next) => {
+                    let addr = next.addr;
+                    *slot = Some(next);
+                    ListenerChange::Started(addr)
                 }
-                match bound {
-                    Ok(addr) => {
-                        *slot = Some(ActiveListener { addr, shutdown });
-                        ListenerChange::Started(addr)
+                Err(err) => ListenerChange::BindFailed(err),
+            },
+            (Some(active), Some(bind_str)) if active.bind != bind_str => {
+                let from = active.addr;
+                // Bind the new address before closing the old one where the two can coexist
+                // (a different port, or a different specific host), so clients never see a gap.
+                let shutdown = Arc::new(AtomicBool::new(false));
+                if let Ok(addr) = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown)) {
+                    stop_http_server(&active.shutdown, active.addr);
+                    *slot = Some(ActiveListener {
+                        addr,
+                        bind: bind_str.to_owned(),
+                        shutdown,
+                    });
+                    return ListenerChange::Rebound { from, to: addr };
+                }
+                stop_http_server(&active.shutdown, active.addr);
+                match start_listener(bind_str, backend) {
+                    Ok(next) => {
+                        let to = next.addr;
+                        *slot = Some(next);
+                        ListenerChange::Rebound { from, to }
                     }
-                    Err(err) => ListenerChange::BindFailed(err),
+                    Err(err) => {
+                        // Keep serving the previous address rather than going dark.
+                        let kept = start_listener(&active.bind, backend).ok().map(|prev| {
+                            let addr = prev.addr;
+                            *slot = Some(prev);
+                            addr
+                        });
+                        ListenerChange::RebindFailed { err, kept }
+                    }
                 }
             }
             (current, _) => {
@@ -4821,6 +4886,41 @@ mod tests {
         ));
         let second = slot.bound_addr().expect("listener rebound after re-enable");
         assert_eq!(raw_http(second, "GET", "/api/v1/status", &[], "").0, 200);
+        slot.stop();
+        assert_eq!(slot.bound_addr(), None);
+    }
+
+    #[test]
+    fn changed_port_moves_the_listener_or_keeps_the_old_one() {
+        let backend = Arc::new(MockBackend::new(true, ""));
+        let slot = ListenerSlot::default();
+        assert!(matches!(
+            slot.reconcile(Some("127.0.0.1:0"), &backend),
+            ListenerChange::Started(_)
+        ));
+        let first = slot.bound_addr().expect("listener bound");
+
+        // A config edit to a free port: the listener follows without a restart.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let target = format!("127.0.0.1:{free}");
+        let moved = slot.reconcile(Some(&target), &backend);
+        let second = slot.bound_addr().expect("listener rebound");
+        assert_eq!(moved, ListenerChange::Rebound { from: first, to: second });
+        assert_eq!(second.port(), free);
+        assert_eq!(raw_http(second, "GET", "/api/v1/status", &[], "").0, 200);
+        assert_eq!(slot.reconcile(Some(&target), &backend), ListenerChange::Unchanged);
+
+        // A port someone else holds: the change is reported and the old address is reopened.
+        let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = format!("127.0.0.1:{}", squatter.local_addr().unwrap().port());
+        match slot.reconcile(Some(&taken), &backend) {
+            ListenerChange::RebindFailed { kept: Some(addr), .. } => {
+                assert_eq!(slot.bound_addr(), Some(addr));
+                assert_eq!(addr.port(), free);
+            }
+            other => panic!("expected RebindFailed with the old address kept, got {other:?}"),
+        }
+        drop(squatter);
         slot.stop();
         assert_eq!(slot.bound_addr(), None);
     }

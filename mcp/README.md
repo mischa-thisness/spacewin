@@ -151,7 +151,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 | Setting / Env Var | Default | Description |
 |---|---|---|
 | `agent_mcp_enabled` | `true` | Master kill switch — setting `false` closes the daemon's HTTP listening socket (no restart needed) and makes the stdio servers (including their Named Pipe / config fallback) refuse requests; agents cannot switch it back on; a running `spacewin_mcp.py --http` answers `503` and will not start while it is off |
-| `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port |
+| `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port. Editing it (or `agent_bind_host`) in `config.toml` moves the daemon's listener on the next auto-reload, no restart needed; if the new address cannot be bound the daemon keeps the old one, logs why, and status reports the live `mcp_addr` |
 | `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` has at least 32 varied characters and the host is a Tailscale address (or `agent_allow_plaintext_remote = true`) |
 | `agent_allow_plaintext_remote` | `false` | Allow a non-loopback bind outside the Tailscale ranges (LAN IP, `0.0.0.0`). The server speaks plain HTTP, so the token is then readable by anyone who can see the traffic |
 | `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Your own constant-time `Authorization: Bearer <token>` secret. When empty, the per-user token file is used instead; a Bearer token is required either way, loopback included |

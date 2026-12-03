@@ -508,10 +508,18 @@ unsafe fn dispatch_daemon_message(
                             } else {
                                 state.agent.bump_state();
                             }
+                            let val = if name == "spacewin_status" {
+                                with_live_mcp_addr(state, val)
+                            } else {
+                                val
+                            };
                             (ok, val, reload_hk)
                         }
                         AgentDaemonOp::Resource { uri } => match uri.as_str() {
-                            "spacewin://status" => (true, state.engine.agent_status_json(), false),
+                            "spacewin://status" => {
+                                let status = state.engine.agent_status_json();
+                                (true, with_live_mcp_addr(state, status), false)
+                            }
                             "spacewin://windows" => (
                                 true,
                                 state.engine.agent_windows_json(None, None, None, false),
@@ -530,7 +538,8 @@ unsafe fn dispatch_daemon_message(
                             ),
                         },
                         AgentDaemonOp::StatusSnapshot => {
-                            (true, state.engine.agent_status_json(), false)
+                            let status = state.engine.agent_status_json();
+                            (true, with_live_mcp_addr(state, status), false)
                         }
                     };
                     let _ = req.reply.send((ok, payload));
@@ -626,6 +635,18 @@ unsafe fn dispatch_daemon_message(
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
+}
+
+/// Add the address the embedded HTTP server is actually listening on. `agent_guardrails.port`
+/// is the configured port; the two differ only while a changed port cannot be bound.
+fn with_live_mcp_addr(state: &DaemonState, mut status: serde_json::Value) -> serde_json::Value {
+    if let serde_json::Value::Object(ref mut map) = status {
+        map.insert(
+            "mcp_addr".into(),
+            serde_json::json!(state.agent.bound_addr().map(|a| a.to_string())),
+        );
+    }
+    status
 }
 
 fn handle_topology_change(state: &mut DaemonState) {
