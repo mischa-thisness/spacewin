@@ -1318,7 +1318,28 @@ def redacted_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     c["effective_mcp_port"] = effective_port(c)
     c["effective_bind_host"] = effective_bind_host(c)
     c["config_path"] = display_path(config_path())
+    c["warnings"] = [f"unknown key `{k}` is ignored" for k in config_unknown_keys(c)]
     return c
+
+
+_KNOWN_SETTINGS = frozenset(DEFAULT_SETTINGS)
+_KNOWN_GAPS = frozenset(("inner", "outer", "top", "bottom", "left", "right"))
+_KNOWN_HOTKEYS = frozenset(("enabled", "defaults", "bindings"))
+
+
+def config_unknown_keys(cfg: Dict[str, Any]) -> List[str]:
+    """Keys in a loaded config that SpaceWin does not read (mirrors config::unknown_keys in
+    Rust, which also reports unknown top-level keys and out-of-range values)."""
+    out: List[str] = []
+    settings = cfg.get("settings") or {}
+    out += [f"settings.{k}" for k in settings if k not in _KNOWN_SETTINGS]
+    out += [f"settings.gaps.{k}" for k in (settings.get("gaps") or {}) if k not in _KNOWN_GAPS]
+    out += [f"hotkeys.{k}" for k in (cfg.get("hotkeys") or {}) if k not in _KNOWN_HOTKEYS]
+    for name, known in (("monitors", _MONITOR_KEYS), ("rules", _RULE_KEYS)):
+        for i, entry in enumerate(cfg.get(name) or []):
+            if isinstance(entry, dict):
+                out += [f"{name}[{i}].{k}" for k in entry if k not in known]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3903,6 +3924,8 @@ def _self_test_config_edits(tmpdir: Path) -> None:
     assert "first.exe" not in text and 'layout = "columns"  # trailing comment' in text, text
     assert load_config(p) == cfg, (load_config(p), cfg)
     assert text.index('match = "DELL"') < text.index("# user rules"), text
+    assert config_unknown_keys(cfg) == ["settings.inner_gap"], config_unknown_keys(cfg)
+    assert redacted_config(cfg)["warnings"] == ["unknown key `settings.inner_gap` is ignored"]
     # Saving an unchanged config does not touch the file.
     before = p.stat().st_mtime_ns
     save_config(load_config(p), p)

@@ -414,7 +414,7 @@ fn apply_win11_dwm_styling(hwnd: HWND) {
 fn compute_desired_height_dip(tab: FlyoutTab, snap: Option<&FlyoutSnapshot>) -> f32 {
     let body_h = match tab {
         FlyoutTab::Control => {
-            let err_extra = if snap.is_some_and(|s| s.config_error.is_some()) {
+            let err_extra = if snap.is_some_and(|s| s.config_error.is_some() || s.config_warning.is_some()) {
                 34.0
             } else {
                 0.0
@@ -1456,6 +1456,17 @@ fn draw_control_tab(
             DipRect::new(banner.x + 10.0, banner.y, banner.w - 20.0, banner.h),
             f.small_semi,
             CORAL,
+            DT_LEFT,
+        );
+        y += 34.0;
+    } else if let Some(warn) = snap.config_warning.as_deref() {
+        let banner = DipRect::new(x, y, w, 26.0);
+        c.rounded_rect(banner, 8.0, AMBER_SOFT, Some(AMBER));
+        c.text(
+            &format!("Config warning: {warn}"),
+            DipRect::new(banner.x + 10.0, banner.y, banner.w - 20.0, banner.h),
+            f.small_semi,
+            AMBER,
             DT_LEFT,
         );
         y += 34.0;

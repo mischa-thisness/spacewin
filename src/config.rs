@@ -425,6 +425,11 @@ pub struct Config {
     pub hotkeys: HotkeysConfig,
     pub monitors: Vec<MonitorOverride>,
     pub rules: Vec<WindowRule>,
+    /// Problems found while loading that did not stop it: unknown (for example misspelt) keys,
+    /// which are ignored, and values outside their range, which are clamped where they are used.
+    /// Filled by `parse_config`; shown in status, `spacewin_config get`, the log and the flyout.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -435,6 +440,7 @@ impl Default for Config {
             hotkeys: HotkeysConfig::default(),
             monitors: Vec::new(),
             rules: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -561,6 +567,7 @@ impl Config {
         }
         let mut val = serde_json::to_value(&sanitized).unwrap_or_else(|_| serde_json::json!({}));
         if let Some(obj) = val.as_object_mut() {
+            obj.insert("warnings".to_owned(), serde_json::json!(self.warnings));
             obj.insert(
                 "agent_remote_token_configured".to_owned(),
                 serde_json::json!(token_configured),
@@ -686,7 +693,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 
 /// Parse config.toml text already read from `path` (used only in error messages).
 pub fn parse_config(raw: &str, path: &Path) -> Result<Config, String> {
-    let cfg: Config =
+    let mut cfg: Config =
         toml::from_str(raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
     if cfg.version != 1 {
         return Err(format!(
@@ -695,7 +702,137 @@ pub fn parse_config(raw: &str, path: &Path) -> Result<Config, String> {
             path.display()
         ));
     }
+    cfg.warnings = unknown_keys(raw)
+        .into_iter()
+        .map(|key| format!("unknown key `{key}` is ignored"))
+        .collect();
+    cfg.warnings.extend(range_warnings(&cfg));
     Ok(cfg)
+}
+
+const TOP_KEYS: &[&str] = &["version", "settings", "hotkeys", "monitors", "rules"];
+const SETTINGS_KEYS: &[&str] = &[
+    "layout",
+    "gaps",
+    "single_window_max_width",
+    "single_window_max_height",
+    "resize_step",
+    "focus_follows_mouse",
+    "mouse_follows_focus",
+    "auto_pause_fullscreen",
+    "restore_on_quit",
+    "use_default_rules",
+    "show_hud",
+    "preview_opacity",
+    "preview_color",
+    "ignore_monitors",
+    "agent_mcp_enabled",
+    "agent_mcp_port",
+    "agent_bind_host",
+    "agent_remote_token",
+    "agent_expose_titles",
+    "agent_allow_plaintext_remote",
+];
+const GAPS_KEYS: &[&str] = &["inner", "outer", "top", "bottom", "left", "right"];
+const HOTKEYS_KEYS: &[&str] = &["enabled", "defaults", "bindings"];
+const MONITOR_KEYS: &[&str] = &[
+    "match",
+    "layout",
+    "inner_gap",
+    "outer_gap",
+    "single_window_max_width",
+    "single_window_max_height",
+    "ignore",
+];
+const RULE_KEYS: &[&str] = &["exe", "class", "title_contains", "aumid", "action", "monitor"];
+
+/// Dotted paths of keys in `raw` that no config field reads (serde ignores them silently),
+/// such as `settings.inner_gap` or `rules[0].exe_name`. Empty if `raw` is not valid TOML.
+#[must_use]
+pub fn unknown_keys(raw: &str) -> Vec<String> {
+    fn collect(table: &toml::Table, prefix: &str, known: &[&str], out: &mut Vec<String>) {
+        for key in table.keys() {
+            if !known.contains(&key.as_str()) {
+                out.push(format!("{prefix}{key}"));
+            }
+        }
+    }
+    let Ok(root) = raw.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect(&root, "", TOP_KEYS, &mut out);
+    if let Some(toml::Value::Table(settings)) = root.get("settings") {
+        collect(settings, "settings.", SETTINGS_KEYS, &mut out);
+        if let Some(toml::Value::Table(gaps)) = settings.get("gaps") {
+            collect(gaps, "settings.gaps.", GAPS_KEYS, &mut out);
+        }
+    }
+    if let Some(toml::Value::Table(hotkeys)) = root.get("hotkeys") {
+        collect(hotkeys, "hotkeys.", HOTKEYS_KEYS, &mut out);
+    }
+    for (name, known) in [("monitors", MONITOR_KEYS), ("rules", RULE_KEYS)] {
+        if let Some(toml::Value::Array(items)) = root.get(name) {
+            for (i, item) in items.iter().enumerate() {
+                if let toml::Value::Table(t) = item {
+                    collect(t, &format!("{name}[{i}]."), known, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Values outside the range the engine uses; they load, and are clamped where they are applied.
+fn range_warnings(cfg: &Config) -> Vec<String> {
+    use crate::core::spacing::{EDGE_MAX, INNER_MAX, MAX_WIDTH_LIMIT, MIN_SINGLE};
+    let mut out = Vec::new();
+    let mut gap = |key: String, v: i32, max: i32| {
+        if !(0..=max).contains(&v) {
+            out.push(format!("{key} = {v} is outside 0..={max}; {} is used", v.clamp(0, max)));
+        }
+    };
+    let g = &cfg.settings.gaps;
+    gap("settings.gaps.inner".into(), g.inner, INNER_MAX);
+    gap("settings.gaps.outer".into(), g.outer, EDGE_MAX);
+    for (edge, v) in [("top", g.top), ("bottom", g.bottom), ("left", g.left), ("right", g.right)] {
+        if let Some(v) = v {
+            gap(format!("settings.gaps.{edge}"), v, EDGE_MAX);
+        }
+    }
+    for (i, m) in cfg.monitors.iter().enumerate() {
+        if let Some(v) = m.inner_gap {
+            gap(format!("monitors[{i}].inner_gap"), v, INNER_MAX);
+        }
+        if let Some(v) = m.outer_gap {
+            gap(format!("monitors[{i}].outer_gap"), v, EDGE_MAX);
+        }
+    }
+    let mut single = |key: String, v: i32| {
+        if v != 0 && !(MIN_SINGLE..=MAX_WIDTH_LIMIT).contains(&v) {
+            out.push(format!(
+                "{key} = {v} is outside {MIN_SINGLE}..={MAX_WIDTH_LIMIT} (0 = off); {} is used",
+                v.clamp(MIN_SINGLE, MAX_WIDTH_LIMIT)
+            ));
+        }
+    };
+    single("settings.single_window_max_width".into(), cfg.settings.single_window_max_width);
+    single("settings.single_window_max_height".into(), cfg.settings.single_window_max_height);
+    for (i, m) in cfg.monitors.iter().enumerate() {
+        if let Some(v) = m.single_window_max_width {
+            single(format!("monitors[{i}].single_window_max_width"), v);
+        }
+        if let Some(v) = m.single_window_max_height {
+            single(format!("monitors[{i}].single_window_max_height"), v);
+        }
+    }
+    if cfg.settings.resize_step < 10 {
+        out.push(format!(
+            "settings.resize_step = {} is below 10; 10 is used",
+            cfg.settings.resize_step
+        ));
+    }
+    out
 }
 
 pub fn load_or_create_config(path: &Path) -> Result<Config, String> {
@@ -1335,6 +1472,78 @@ monitor = "Built-in"
             LayoutMode::Dwindle
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_keys_and_out_of_range_values_are_reported() {
+        let raw = r#"
+version = 1
+colour = "red"
+[settings]
+layuot = "columns"
+inner_gap = 8
+resize_step = 5
+[settings.gaps]
+inner = 500
+[hotkeys]
+enabeld = false
+[hotkeys.bindings]
+"alt+=" = "resize grow"
+[[monitors]]
+match = "Built-in"
+gap = 4
+[[rules]]
+exe_name = "a.exe"
+action = "float"
+"#;
+        let cfg = parse_config(raw, Path::new("config.toml")).expect("unknown keys still load");
+        let mut found = unknown_keys(raw);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "colour",
+                "hotkeys.enabeld",
+                "monitors[0].gap",
+                "rules[0].exe_name",
+                "settings.inner_gap",
+                "settings.layuot"
+            ]
+        );
+        assert!(cfg.warnings.iter().any(|w| w.contains("`settings.layuot`")));
+        assert!(cfg.warnings.iter().any(|w| w.starts_with("settings.gaps.inner = 500")));
+        assert!(cfg.warnings.iter().any(|w| w.starts_with("settings.resize_step = 5")));
+        assert_eq!(cfg.redacted_json()["warnings"].as_array().map(Vec::len), Some(cfg.warnings.len()));
+        assert!(parse_config(DEFAULT_CONFIG_TOML, Path::new("c")).expect("default").warnings.is_empty());
+    }
+
+    #[test]
+    fn every_serialized_config_key_is_a_known_key() {
+        let mut cfg = Config::default();
+        cfg.settings.gaps.top = Some(1);
+        cfg.settings.gaps.bottom = Some(1);
+        cfg.settings.gaps.left = Some(1);
+        cfg.settings.gaps.right = Some(1);
+        cfg.hotkeys.bindings.insert("alt+=".into(), "resize grow".into());
+        cfg.monitors.push(MonitorOverride {
+            match_name: "m".into(),
+            layout: Some(LayoutMode::Columns),
+            inner_gap: Some(1),
+            outer_gap: Some(1),
+            single_window_max_width: Some(1),
+            single_window_max_height: Some(1),
+            ignore: Some(true),
+        });
+        cfg.rules.push(WindowRule {
+            exe: Some("a.exe".into()),
+            class: Some("c".into()),
+            title_contains: Some("t".into()),
+            aumid: Some("u".into()),
+            action: Some(RuleAction::Float),
+            monitor: Some("m".into()),
+        });
+        let raw = toml::to_string(&cfg).expect("serialize");
+        assert!(unknown_keys(&raw).is_empty(), "{:?}", unknown_keys(&raw));
     }
 
     #[test]

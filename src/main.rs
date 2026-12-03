@@ -142,6 +142,7 @@ fn run_inspect(as_json: bool) -> Result<(), String> {
         let payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "config_path": path,
+            "config_warnings": cfg.warnings,
             "displays": displays,
             "windows": windows,
             "conflicts": conflicts,
@@ -158,6 +159,9 @@ fn run_inspect(as_json: bool) -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     );
     println!("Config: {} (exists={})", path.display(), path.exists());
+    for warning in &cfg.warnings {
+        println!("Config warning: {warning}");
+    }
     println!("\nDisplays ({}):", displays.len());
     for d in &displays {
         let flags = [

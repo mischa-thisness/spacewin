@@ -163,6 +163,8 @@ pub struct FlyoutSnapshot {
     pub hotkey_conflicts: usize,
     pub hotkey_warnings: Vec<String>,
     pub config_error: Option<String>,
+    /// Summary of `Config::warnings` (unknown keys, out-of-range values) for the flyout banner.
+    pub config_warning: Option<String>,
     pub displays: Vec<FlyoutDisplayEntry>,
     pub windows: Vec<FlyoutWindowEntry>,
     pub hotkeys: Vec<(String, String)>,
@@ -2464,6 +2466,9 @@ impl Engine {
         let path = config::config_path();
         match config::load_or_create_config(&path) {
             Ok(cfg) => {
+                for warning in &cfg.warnings {
+                    crate::sw_log!("config warning: {warning}");
+                }
                 self.config = cfg;
                 self.displays = enumerate_displays();
                 self.minimum_sizes.clear();
@@ -2610,6 +2615,11 @@ impl Engine {
             hotkey_conflicts,
             hotkey_warnings,
             config_error,
+            config_warning: match self.config.warnings.as_slice() {
+                [] => None,
+                [only] => Some(only.clone()),
+                [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+            },
             displays: displays_out,
             windows: windows_out,
             hotkeys,
@@ -2860,6 +2870,7 @@ impl Engine {
                 "titles_exposed": self.config.settings.agent_expose_titles,
             },
             "config_path": config::display_path(&config::config_path()),
+            "config_warnings": self.config.warnings,
             "session_path": config::display_path(&config::session_path()),
             "pipe_name": crate::win32::ipc::pipe_name().ok(),
         })

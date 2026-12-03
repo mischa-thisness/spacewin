@@ -44,7 +44,12 @@ fn main() -> ExitCode {
 
     let path = config::config_path();
     let cfg = match config::load_or_create_config(&path) {
-        Ok(c) => c,
+        Ok(c) => {
+            for warning in &c.warnings {
+                sw_log!("config warning: {warning}");
+            }
+            c
+        }
         Err(err) => {
             sw_log!("config load error: {err}");
             return ExitCode::FAILURE;

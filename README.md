@@ -283,7 +283,9 @@ All hotkeys can be remapped or disabled (`"none"`) under `[hotkeys.bindings]` in
 
 ## Configuration
 
-SpaceWin creates a commented default config at `%USERPROFILE%\.config\spacewin\config.toml` on first launch and auto-reloads whenever you save edits:
+SpaceWin creates a commented default config at `%USERPROFILE%\.config\spacewin\config.toml` on first launch and auto-reloads whenever you save edits. A file that does not parse, or has an invalid value, is rejected and the last valid config stays active (shown as a coral banner in the flyout). Keys SpaceWin does not know, such as a misspelt `layuot`, and values outside their range are not errors: they are listed under `warnings` in `spacewin_config get` / `GET /api/v1/config`, as `config_warnings` in status and `spacewin inspect`, in the log, and as an amber banner in the flyout.
+
+Example:
 
 ```toml
 version = 1
