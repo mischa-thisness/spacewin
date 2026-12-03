@@ -319,7 +319,13 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
     }
     if p.exists():
         try:
-            parsed = parse_toml(p.read_text(encoding="utf-8"))
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            # Unreadable config: keep the kill switch closed rather than assume the default.
+            base["settings"]["agent_mcp_enabled"] = False
+            return base
+        try:
+            parsed = parse_toml(text)
             base["version"] = int(parsed.get("version", 1))
             if isinstance(parsed.get("settings"), dict):
                 raw_s = dict(parsed["settings"])
@@ -334,8 +340,19 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
             if isinstance(parsed.get("rules"), list):
                 base["rules"] = list(parsed["rules"])
         except Exception:
-            pass
+            # A file that does not parse must not re-open the agent surface: keep a hand-set
+            # agent_mcp_enabled = false (mirrors raw_config_disables_agents in Rust).
+            if raw_config_disables_agents(text):
+                base["settings"]["agent_mcp_enabled"] = False
     return base
+
+
+def raw_config_disables_agents(text: str) -> bool:
+    for line in text.splitlines():
+        key, sep, val = line.split("#", 1)[0].partition("=")
+        if sep and key.strip().strip("\"'") == "agent_mcp_enabled" and val.strip().lower() == "false":
+            return True
+    return False
 
 
 def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
@@ -3147,6 +3164,13 @@ def run_self_test() -> int:
                 assert off_call[0] is False and off_call[1]["error"] == "agent_mcp_disabled"
                 assert read_standalone_resource("spacewin://config", disable_proxy=True)[0] is False
                 assert load_config(tmp_cfg)["settings"]["agent_mcp_enabled"] is False
+                # ... and a config that no longer parses keeps the hand-set switch closed.
+                good_text = tmp_cfg.read_text(encoding="utf-8")
+                tmp_cfg.write_text(good_text + "\nbroken = [unterminated\n", encoding="utf-8")
+                assert load_config(tmp_cfg)["settings"]["agent_mcp_enabled"] is False
+                assert execute_standalone_tool("spacewin_status", {}, disable_proxy=True)[1]["error"] == "agent_mcp_disabled"
+                assert not raw_config_disables_agents("# agent_mcp_enabled = false\nagent_mcp_enabled = true\n")
+                tmp_cfg.write_text(good_text, encoding="utf-8")
                 print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503")
             finally:
                 server.shutdown()

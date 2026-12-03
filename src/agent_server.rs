@@ -41,6 +41,7 @@ use crate::core::LayoutMode;
 use crate::defaults;
 use crate::sw_log;
 use crate::win32::displays::enumerate_displays;
+use crate::win32::fs_guard;
 use crate::win32::identity::{self, ListenerOwner};
 use crate::win32::ipc;
 use crate::win32::window::snapshot_windows;
@@ -2651,17 +2652,37 @@ struct StandaloneAgentBackend;
 impl StandaloneAgentBackend {
     fn load_cfg() -> Config {
         let p = config::config_path();
-        if p.exists() {
-            config::load_config(&p).unwrap_or_default()
-        } else {
-            Config::default()
+        if !p.exists() {
+            return Config::default();
         }
+        config::load_config(&p).unwrap_or_else(|_| {
+            // The defaults have the kill switch on. Keep a hand-set `agent_mcp_enabled = false`
+            // even when another part of the file does not parse, and fail closed when the file
+            // cannot be read at all, so a broken config never re-opens the agent surface.
+            let mut cfg = Config::default();
+            cfg.settings.agent_mcp_enabled =
+                fs_guard::read_to_string(&p).is_ok_and(|raw| !raw_config_disables_agents(&raw));
+            cfg
+        })
     }
 
     fn try_pipe(cmd: &str) -> Option<Value> {
         let reply = ipc::send_command(cmd).ok()?;
         serde_json::from_str::<Value>(&reply).ok()
     }
+}
+
+/// Line scan of a config.toml that failed to load: does any line set
+/// `agent_mcp_enabled = false`? Used only to keep the kill switch closed on a broken file.
+fn raw_config_disables_agents(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let Some((key, val)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim().trim_matches(|c| c == '"' || c == '\'') == "agent_mcp_enabled"
+            && val.trim().eq_ignore_ascii_case("false")
+    })
 }
 
 /// Refusal returned by the standalone backend while `agent_mcp_enabled = false`.
@@ -3901,6 +3922,18 @@ mod tests {
         for key in AGENT_PROTECTED_SETTINGS {
             assert!(props.get(*key).is_none(), "{key} still advertised");
         }
+    }
+
+    #[test]
+    fn broken_config_keeps_a_hand_set_kill_switch_closed() {
+        let broken = "[settings]\nagent_mcp_enabled = false\ninner_gap = \"oops\n";
+        assert!(raw_config_disables_agents(broken));
+        let quoted = "  \"agent_mcp_enabled\"=FALSE # off";
+        assert!(raw_config_disables_agents(quoted));
+        assert!(!raw_config_disables_agents("# agent_mcp_enabled = false\n"));
+        assert!(!raw_config_disables_agents("agent_mcp_enabled = true\n"));
+        let other = "other_agent_mcp_enabled = false\n";
+        assert!(!raw_config_disables_agents(other));
     }
 
     #[test]
