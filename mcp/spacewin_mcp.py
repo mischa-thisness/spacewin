@@ -2274,6 +2274,20 @@ def _opt_str(args: Dict[str, Any], key: str) -> Optional[str]:
     return s if s else None
 
 
+class InvalidArgument(ValueError):
+    """A tool argument has the wrong type; reported as JSON-RPC -32602 (REST: 400)."""
+
+
+def _int_arg(value: Any, name: str) -> int:
+    """`value` as an int (numbers and numeric strings), or InvalidArgument naming `name`."""
+    if isinstance(value, bool):
+        raise InvalidArgument(f"{name} must be an integer, not a boolean")
+    try:
+        return int(str(value).strip()) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise InvalidArgument(f"{name} must be an integer (got {json.dumps(value, default=str)[:40]})") from None
+
+
 def _rule_summary(rule: Dict[str, Any]) -> str:
     parts = []
     if rule.get("exe"):
@@ -2361,13 +2375,19 @@ def execute_standalone_tool(
     disable_proxy: bool = False,
 ) -> Tuple[bool, Dict[str, Any]]:
     summary = audit_summary(name, args if isinstance(args, dict) else {})
+    if not isinstance(args, dict):
+        raise InvalidArgument("arguments must be an object")
+    ok = False
     try:
-        ok, payload = _execute_standalone_tool(name, args, disable_proxy=disable_proxy)
-    except ConfigWriteError as e:
-        ok, payload = False, {"ok": False, "error": "config_write_refused", "hint": str(e)}
-    if summary is not None:
-        peer = getattr(_AUDIT_PEER, "desc", None) or f"transport=python-stdio pid={os.getpid()} user=self"
-        audit_log(f"audit: {peer} {summary} ok={str(bool(ok)).lower()}")
+        try:
+            ok, payload = _execute_standalone_tool(name, args, disable_proxy=disable_proxy)
+        except ConfigWriteError as e:
+            ok, payload = False, {"ok": False, "error": "config_write_refused", "hint": str(e)}
+    finally:
+        # Also logged (ok=false) when the call raised, e.g. InvalidArgument.
+        if summary is not None:
+            peer = getattr(_AUDIT_PEER, "desc", None) or f"transport=python-stdio pid={os.getpid()} user=self"
+            audit_log(f"audit: {peer} {summary} ok={str(bool(ok)).lower()}")
     return ok, payload
 
 
@@ -2565,10 +2585,10 @@ def _execute_standalone_tool(
 
         gaps = settings.setdefault("gaps", {"inner": 0, "outer": 0})
         if "inner_gap" in args and args["inner_gap"] is not None:
-            gaps["inner"] = max(0, min(64, int(args["inner_gap"])))
+            gaps["inner"] = max(0, min(64, _int_arg(args["inner_gap"], "inner_gap")))
             changes.append(f"inner_gap={gaps['inner']}")
         if "outer_gap" in args and args["outer_gap"] is not None:
-            gaps["outer"] = max(0, min(64, int(args["outer_gap"])))
+            gaps["outer"] = max(0, min(64, _int_arg(args["outer_gap"], "outer_gap")))
             changes.append(f"outer_gap={gaps['outer']}")
         for edge in ("top", "bottom", "left", "right"):
             k = f"{edge}_gap"
@@ -2577,13 +2597,13 @@ def _execute_standalone_tool(
                     gaps.pop(edge, None)
                     changes.append(f"{k}=inherit")
                 else:
-                    gaps[edge] = max(0, min(64, int(args[k])))
+                    gaps[edge] = max(0, min(64, _int_arg(args[k], k)))
                     changes.append(f"{k}={gaps[edge]}")
         if "single_window_max_width" in args and args["single_window_max_width"] is not None:
-            settings["single_window_max_width"] = max(0, min(3840, int(args["single_window_max_width"])))
+            settings["single_window_max_width"] = max(0, min(3840, _int_arg(args["single_window_max_width"], "single_window_max_width")))
             changes.append(f"single_window_max_width={settings['single_window_max_width']}")
         if "single_window_max_height" in args and args["single_window_max_height"] is not None:
-            settings["single_window_max_height"] = max(0, min(2160, int(args["single_window_max_height"])))
+            settings["single_window_max_height"] = max(0, min(2160, _int_arg(args["single_window_max_height"], "single_window_max_height")))
             changes.append(f"single_window_max_height={settings['single_window_max_height']}")
 
         if changes:
@@ -2686,7 +2706,7 @@ def _execute_standalone_tool(
         if action in ("remove_ignore", "remove_rule"):
             idx = args.get("index")
             if idx is not None:
-                i = int(idx)
+                i = _int_arg(idx, "index")
                 if 0 <= i < len(rules):
                     rules.pop(i)
                     save_config(cfg)
@@ -2768,7 +2788,7 @@ def _execute_standalone_tool(
                 ("preview_opacity", 0, 255),
             ):
                 if int_key in src and src[int_key] is not None:
-                    settings[int_key] = max(lo, min(hi, int(src[int_key])))
+                    settings[int_key] = max(lo, min(hi, _int_arg(src[int_key], int_key)))
                     updated.append(int_key)
             for bool_key in (
                 "show_hud",
@@ -2786,17 +2806,17 @@ def _execute_standalone_tool(
                     settings[str_key] = src[str_key].strip()
                     updated.append(str_key)
             if "inner_gap" in src and src["inner_gap"] is not None:
-                gaps["inner"] = max(0, min(64, int(src["inner_gap"])))
+                gaps["inner"] = max(0, min(64, _int_arg(src["inner_gap"], "inner_gap")))
                 updated.append("gaps.inner")
             if "outer_gap" in src and src["outer_gap"] is not None:
-                gaps["outer"] = max(0, min(64, int(src["outer_gap"])))
+                gaps["outer"] = max(0, min(64, _int_arg(src["outer_gap"], "outer_gap")))
                 updated.append("gaps.outer")
             if isinstance(src.get("gaps"), dict):
                 if "inner" in src["gaps"]:
-                    gaps["inner"] = max(0, min(64, int(src["gaps"]["inner"])))
+                    gaps["inner"] = max(0, min(64, _int_arg(src["gaps"]["inner"], "gaps.inner")))
                     updated.append("gaps.inner")
                 if "outer" in src["gaps"]:
-                    gaps["outer"] = max(0, min(64, int(src["gaps"]["outer"])))
+                    gaps["outer"] = max(0, min(64, _int_arg(src["gaps"]["outer"], "gaps.outer")))
                     updated.append("gaps.outer")
             if not updated:
                 return False, {"ok": False, "error": "no_recognized_settings"}
@@ -2831,12 +2851,20 @@ def read_standalone_resource(uri: str, *, disable_proxy: bool = False) -> Tuple[
     return False, {"ok": False, "error": f"unknown resource URI: {uri}"}
 
 
+def _rpc_error(rid: Any, code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+
 def handle_rpc(req: Dict[str, Any], *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    if not isinstance(req, dict):
+        return _rpc_error(None, -32600, "Invalid Request: expected a JSON-RPC object")
     method = str(req.get("method", ""))
     if "id" not in req or method.startswith("notifications/"):
         return None
     rid = req["id"]
     params = req.get("params") or {}
+    if not isinstance(params, dict):
+        return _rpc_error(rid, -32602, "Invalid params: params must be an object")
 
     if method == "initialize":
         ver = str(params.get("protocolVersion", "2025-11-25"))
@@ -2882,7 +2910,10 @@ def handle_rpc(req: Dict[str, Any], *, disable_proxy: bool = False) -> Optional[
         return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
     if method == "prompts/get":
         pname = str(params.get("name", ""))
-        rendered = render_prompt(pname, params.get("arguments") or {})
+        pargs = params.get("arguments") or {}
+        if not isinstance(pargs, dict):
+            return _rpc_error(rid, -32602, "Invalid params: arguments must be an object")
+        rendered = render_prompt(pname, pargs)
         if rendered is None:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown prompt: {pname}"}}
         return {"jsonrpc": "2.0", "id": rid, "result": rendered}
@@ -2891,7 +2922,12 @@ def handle_rpc(req: Dict[str, Any], *, disable_proxy: bool = False) -> Optional[
         targs = params.get("arguments") or {}
         if not tname:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Missing tool name"}}
-        ok, payload = execute_standalone_tool(tname, targs, disable_proxy=disable_proxy)
+        if not isinstance(targs, dict):
+            return _rpc_error(rid, -32602, "Invalid params: arguments must be an object")
+        try:
+            ok, payload = execute_standalone_tool(tname, targs, disable_proxy=disable_proxy)
+        except InvalidArgument as e:
+            return _rpc_error(rid, -32602, f"Invalid params: {e}")
         return {
             "jsonrpc": "2.0",
             "id": rid,
@@ -2902,6 +2938,31 @@ def handle_rpc(req: Dict[str, Any], *, disable_proxy: bool = False) -> Optional[
             },
         }
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def safe_handle_rpc(item: Any, *, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
+    """handle_rpc that never raises: a failure becomes a -32603 error for that request, so
+    one bad message cannot end the stdio server or drop an HTTP connection unanswered."""
+    try:
+        return handle_rpc(item, disable_proxy=disable_proxy)
+    except Exception as e:  # noqa: BLE001 - reported to the client, the server keeps running
+        if not isinstance(item, dict) or "id" not in item:
+            return None
+        return _rpc_error(item.get("id"), -32603, f"Internal error: {type(e).__name__}: {e}")
+
+
+def dispatch_rpc_message(parsed: Any, *, disable_proxy: bool = False) -> Optional[Any]:
+    """Reply to one decoded JSON-RPC message or batch (None when nothing is to be sent)."""
+    if isinstance(parsed, list):
+        if not parsed:
+            return _rpc_error(None, -32600, "Invalid Request: empty batch")
+        if len(parsed) > MAX_JSONRPC_BATCH:
+            return _rpc_error(
+                None, -32600, f"Invalid Request: a batch may hold at most {MAX_JSONRPC_BATCH} requests (got {len(parsed)})"
+            )
+        replies = [r for item in parsed if (r := safe_handle_rpc(item, disable_proxy=disable_proxy)) is not None]
+        return replies or None
+    return safe_handle_rpc(parsed, disable_proxy=disable_proxy)
 
 
 # ---------------------------------------------------------------------------
@@ -3482,13 +3543,13 @@ def make_http_server(
                             extra,
                         )
                         return
-                    replies = [r for item in parsed if (r := handle_rpc(item, disable_proxy=disable_proxy)) is not None]
+                    replies = [r for item in parsed if (r := safe_handle_rpc(item, disable_proxy=disable_proxy)) is not None]
                     if not replies:
                         self._send_bytes(202, "", b"", extra)
                     else:
                         self._send_json(200, replies, extra)
                     return
-                resp = handle_rpc(parsed, disable_proxy=disable_proxy)
+                resp = safe_handle_rpc(parsed, disable_proxy=disable_proxy)
                 if resp is None:
                     self._send_bytes(202, "", b"", extra)
                 else:
@@ -3505,7 +3566,14 @@ def make_http_server(
                 if not isinstance(args, dict):
                     self._send_json(400, {"ok": False, "error": "arguments_must_be_object"})
                     return
-                t_ok, payload = execute_standalone_tool(tool_name, args, disable_proxy=disable_proxy)
+                try:
+                    t_ok, payload = execute_standalone_tool(tool_name, args, disable_proxy=disable_proxy)
+                except InvalidArgument as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_argument", "detail": str(e)})
+                    return
+                except Exception as e:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "error": "internal_error", "detail": f"{type(e).__name__}: {e}"})
+                    return
                 status = 200 if t_ok else (404 if payload.get("error") == "unknown_tool" else 400)
                 self._send_json(status, payload)
                 return
@@ -3569,34 +3637,48 @@ def _kill_switch_reply(line: str) -> Optional[str]:
     return json.dumps(reply) if reply is not None else None
 
 
+def _request_ids(line: str) -> List[Any]:
+    """Ids of the requests (not notifications) in one raw JSON-RPC line; [None] if unparsable."""
+    try:
+        parsed = json.loads(line)
+    except Exception:
+        return [None]
+    items = parsed if isinstance(parsed, list) else [parsed]
+    return [i.get("id") for i in items if isinstance(i, dict) and "id" in i and not str(i.get("method", "")).startswith("notifications/")]
+
+
+def stdio_reply_line(line: str) -> Optional[str]:
+    """The stdout line answering one stdin line (None: nothing to send). Never raises."""
+    try:
+        proxied = proxy_to_daemon_http(line)
+        if proxied is not None:
+            status, body = proxied
+            if status == 202 or not body.strip():
+                return None
+            return body.strip()
+        if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
+            return _kill_switch_reply(line)
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            return json.dumps(_rpc_error(None, -32700, str(e)))
+        resp = dispatch_rpc_message(req)
+        return json.dumps(resp) if resp is not None else None
+    except Exception as e:  # noqa: BLE001 - keep serving the next line
+        errors = [_rpc_error(rid, -32603, f"Internal error: {type(e).__name__}: {e}") for rid in _request_ids(line)]
+        if not errors:
+            return None
+        return json.dumps(errors if line.lstrip().startswith("[") else errors[0])
+
+
 def serve_stdio() -> int:
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
             continue
-        proxied = proxy_to_daemon_http(line)
-        if proxied is not None:
-            status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
-            continue
-        if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
-            refused = _kill_switch_reply(line)
-            if refused is not None:
-                sys.stdout.write(refused + "\n")
-                sys.stdout.flush()
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as e:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = handle_rpc(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
+        reply = stdio_reply_line(line)
+        if reply is not None:
+            sys.stdout.write(reply + "\n")
             sys.stdout.flush()
     return 0
 
@@ -3958,6 +4040,59 @@ def _self_test_http_proxying(tmp_cfg: Path) -> None:
                 os.environ[k] = v
 
 
+def _self_test_rpc_robustness(tmp_cfg: Path) -> None:
+    """Malformed messages and arguments get JSON-RPC errors; the stdio loop keeps running."""
+    assert os.environ.get("SPACEWIN_DISABLE_PROXY") == "1"
+    before = load_config(tmp_cfg)["settings"].get("gaps")
+
+    def reply(line: str) -> Any:
+        out = stdio_reply_line(line)
+        return None if out is None else json.loads(out)
+
+    def call(rid: int, name: str, arguments: Any) -> str:
+        return json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+
+    assert reply("null")["error"]["code"] == -32600
+    assert reply("42")["error"]["code"] == -32600
+    assert reply("not json")["error"]["code"] == -32700
+    assert reply("[]")["error"]["code"] == -32600
+    assert reply('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+    r = reply('{"jsonrpc":"2.0","id":6,"method":"tools/call","params":[1]}')
+    assert r["id"] == 6 and r["error"]["code"] == -32602, r
+    r = reply(call(7, "spacewin_config", "inner_gap=8"))
+    assert r["id"] == 7 and r["error"]["code"] == -32602, r
+    r = reply(call(8, "spacewin_config", {"action": "set", "settings": {"inner_gap": "wide"}}))
+    assert r["id"] == 8 and r["error"]["code"] == -32602 and "inner_gap" in r["error"]["message"], r
+    r = reply(call(9, "spacewin_config", {"action": "set", "settings": {"gaps": {"outer": None}}}))
+    assert r["id"] == 9 and r["error"]["code"] == -32602 and "gaps.outer" in r["error"]["message"], r
+    r = reply(call(10, "spacewin_config", {"action": "set", "settings": {"show_hud": True, "resize_step": True}}))
+    assert r["error"]["code"] == -32602 and "resize_step" in r["error"]["message"], r
+    r = reply(call(11, "spacewin_rules", {"action": "remove_rule", "index": "first"}))
+    assert r["id"] == 11 and r["error"]["code"] == -32602 and "index" in r["error"]["message"], r
+    r = reply('{"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"x","arguments":[]}}')
+    assert r["error"]["code"] == -32602, r
+    assert load_config(tmp_cfg)["settings"].get("gaps") == before, "config written despite a bad argument"
+    # Numeric strings are still accepted and clamped as before.
+    r = reply(call(13, "spacewin_config", {"action": "set", "settings": {"inner_gap": " 12 "}}))
+    assert r["result"]["isError"] is False and load_config(tmp_cfg)["settings"]["gaps"]["inner"] == 12, r
+    # A batch answers each member, including the malformed one.
+    r = reply('[{"jsonrpc":"2.0","id":1,"method":"ping"},null,{"jsonrpc":"2.0","method":"notifications/x"}]')
+    assert [x.get("id") for x in r] == [1, None] and r[1]["error"]["code"] == -32600, r
+    # Any unexpected failure becomes -32603 for that request instead of ending the server.
+    real = globals()["handle_rpc"]
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise PermissionError("config.toml is locked")
+
+    globals()["handle_rpc"] = boom
+    try:
+        r = reply('{"jsonrpc":"2.0","id":"abc","method":"ping"}')
+        assert r["id"] == "abc" and r["error"]["code"] == -32603 and "PermissionError" in r["error"]["message"], r
+        assert reply('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+    finally:
+        globals()["handle_rpc"] = real
+
+
 def _self_test_cli_lookup(tmpdir: Path) -> None:
     """The offline CLI fallback never runs a spacewin.* planted in the working directory."""
     ws = tmpdir / "workspace"
@@ -4303,6 +4438,7 @@ def run_self_test() -> int:
                 disable_proxy=True,
             )
             assert call_rule_rm and call_rule_rm["result"]["structuredContent"]["removed"] == 1
+            _self_test_rpc_robustness(tmp_cfg)
             print("[PASS] MCP JSON-RPC (initialize, ping, 10 tools, 4 resources, 3 prompts, isolated config/rules)")
 
             if os.name == "nt":
@@ -4513,6 +4649,17 @@ def run_self_test() -> int:
                 assert st == 200 and json.loads(body)["agent_guardrails"]["token_required"] is True
                 st, _, body = _http_call(port, "POST", "/api/v1/tool/spacewin_status", headers=local_auth, body=b"{}")
                 assert st == 200
+                bad_gap = b'{"action":"set","settings":{"inner_gap":"wide"}}'
+                st, _, body = _http_call(port, "POST", "/api/v1/tool/spacewin_config", headers=local_auth, body=bad_gap)
+                assert st == 400 and json.loads(body)["error"] == "invalid_argument", (st, body)
+                st, _, body = _http_call(
+                    port,
+                    "POST",
+                    "/mcp",
+                    headers=local_auth,
+                    body=b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"spacewin_config","arguments":' + bad_gap + b"}}",
+                )
+                assert st == 200 and json.loads(body)["error"]["code"] == -32602, (st, body)
                 st, _, body = _http_call(port, "GET", "/api/v1/config", headers=local_auth)
                 assert st == 200 and local_tok not in body
                 st, _, body = _http_call(port, "GET", "/.well-known/agent.json")
