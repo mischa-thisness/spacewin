@@ -35,4 +35,5 @@ Use this skill whenever the user wants to inspect, arrange, focus, swap, resize,
 - **Managed Windows Only:** Focus-by-HWND/app, swaps and `spacewin_window_action` only work on windows SpaceWin tiles or floats; anything else returns `window_not_managed`. Do not retry with other HWNDs from the listing.
 - **Non-Destructive by Default:** Never close user windows; `close_excluded_check` is strictly a read-only eligibility/rule diagnostic.
 - **Zero Cloud & Secret Hygiene:** Never print or log `agent_remote_token` or `SPACEWIN_MCP_TOKEN`; `spacewin://config` automatically redacts tokens.
+- **Access Settings Belong to the User:** `spacewin_config set` refuses `agent_mcp_enabled`, `agent_mcp_port`, `agent_bind_host`, `agent_remote_token`, `agent_allow_plaintext_remote` and `agent_expose_titles` with `setting_not_agent_writable`. Do not try to work around it; ask the user to edit `config.toml` if a change is really needed.
 - **Reversible Workspace Edits:** When experimenting with a major rearrangement, remember that `spacewin_reframe(restore_frames=true)` restores original pre-tiling window frames cleanly.

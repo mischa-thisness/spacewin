@@ -4543,6 +4543,14 @@ impl Engine {
             }
             "set" => {
                 let src = args.get("settings").unwrap_or(args);
+                let protected = crate::agent_server::protected_settings_in(src);
+                if !protected.is_empty() {
+                    return (
+                        false,
+                        crate::agent_server::protected_settings_error(&protected),
+                        false,
+                    );
+                }
                 let mut updated = Vec::new();
                 if let Some(layout_s) = src.get("layout").and_then(serde_json::Value::as_str) {
                     match LayoutMode::from_str(layout_s) {
@@ -4651,36 +4659,6 @@ impl Engine {
                     self.config.settings.preview_color = v.trim().to_owned();
                     updated.push("preview_color");
                 }
-                if let Some(v) = src
-                    .get("agent_mcp_enabled")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    self.config.settings.agent_mcp_enabled = v;
-                    updated.push("agent_mcp_enabled");
-                }
-                if let Some(v) = src
-                    .get("agent_mcp_port")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    if (1024..=65535).contains(&v) {
-                        self.config.settings.agent_mcp_port = v as u16;
-                        updated.push("agent_mcp_port");
-                    } else {
-                        return (
-                            false,
-                            serde_json::json!({ "ok": false, "error": "invalid_port", "hint": "agent_mcp_port must be 1024..=65535" }),
-                            false,
-                        );
-                    }
-                }
-                if let Some(v) = src
-                    .get("agent_bind_host")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    self.config.settings.agent_bind_host = v.trim().to_owned();
-                    updated.push("agent_bind_host");
-                }
-
                 if updated.is_empty() {
                     return (
                         false,

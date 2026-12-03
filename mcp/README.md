@@ -96,7 +96,7 @@ Supports MCP JSON-RPC 2.0 protocol versions `2024-11-05`, `2025-03-26`, `2025-06
 | `spacewin_reframe` | No | Force immediate exact re-tile on `all`, `active`, or a specific `monitor` (or restore original pre-tiling frames) |
 | `spacewin_pause_resume` | No | `pause`, `resume`, `toggle`, or query automatic window reframing |
 | `spacewin_rules` | No | `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml` |
-| `spacewin_config` | No | `get` (secret tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `auto_pause_fullscreen`, `agent_mcp_enabled`, etc.), or `reload` |
+| `spacewin_config` | No | `get` (secret tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `auto_pause_fullscreen`, etc.), or `reload`. The `agent_*` access settings are refused (`setting_not_agent_writable`): edit `config.toml` by hand |
 
 ### 4 Live Resources (`resources/read`)
 
@@ -150,7 +150,8 @@ curl -N -H "$AUTH" http://127.0.0.1:18439/api/v1/events
 |---|---|---|
 | `agent_mcp_enabled` | `true` | Master kill switch — setting `false` closes the daemon's HTTP listening socket (no restart needed) and makes the stdio servers refuse requests; a running `spacewin_mcp.py --http` answers `503` and will not start while it is off |
 | `agent_mcp_port` / `SPACEWIN_MCP_PORT` | `18439` | Loopback HTTP port |
-| `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` is set |
+| `agent_bind_host` / `SPACEWIN_MCP_HOST` | `127.0.0.1` | Bind host; non-loopback is refused unless `agent_remote_token` has at least 32 varied characters and the host is a Tailscale address (or `agent_allow_plaintext_remote = true`) |
+| `agent_allow_plaintext_remote` | `false` | Allow a non-loopback bind outside the Tailscale ranges (LAN IP, `0.0.0.0`). The server speaks plain HTTP, so the token is then readable by anyone who can see the traffic |
 | `agent_remote_token` / `SPACEWIN_MCP_TOKEN` | `""` | Your own constant-time `Authorization: Bearer <token>` secret. When empty, the per-user token file is used instead; a Bearer token is required either way, loopback included |
 | `agent_expose_titles` | `false` | Include window titles in window listings, sanitised (control and invisible characters removed, whitespace folded, max 120 characters) under `untrusted_title`. Config file only; `spacewin_config` cannot change it |
 | `SPACEWIN_MCP_TOKEN_FILE` | `%USERPROFILE%\.local\state\spacewin\agent-token` | Location of the auto-generated per-user token (random 256-bit, user-only ACL, created on first run) |

@@ -172,8 +172,9 @@ fn read_token_settled(path: &Path) -> Option<String> {
     None
 }
 
-/// 256 bits from the system CSPRNG, hex-encoded (64 characters).
-fn generate_token() -> Result<String, String> {
+/// 256 bits from the system CSPRNG, hex-encoded (64 characters). Also what
+/// `spacewin --new-token` prints for `agent_remote_token`.
+pub fn generate_token() -> Result<String, String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     let status = unsafe {
         BCryptGenRandom(

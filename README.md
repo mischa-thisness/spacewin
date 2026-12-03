@@ -118,7 +118,7 @@ The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; othe
 | `spacewin_reframe` | No | Force immediate exact re-tile on `all`, `active`, or named `monitor` (or restore pre-tiling window frames) |
 | `spacewin_pause_resume` | No | `pause`, `resume`, `toggle`, or query automatic window reframing |
 | `spacewin_rules` | No | `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml` |
-| `spacewin_config` | No | `get` (tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `agent_mcp_enabled`, etc.), or `reload` |
+| `spacewin_config` | No | `get` (tokens redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, etc.; the `agent_*` access settings are refused), or `reload` |
 
 - **4 Live Resources (`resources/read`):** `spacewin://status`, `spacewin://windows`, `spacewin://displays`, `spacewin://config` *(secrets automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `organize-coding-workspace`, `focus-single-window`, `diagnose-window-rules`.
@@ -288,6 +288,8 @@ agent_mcp_port = 18439
 agent_bind_host = "127.0.0.1"
 # agent_remote_token = ""      # Your own Bearer token (or set SPACEWIN_MCP_TOKEN); unset = auto-generated per-user token file
 agent_expose_titles = false    # true = agents see window titles (sanitised, as untrusted_title)
+# agent_allow_plaintext_remote = false  # true = allow non-Tailscale remote binds (plain HTTP: token readable on the wire)
+# The agent_* settings above can only be changed here by hand, never through spacewin_config.
 
 [settings.gaps]
 inner = 0
@@ -324,6 +326,7 @@ spacewin inspect [--json]    # Read-only display (CCD) & window classifier audit
 spacewin check-conflicts     # Check FancyZones / Snap Assist conflicts
 spacewin --mcp               # Run native zero-Python stdio MCP server
 spacewin --mcp-config http   # Print MCP client JSON incl. Bearer header (http|stdio|claude|cursor|antigravity|codex|vscode)
+spacewin --new-token         # Print a random 64-character token for agent_remote_token (remote access)
 spacewin                     # Launch background daemon + tray + embedded MCP (:18439)
 spacewin --paused            # Launch daemon paused (toggle via Alt+Shift+P or tray)
 spacewin status | windows | displays | tree
@@ -336,9 +339,11 @@ spacewin --help              # Show all CLI subcommands
 
 ## Security Model
 
-- **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or authenticated private LAN/Tailscale if you opt in).
+- **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or reaches your Tailscale tailnet if you opt in; see below).
 - **Per-User Named Pipe:** The CLI pipe is named after your user SID and session, grants connect/read/write to your account only (no other account, no extra server instances), and the daemon re-checks each client's user and session before running a command. Clients verify that the pipe is owned by you before sending anything. See [SECURITY.md](SECURITY.md).
-- **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
+- **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured with at least 32 varied characters (`spacewin --new-token` prints one). The server speaks plain HTTP, so a remote bind must also be a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), whose traffic WireGuard encrypts; any other address (LAN IP, `0.0.0.0`) needs `agent_allow_plaintext_remote = true`, and the daemon logs a warning that the token then crosses the network readable. A refused bind falls back to `127.0.0.1` and logs why.
+- **Remote Brute-Force Backoff:** After 3 wrong Bearer tokens from one non-loopback address, that address is refused with `429 too_many_auth_failures` (and `Retry-After`) for 0.5 s, doubling per further failure up to 5 minutes; a correct token clears it. Loopback peers are not throttled, so one local account cannot lock out another.
+- **Access Settings Are Hand-Edit Only:** `spacewin_config set` refuses `agent_mcp_enabled`, `agent_mcp_port`, `agent_bind_host`, `agent_remote_token`, `agent_allow_plaintext_remote` and `agent_expose_titles` (`setting_not_agent_writable`), so an agent cannot widen its own exposure or turn the kill switch back on.
 - **Authenticated Loopback:** Loopback is shared by every account, session and sandboxed process on the machine, so every route except `GET /.well-known/agent.json` and `GET /openapi.json` requires `Authorization: Bearer <token>`. Without a configured token, SpaceWin generates a random 256-bit per-user token in `%USERPROFILE%\.local\state\spacewin\agent-token` (protected ACL: your account, SYSTEM and Administrators; Medium integrity label with no-read-up). Delete the file and run `spacewin reload` to rotate it.
 - **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint requires the `Host` header to name the listener itself (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, the listener's own IP, or the configured `agent_bind_host`; otherwise `403 host_not_allowed`), rejects requests carrying a browser `Origin:` or `Sec-Fetch-Site:` header (`403 browser_origin_forbidden` / `browser_request_forbidden`), and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth, Kill Switch & Secret Redaction:** Bearer tokens are verified in constant time, `agent_mcp_enabled = false` closes the HTTP listening socket entirely (no restart needed, and the stdio MCP servers refuse requests too), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.

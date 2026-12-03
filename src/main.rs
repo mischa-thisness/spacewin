@@ -62,6 +62,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
+        "--new-token" | "new-token" => {
+            println!("{}", spacewin::agent_token::generate_token()?);
+            Ok(())
+        }
         "status" | "windows" | "displays" | "tree" | "pause" | "resume" | "toggle-pause"
         | "retile" | "restore" | "layout" | "focus" | "move" | "resize" | "balance" | "promote"
         | "rotate" | "focus-monitor" | "float" | "float-remember" | "fullscreen" | "flip-axis"
@@ -266,6 +270,8 @@ USAGE:
   spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
                                                   Print ready-to-paste MCP client JSON (HTTP variants
                                                   include your Bearer token: keep it private)
+  spacewin --new-token                            Print a random 64-character token for
+                                                  agent_remote_token (remote access)
 
 LIVE DAEMON CONTROL (per-user Named Pipe \\.\pipe\SpaceWin_v1-<SID>-<session> & HTTP http://127.0.0.1:18439):
   spacewin status | windows | displays | tree     Show live daemon/window/display/tree JSON

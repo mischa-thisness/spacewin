@@ -21,7 +21,7 @@
 - `spacewin_reframe`: Force immediate exact re-tile on `all`, `active`, or a specific `monitor` (or restore pre-tiling window frames)
 - `spacewin_pause_resume`: `pause`, `resume`, `toggle`, or query automatic window reframing state
 - `spacewin_rules`: `list`, `add_ignore`, `remove_ignore`, `set_float_rule`, `add_rule`, `remove_rule` in `~/.config/spacewin/config.toml`
-- `spacewin_config`: `get` (secrets redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, `agent_mcp_enabled`, etc.), or `reload` from disk
+- `spacewin_config`: `get` (secrets redacted), `set` settings (`single_window_max_width`, gaps, `show_hud`, etc.; `agent_*` access settings are refused), or `reload` from disk
 
 ## MCP Resources (4)
 - `spacewin://status`

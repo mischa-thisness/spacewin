@@ -208,7 +208,9 @@ pub struct SettingsConfig {
     pub agent_mcp_enabled: bool,
     /// Loopback TCP port for embedded Streamable HTTP MCP / REST / OpenAPI / SSE (default 18439).
     pub agent_mcp_port: u16,
-    /// Bind host for embedded MCP server (default "127.0.0.1"; non-loopback requires agent_remote_token).
+    /// Bind host for embedded MCP server (default "127.0.0.1"). A non-loopback host needs a
+    /// strong `agent_remote_token`, and must be a Tailscale address unless
+    /// `agent_allow_plaintext_remote` is set. Not settable through `spacewin_config`.
     pub agent_bind_host: String,
     /// Bearer token for MCP / REST authentication (override via SPACEWIN_MCP_TOKEN). When empty,
     /// a per-user token file generated on first run is used instead (see `agent_token`).
@@ -217,6 +219,10 @@ pub struct SettingsConfig {
     /// listings (default false). Titles are chosen by other programs and web pages, so they are
     /// hidden from agents unless the user opts in here. Not settable through `spacewin_config`.
     pub agent_expose_titles: bool,
+    /// Allow a non-loopback `agent_bind_host` that is not a Tailscale address (default false).
+    /// The server speaks plain HTTP, so on such a network anyone who can see the traffic can
+    /// read the Bearer token. Not settable through `spacewin_config`.
+    pub agent_allow_plaintext_remote: bool,
 }
 
 impl Default for SettingsConfig {
@@ -241,6 +247,7 @@ impl Default for SettingsConfig {
             agent_bind_host: DEFAULT_AGENT_BIND_HOST.to_owned(),
             agent_remote_token: String::new(),
             agent_expose_titles: false,
+            agent_allow_plaintext_remote: false,
         }
     }
 }
@@ -1034,6 +1041,9 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     if settings.agent_expose_titles || st.contains_key("agent_expose_titles") {
         st["agent_expose_titles"] = value(settings.agent_expose_titles);
     }
+    if settings.agent_allow_plaintext_remote || st.contains_key("agent_allow_plaintext_remote") {
+        st["agent_allow_plaintext_remote"] = value(settings.agent_allow_plaintext_remote);
+    }
 
     let mut ign = toml_edit::Array::new();
     for m in &settings.ignore_monitors {
@@ -1154,9 +1164,15 @@ agent_mcp_port = 18439
 agent_bind_host = "127.0.0.1"
 # Every request needs "Authorization: Bearer <token>", loopback included. Leave this unset to use the
 # per-user token file generated on first run (~/.local/state/spacewin/agent-token); `spacewin --mcp-config`
-# prints a client config that carries it. Set a strong secret here (or SPACEWIN_MCP_TOKEN) to choose your
-# own token; that is also required before agent_bind_host may be non-loopback:
+# prints a client config that carries it. Set a secret here (or SPACEWIN_MCP_TOKEN) to choose your own token.
+# A non-loopback agent_bind_host additionally needs a token of at least 32 characters (`spacewin --new-token`
+# prints one) and a Tailscale address (100.64.0.0/10 or fd7a:115c:a1e0::/48):
 # agent_remote_token = ""
+# The server speaks plain HTTP. Set true only to also allow other non-loopback addresses (LAN, 0.0.0.0),
+# where anyone who can see the traffic can read the token:
+# agent_allow_plaintext_remote = false
+# agent_mcp_enabled, agent_mcp_port, agent_bind_host, agent_remote_token, agent_allow_plaintext_remote
+# and agent_expose_titles can only be changed by editing this file, never through spacewin_config.
 # Window titles come from other programs and web pages, so agents do not see them by default.
 # Set true to include them (sanitised, max 120 chars) as `untrusted_title` in window listings:
 agent_expose_titles = false

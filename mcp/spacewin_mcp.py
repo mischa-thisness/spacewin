@@ -26,6 +26,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shutil
@@ -84,6 +85,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "agent_bind_host": DEFAULT_BIND_HOST,
     "agent_remote_token": "",
     "agent_expose_titles": False,
+    "agent_allow_plaintext_remote": False,
     "gaps": {
         "inner": 0,
         "outer": 0,
@@ -257,6 +259,7 @@ def dump_config_toml(cfg: Dict[str, Any]) -> str:
         "agent_mcp_port",
         "agent_bind_host",
         "agent_expose_titles",
+        "agent_allow_plaintext_remote",
     )
     for key in ordered_keys:
         if key in settings:
@@ -364,6 +367,106 @@ def effective_token(cfg: Optional[Dict[str, Any]] = None) -> str:
         return env_tok
     c = cfg if cfg is not None else load_config()
     return str((c.get("settings") or {}).get("agent_remote_token", "") or "").strip()
+
+
+# Shortest explicit token that unlocks remote (non-loopback) access; mirrors
+# agent_server::MIN_REMOTE_TOKEN_CHARS. `--new-token` prints a 64-character one.
+MIN_REMOTE_TOKEN_CHARS = 32
+MIN_REMOTE_TOKEN_DISTINCT_CHARS = 10
+
+# Settings spacewin_config set refuses (mirrors agent_server::AGENT_PROTECTED_SETTINGS): they
+# decide who can reach the agent surface, so only a hand edit of config.toml may change them.
+AGENT_PROTECTED_SETTINGS = (
+    "agent_mcp_enabled",
+    "agent_mcp_port",
+    "agent_bind_host",
+    "agent_remote_token",
+    "agent_allow_plaintext_remote",
+    "agent_expose_titles",
+)
+
+
+def remote_token_is_strong(token: str) -> bool:
+    t = (token or "").strip()
+    return len(t) >= MIN_REMOTE_TOKEN_CHARS and len(set(t)) >= MIN_REMOTE_TOKEN_DISTINCT_CHARS
+
+
+def is_tailnet_addr(host: str) -> bool:
+    """Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), whose traffic WireGuard encrypts."""
+    try:
+        ip = ipaddress.ip_address(host.strip().strip("[]"))
+    except ValueError:
+        return False
+    if ip.version == 4:
+        return ip in ipaddress.ip_network("100.64.0.0/10")
+    return ip in ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def safe_bind_host(host: str, cfg: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """Host to bind and, when a non-loopback host was refused, why (mirrors the Rust daemon)."""
+    host = (host or "").strip()
+    if not host or host.lower() == "localhost" or _is_loopback_ip(host.strip("[]")):
+        return host or DEFAULT_BIND_HOST, None
+    token = effective_token(cfg)
+    if not token:
+        return DEFAULT_BIND_HOST, "no agent_remote_token / SPACEWIN_MCP_TOKEN is set"
+    if not remote_token_is_strong(token):
+        return DEFAULT_BIND_HOST, (
+            f"agent_remote_token / SPACEWIN_MCP_TOKEN must be at least {MIN_REMOTE_TOKEN_CHARS} varied characters (--new-token prints one)"
+        )
+    allow_plain = bool((cfg.get("settings") or {}).get("agent_allow_plaintext_remote", False))
+    if not allow_plain and not is_tailnet_addr(host):
+        return DEFAULT_BIND_HOST, (
+            "the server speaks plain HTTP, so only Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48) are allowed unless agent_allow_plaintext_remote = true"
+        )
+    return host, None
+
+
+class AuthThrottle:
+    """Per-source-IP exponential backoff for non-loopback peers sending a wrong Bearer token
+    (mirrors agent_server::AuthThrottle). Loopback peers are not throttled: every local account
+    shares 127.0.0.1, so a lockout there would let one local user lock out another."""
+
+    FREE_FAILURES = 3
+    BASE = 0.5
+    MAX = 300.0
+    MEMORY = 3600.0
+    MAX_PEERS = 4096
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._peers: Dict[str, List[float]] = {}  # ip -> [failures, last_failure, blocked_until]
+
+    @classmethod
+    def backoff(cls, failures: int) -> float:
+        if failures <= cls.FREE_FAILURES:
+            return 0.0
+        return min(cls.BASE * (2 ** min(failures - cls.FREE_FAILURES - 1, 16)), cls.MAX)
+
+    def retry_after(self, ip: str, now: float) -> float:
+        with self._lock:
+            entry = self._peers.get(ip)
+            return max(0.0, entry[2] - now) if entry else 0.0
+
+    def record_failure(self, ip: str, now: float) -> float:
+        with self._lock:
+            if ip not in self._peers and len(self._peers) >= self.MAX_PEERS:
+                for k in [k for k, e in self._peers.items() if now - e[1] >= self.MEMORY]:
+                    del self._peers[k]
+                if len(self._peers) >= self.MAX_PEERS:
+                    del self._peers[min(self._peers, key=lambda k: self._peers[k][1])]
+            entry = self._peers.setdefault(ip, [0, now, now])
+            if now - entry[1] >= self.MEMORY:
+                entry[0] = 0
+            entry[0] += 1
+            entry[1] = now
+            delay = self.backoff(int(entry[0]))
+            entry[2] = now + delay
+            return delay
+
+    def record_success(self, ip: str) -> None:
+        with self._lock:
+            self._peers.pop(ip, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1172,7 +1275,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     _tool(
         "spacewin_config",
         "Read, Update, or Reload Configuration",
-        "Read ~/.config/spacewin/config.toml (secret tokens automatically redacted), update settings (gaps, single_window_max_width, show_hud, auto_pause_fullscreen, agent_mcp_enabled, etc.), or hot-reload from disk.",
+        "Read ~/.config/spacewin/config.toml (secret tokens automatically redacted), update settings (gaps, single_window_max_width, show_hud, auto_pause_fullscreen, etc.), or hot-reload from disk. The agent_* access settings (agent_mcp_enabled, agent_mcp_port, agent_bind_host, agent_remote_token, agent_allow_plaintext_remote, agent_expose_titles) are refused: only the user can change them by editing config.toml.",
         {
             "action": {"type": "string", "enum": ["get", "set", "reload"]},
             "settings": {"type": "object"},
@@ -1773,6 +1876,14 @@ def execute_standalone_tool(
             return True, {"ok": True, "config": redacted_config(load_config())}
         if action == "set":
             src = args.get("settings") if isinstance(args.get("settings"), dict) else args
+            protected = [k for k in AGENT_PROTECTED_SETTINGS if k in src]
+            if protected:
+                return False, {
+                    "ok": False,
+                    "error": "setting_not_agent_writable",
+                    "settings": protected,
+                    "hint": "These settings control access to SpaceWin's agent surface and can only be changed by editing ~/.config/spacewin/config.toml by hand.",
+                }
             updated: List[str] = []
             gaps = settings.setdefault("gaps", {"inner": 0, "outer": 0})
             if "layout" in src:
@@ -1786,7 +1897,6 @@ def execute_standalone_tool(
                 ("single_window_max_height", 0, 2160),
                 ("resize_step", 10, 500),
                 ("preview_opacity", 0, 255),
-                ("agent_mcp_port", 1024, 65535),
             ):
                 if int_key in src and src[int_key] is not None:
                     settings[int_key] = max(lo, min(hi, int(src[int_key])))
@@ -1798,12 +1908,11 @@ def execute_standalone_tool(
                 "focus_follows_mouse",
                 "mouse_follows_focus",
                 "use_default_rules",
-                "agent_mcp_enabled",
             ):
                 if bool_key in src and isinstance(src[bool_key], bool):
                     settings[bool_key] = src[bool_key]
                     updated.append(bool_key)
-            for str_key in ("preview_color", "agent_bind_host"):
+            for str_key in ("preview_color",):
                 if str_key in src and isinstance(src[str_key], str):
                     settings[str_key] = src[str_key].strip()
                     updated.append(str_key)
@@ -2130,6 +2239,7 @@ def make_http_server(
     disable_proxy: bool = False,
 ) -> ThreadingHTTPServer:
     session_id = f"spacewin-py-{secrets.token_hex(6)}"
+    throttle = AuthThrottle()
 
     class SpaceWinHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2223,14 +2333,31 @@ def make_http_server(
             # 2. Constant-time Bearer token enforcement. Loopback is shared by every user,
             #    session and sandboxed process on the machine, so loopback peers must
             #    authenticate too; only the two read-only discovery documents are exempt.
-            if not is_loopback and not effective_token(cfg):
+            if not is_loopback and not remote_token_is_strong(effective_token(cfg)):
                 self._send_json(403, {"ok": False, "error": "remote_access_forbidden"})
                 return False, cfg
             if not (is_discovery and is_loopback):
+                peer_ip = str(self.client_address[0])
+                if not is_loopback:
+                    wait = throttle.retry_after(peer_ip, time.monotonic())
+                    if wait > 0:
+                        secs = max(1, int(math.ceil(wait)))
+                        self._send_json(
+                            429,
+                            {"ok": False, "error": "too_many_auth_failures", "retry_after_secs": secs},
+                            extra={"Retry-After": str(secs)},
+                        )
+                        return False, cfg
                 token = auth_token(cfg, create=True)
                 provided = _extract_bearer(self.headers.get("Authorization"))
                 # An empty expected token (no token could be established) refuses everything.
-                if not token or not provided or not hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8")):
+                authorized = bool(token and provided and hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8")))
+                if not is_loopback:
+                    if authorized:
+                        throttle.record_success(peer_ip)
+                    else:
+                        throttle.record_failure(peer_ip, time.monotonic())
+                if not authorized:
                     self._send_json(
                         401,
                         {
@@ -2692,6 +2819,40 @@ def run_self_test() -> int:
             assert call_cfg and not call_cfg["result"]["isError"]
             assert call_cfg["result"]["structuredContent"]["config"]["settings"]["single_window_max_width"] == 2560
 
+            # Agents cannot change the access settings, and nothing is written when they try.
+            for key, val in (("agent_bind_host", "0.0.0.0"), ("agent_mcp_port", 2000), ("agent_mcp_enabled", True), ("agent_allow_plaintext_remote", True), ("agent_expose_titles", True)):
+                denied = execute_standalone_tool("spacewin_config", {"action": "set", "settings": {"show_hud": False, key: val}}, disable_proxy=True)
+                assert denied[0] is False and denied[1]["error"] == "setting_not_agent_writable" and denied[1]["settings"] == [key], key
+            assert load_config(tmp_cfg)["settings"]["show_hud"] is True
+            assert load_config(tmp_cfg)["settings"]["agent_bind_host"] == DEFAULT_BIND_HOST
+            cfg_props = next(t for t in TOOLS_SPEC if t["name"] == "spacewin_config")["inputSchema"]["properties"]
+            assert not any(k in json.dumps(cfg_props) for k in ("agent_bind_host", "agent_mcp_port"))
+
+            # Remote mode: strong token, Tailscale address unless plaintext is opted into, 401 backoff.
+            strong = "placeholder-remote-token-0123456789abcdef"
+            assert remote_token_is_strong(strong) and remote_token_is_strong(secrets.token_hex(32))
+            for weak in ("x", "isolated-selftest-secret", "a" * 64, strong[:31]):
+                assert not remote_token_is_strong(weak), weak
+            remote_cfg = {"settings": {"agent_remote_token": strong, "agent_allow_plaintext_remote": False}}
+            assert safe_bind_host("100.100.1.2", remote_cfg) == ("100.100.1.2", None)
+            assert safe_bind_host("fd7a:115c:a1e0::5", remote_cfg) == ("fd7a:115c:a1e0::5", None)
+            assert safe_bind_host("127.0.0.1", {"settings": {}})[1] is None
+            for lan in ("192.168.1.20", "0.0.0.0", "100.128.0.1", "my-pc"):
+                bound, why = safe_bind_host(lan, remote_cfg)
+                assert bound == DEFAULT_BIND_HOST and why, lan
+                assert safe_bind_host(lan, {"settings": {"agent_remote_token": strong, "agent_allow_plaintext_remote": True}}) == (lan, None)
+            weak_cfg = {"settings": {"agent_remote_token": "short-token", "agent_allow_plaintext_remote": True}}
+            assert safe_bind_host("100.100.1.2", weak_cfg)[0] == DEFAULT_BIND_HOST
+            thr = AuthThrottle()
+            for _ in range(AuthThrottle.FREE_FAILURES):
+                assert thr.record_failure("192.0.2.7", 1000.0) == 0.0
+            assert thr.record_failure("192.0.2.7", 1000.0) == AuthThrottle.BASE
+            assert thr.retry_after("192.0.2.7", 1000.0) == AuthThrottle.BASE and thr.retry_after("192.0.2.8", 1000.0) == 0.0
+            assert thr.record_failure("192.0.2.7", 1000.5) == AuthThrottle.BASE * 2
+            assert AuthThrottle.backoff(10_000) == AuthThrottle.MAX
+            thr.record_success("192.0.2.7")
+            assert thr.retry_after("192.0.2.7", 1000.5) == 0.0
+
             call_rule_add = handle_rpc(
                 {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "spacewin_rules", "arguments": {"action": "add_ignore", "exe": "demo-app.exe"}}},
                 disable_proxy=True,
@@ -2918,6 +3079,7 @@ def main() -> None:
     parser.add_argument("--host", default=None, help="Bind host for --http mode (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None, help="TCP port for --http mode (default 18439)")
     parser.add_argument("--self-test", action="store_true", help="Run isolated end-to-end self-test suite")
+    parser.add_argument("--new-token", action="store_true", help="Print a random 64-character token for agent_remote_token")
     args = parser.parse_args()
 
     if args.print_config:
@@ -2925,6 +3087,9 @@ def main() -> None:
         return
     if args.self_test:
         sys.exit(run_self_test())
+    if args.new_token:
+        print(secrets.token_hex(32))
+        return
     if args.http:
         cfg = load_config()
         if not bool((cfg.get("settings") or {}).get("agent_mcp_enabled", True)):
@@ -2932,9 +3097,14 @@ def main() -> None:
             sys.exit(1)
         host = args.host or effective_bind_host(cfg)
         port = args.port or effective_port(cfg)
-        if not _is_loopback_ip(host) and not effective_token(cfg):
-            sys.stderr.write("Refusing non-loopback bind without agent_remote_token/SPACEWIN_MCP_TOKEN; using 127.0.0.1\n")
-            host = DEFAULT_BIND_HOST
+        requested = host
+        host, refused = safe_bind_host(host, cfg)
+        if refused:
+            sys.stderr.write(f"Refusing non-loopback bind {requested}: {refused}; using 127.0.0.1\n")
+        elif host != DEFAULT_BIND_HOST and not _is_loopback_ip(host.strip("[]")) and host.lower() != "localhost" and not is_tailnet_addr(host):
+            sys.stderr.write(
+                f"WARNING: {host} is not a Tailscale address and agent_allow_plaintext_remote = true: the Bearer token travels as plain HTTP and anyone who can see that traffic can take control of this desktop\n"
+            )
         token_source = "agent_remote_token / SPACEWIN_MCP_TOKEN" if effective_token(cfg) else f"token file {token_path()}"
         if not auth_token(cfg, create=True):
             token_source = "no token available: requests are refused"
