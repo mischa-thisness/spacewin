@@ -1216,10 +1216,21 @@ pub fn upsert_monitor_override(
     write_atomic(path, doc.to_string().as_bytes())
 }
 
-/// Persist user-editable `[settings]` fields back into `config.toml` without disturbing comments,
-/// hotkey overrides, `[[monitors]]`, or `[[rules]]`.
-pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), String> {
+/// Persist the `[settings]` fields that differ between `before` and `after` into `config.toml`
+/// without disturbing comments, hotkey overrides, `[[monitors]]`, `[[rules]]` or any other key.
+/// `before` is the in-memory state the change started from; keys the change did not touch are
+/// left as they are on disk, so an external edit the daemon has not (or could not) reload is
+/// never reverted by an unrelated toggle. A file that does not load is refused even when
+/// nothing changed, so the caller can report it.
+pub fn save_settings(
+    path: &Path,
+    before: &SettingsConfig,
+    after: &SettingsConfig,
+) -> Result<(), String> {
     let (_lock, _, mut doc) = read_for_edit(path)?;
+    if before == after {
+        return Ok(());
+    }
 
     if !doc.contains_key("settings") || !doc["settings"].is_table() {
         doc["settings"] = Item::Table(Table::new());
@@ -1227,53 +1238,64 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     let st = doc["settings"]
         .as_table_mut()
         .ok_or_else(|| "settings section is not a TOML table".to_owned())?;
-    st["layout"] = value(settings.layout.as_str());
-    st["single_window_max_width"] = value(i64::from(settings.single_window_max_width));
-    st["single_window_max_height"] = value(i64::from(settings.single_window_max_height));
-    st["resize_step"] = value(i64::from(settings.resize_step));
-    st["auto_pause_fullscreen"] = value(settings.auto_pause_fullscreen);
-    st["restore_on_quit"] = value(settings.restore_on_quit);
-    st["focus_follows_mouse"] = value(settings.focus_follows_mouse);
-    st["mouse_follows_focus"] = value(settings.mouse_follows_focus);
-    st["use_default_rules"] = value(settings.use_default_rules);
-    st["show_hud"] = value(settings.show_hud);
-    st["preview_opacity"] = value(i64::from(settings.preview_opacity));
-    st["preview_color"] = value(settings.preview_color.as_str());
-    st["agent_mcp_enabled"] = value(settings.agent_mcp_enabled);
-    st["agent_mcp_port"] = value(i64::from(settings.agent_mcp_port));
-    st["agent_bind_host"] = value(settings.agent_bind_host.as_str());
-    if !settings.agent_remote_token.is_empty() || st.contains_key("agent_remote_token") {
-        st["agent_remote_token"] = value(settings.agent_remote_token.as_str());
+    macro_rules! put {
+        ($key:literal, $field:ident, $val:expr) => {
+            if before.$field != after.$field {
+                st[$key] = value($val);
+            }
+        };
     }
-    if settings.agent_expose_titles || st.contains_key("agent_expose_titles") {
-        st["agent_expose_titles"] = value(settings.agent_expose_titles);
-    }
-    if settings.agent_allow_plaintext_remote || st.contains_key("agent_allow_plaintext_remote") {
-        st["agent_allow_plaintext_remote"] = value(settings.agent_allow_plaintext_remote);
-    }
+    let a = after;
+    put!("layout", layout, a.layout.as_str());
+    put!("single_window_max_width", single_window_max_width, i64::from(a.single_window_max_width));
+    put!("single_window_max_height", single_window_max_height, i64::from(a.single_window_max_height));
+    put!("resize_step", resize_step, i64::from(a.resize_step));
+    put!("auto_pause_fullscreen", auto_pause_fullscreen, a.auto_pause_fullscreen);
+    put!("restore_on_quit", restore_on_quit, a.restore_on_quit);
+    put!("focus_follows_mouse", focus_follows_mouse, a.focus_follows_mouse);
+    put!("mouse_follows_focus", mouse_follows_focus, a.mouse_follows_focus);
+    put!("use_default_rules", use_default_rules, a.use_default_rules);
+    put!("show_hud", show_hud, a.show_hud);
+    put!("preview_opacity", preview_opacity, i64::from(a.preview_opacity));
+    put!("preview_color", preview_color, a.preview_color.as_str());
+    put!("agent_mcp_enabled", agent_mcp_enabled, a.agent_mcp_enabled);
+    put!("agent_mcp_port", agent_mcp_port, i64::from(a.agent_mcp_port));
+    put!("agent_bind_host", agent_bind_host, a.agent_bind_host.as_str());
+    put!("agent_remote_token", agent_remote_token, a.agent_remote_token.as_str());
+    put!("agent_expose_titles", agent_expose_titles, a.agent_expose_titles);
+    put!("agent_allow_plaintext_remote", agent_allow_plaintext_remote, a.agent_allow_plaintext_remote);
+    put!(
+        "ignore_monitors",
+        ignore_monitors,
+        a.ignore_monitors.iter().map(String::as_str).collect::<toml_edit::Array>()
+    );
 
-    let mut ign = toml_edit::Array::new();
-    for m in &settings.ignore_monitors {
-        ign.push(m.as_str());
-    }
-    st["ignore_monitors"] = value(ign);
-
-    if !st.contains_key("gaps") || !st["gaps"].is_table() {
-        st["gaps"] = Item::Table(Table::new());
-    }
-    if let Some(gaps) = st["gaps"].as_table_mut() {
-        gaps["inner"] = value(i64::from(settings.gaps.inner));
-        gaps["outer"] = value(i64::from(settings.gaps.outer));
-        for (key, opt) in [
-            ("top", settings.gaps.top),
-            ("bottom", settings.gaps.bottom),
-            ("left", settings.gaps.left),
-            ("right", settings.gaps.right),
-        ] {
-            if let Some(v) = opt {
-                gaps[key] = value(i64::from(v));
-            } else if gaps.contains_key(key) {
-                gaps.remove(key);
+    if before.gaps != after.gaps {
+        if !st.contains_key("gaps") || !st["gaps"].is_table() {
+            st["gaps"] = Item::Table(Table::new());
+        }
+        if let Some(gaps) = st["gaps"].as_table_mut() {
+            let (b, g) = (before.gaps, after.gaps);
+            if b.inner != g.inner {
+                gaps["inner"] = value(i64::from(g.inner));
+            }
+            if b.outer != g.outer {
+                gaps["outer"] = value(i64::from(g.outer));
+            }
+            for (key, old, new) in [
+                ("top", b.top, g.top),
+                ("bottom", b.bottom, g.bottom),
+                ("left", b.left, g.left),
+                ("right", b.right, g.right),
+            ] {
+                if old == new {
+                    continue;
+                }
+                if let Some(v) = new {
+                    gaps[key] = value(i64::from(v));
+                } else {
+                    gaps.remove(key);
+                }
             }
         }
     }
@@ -1541,6 +1563,7 @@ monitor = "Built-in"
         let path = dir.join("config.toml");
         let _ = fs::remove_dir_all(&dir);
         let mut cfg = load_or_create_config(&path).expect("create default");
+        let before = cfg.settings.clone();
         cfg.settings.layout = LayoutMode::Columns;
         cfg.settings.gaps.inner = 8;
         cfg.settings.gaps.outer = 12;
@@ -1550,7 +1573,7 @@ monitor = "Built-in"
         cfg.settings.focus_follows_mouse = true;
         cfg.settings.show_hud = false;
 
-        save_settings(&path, &cfg.settings).expect("save settings");
+        save_settings(&path, &before, &cfg.settings).expect("save settings");
         upsert_monitor_override(&path, "Primary4K", Some(LayoutMode::Dwindle), Some(false))
             .expect("upsert monitor");
         let raw = fs::read_to_string(&path).expect("read saved");
@@ -1568,6 +1591,49 @@ monitor = "Built-in"
             reloaded.layout_for_monitor("Primary4K", "ccd1", false),
             LayoutMode::Dwindle
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_settings_writes_only_changed_keys() {
+        let dir = std::env::temp_dir().join(format!("spacewin-save-diff-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        // The daemon loaded this file...
+        let stale = parse_config(
+            "version = 1
+[settings]
+show_hud = true
+resize_step = 50
+",
+            &path,
+        )
+        .expect("parse");
+        // ...then the user edited it, and the daemon has not reloaded yet.
+        let edited = "version = 1
+[settings]
+show_hud = true
+resize_step = 80 # mine
+                      [settings.gaps]
+inner = 6
+";
+        fs::write(&path, edited).expect("seed");
+        let mut next = stale.settings.clone();
+        next.show_hud = false;
+        save_settings(&path, &stale.settings, &next).expect("save");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("resize_step = 80 # mine"), "external edit reverted:
+{raw}");
+        assert!(!raw.contains("layout"), "unchanged key written:
+{raw}");
+        let reloaded = load_config(&path).expect("reload");
+        assert!(!reloaded.settings.show_hud);
+        assert_eq!(reloaded.settings.resize_step, 80);
+        assert_eq!(reloaded.settings.gaps.inner, 6);
+        // Nothing changed: the file is left byte for byte.
+        save_settings(&path, &next, &next).expect("no-op save");
+        assert_eq!(fs::read_to_string(&path).expect("read"), raw);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1662,7 +1728,8 @@ agent_remote_token = \"placeholder-token\"
         ] {
             fs::write(&path, raw).expect("seed");
             assert!(load_config(&path).is_err());
-            assert!(save_settings(&path, &SettingsConfig::default()).is_err());
+            let defaults = SettingsConfig::default();
+            assert!(save_settings(&path, &defaults, &defaults).is_err());
             assert!(append_float_rule(&path, "a.exe").is_err());
             assert!(upsert_monitor_override(&path, "m", Some(LayoutMode::Columns), None).is_err());
             let rule = WindowRule {

@@ -3211,8 +3211,7 @@ fn standalone_rules_tool(args: &Value) -> (bool, Value) {
 }
 
 /// Load config.toml for a standalone write. A file that does not load is reported, never
-/// replaced by defaults: `save_settings` would otherwise reset every setting and blank
-/// `agent_remote_token`.
+/// replaced by defaults (`save_settings` refuses such a file as well).
 fn load_config_for_write(path: &std::path::Path) -> Result<config::Config, Value> {
     config::load_or_create_config(path).map_err(|e| {
         json!({
@@ -3230,6 +3229,7 @@ fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
         Ok(cfg) => cfg,
         Err(e) => return (false, e),
     };
+    let before = cfg.settings.clone();
     if let Some(mode_s) = args.get("mode").and_then(Value::as_str) {
         if mode_s.eq_ignore_ascii_case("toggle") {
             cfg.settings.layout = cfg.settings.layout.toggle();
@@ -3248,7 +3248,7 @@ fn standalone_layout_mode_tool(args: &Value) -> (bool, Value) {
     if let Some(v) = args.get("single_window_max_width").and_then(Value::as_i64) {
         cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
     }
-    if let Err(e) = config::save_settings(&path, &cfg.settings) {
+    if let Err(e) = config::save_settings(&path, &before, &cfg.settings) {
         return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
     }
     let _ = ipc::send_command("reload");
@@ -3291,6 +3291,7 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
                 Ok(cfg) => cfg,
                 Err(e) => return (false, e),
             };
+            let before = cfg.settings.clone();
             if let Some(v) = src.get("single_window_max_width").and_then(Value::as_i64) {
                 cfg.settings.single_window_max_width = (v as i32).clamp(0, 3840);
             }
@@ -3306,7 +3307,7 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
             if let Some(v) = src.get("auto_pause_fullscreen").and_then(Value::as_bool) {
                 cfg.settings.auto_pause_fullscreen = v;
             }
-            if let Err(e) = config::save_settings(&path, &cfg.settings) {
+            if let Err(e) = config::save_settings(&path, &before, &cfg.settings) {
                 return (false, json!({ "ok": false, "error": "config_save_failed", "detail": e }));
             }
             let _ = ipc::send_command("reload");

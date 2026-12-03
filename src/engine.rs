@@ -1825,6 +1825,7 @@ impl Engine {
                         Err(e) => return CommandReply::err(e),
                     }
                 };
+                let before = self.config.settings.clone();
                 self.config.settings.layout = next;
                 for mon in self.monitors.values_mut() {
                     mon.monocle_hwnd = None;
@@ -1833,8 +1834,15 @@ impl Engine {
                 if !self.paused {
                     self.reconcile_all(true);
                 }
-                let _ = config::save_settings(&config::config_path(), &self.config.settings);
-                CommandReply::ok(format!("layout set to {}", next.as_str())).with_hud(
+                let saved = config::save_settings(&config::config_path(), &before, &self.config.settings);
+                if let Err(err) = &saved {
+                    sw_log!("failed to persist config.toml: {err}");
+                }
+                let message = match saved {
+                    Ok(()) => format!("layout set to {}", next.as_str()),
+                    Err(err) => format!("layout set to {} (not saved: {err})", next.as_str()),
+                };
+                CommandReply::ok(message).with_hud(
                     format!(
                         "Layout: {}",
                         if next == LayoutMode::Dwindle {
@@ -2628,9 +2636,10 @@ impl Engine {
     }
 
     pub fn toggle_show_hud(&mut self) -> String {
+        let before = self.config.settings.clone();
         self.config.settings.show_hud = !self.config.settings.show_hud;
         let state = if self.config.settings.show_hud { "on" } else { "off" };
-        self.persist_settings_notice(format!("Action HUD: {state}"))
+        self.persist_settings_notice(&before, format!("Action HUD: {state}"))
     }
 
     pub fn cycle_monitor_layout(&mut self, match_key: &str, current: LayoutMode) -> String {
@@ -2688,9 +2697,10 @@ impl Engine {
         }
     }
 
-    fn persist_settings_notice(&self, ok_msg: String) -> String {
+    /// Save the `[settings]` keys changed since `before` (see `config::save_settings`).
+    fn persist_settings_notice(&self, before: &config::SettingsConfig, ok_msg: String) -> String {
         let path = config::config_path();
-        if let Err(err) = config::save_settings(&path, &self.config.settings) {
+        if let Err(err) = config::save_settings(&path, before, &self.config.settings) {
             sw_log!("failed to persist config.toml: {err}");
             return format!("{ok_msg} (save failed)");
         }
@@ -2698,6 +2708,7 @@ impl Engine {
     }
 
     pub fn set_layout_and_persist(&mut self, mode: LayoutMode) -> String {
+        let before = self.config.settings.clone();
         self.config.settings.layout = mode;
         for mon in self.monitors.values_mut() {
             mon.monocle_hwnd = None;
@@ -2706,28 +2717,31 @@ impl Engine {
         if !self.paused {
             self.reconcile_all(true);
         }
-        self.persist_settings_notice(format!("Layout: {}", mode.as_str()))
+        self.persist_settings_notice(&before, format!("Layout: {}", mode.as_str()))
     }
 
     pub fn adjust_inner_gap(&mut self, delta: i32) -> String {
+        let before = self.config.settings.clone();
         let next = (self.config.settings.gaps.inner + delta).clamp(0, 48);
         self.config.settings.gaps.inner = next;
         if !self.paused {
             self.reconcile_all(true);
         }
-        self.persist_settings_notice(format!("Inner gap: {next} px"))
+        self.persist_settings_notice(&before, format!("Inner gap: {next} px"))
     }
 
     pub fn adjust_outer_gap(&mut self, delta: i32) -> String {
+        let before = self.config.settings.clone();
         let next = (self.config.settings.gaps.outer + delta).clamp(0, 48);
         self.config.settings.gaps.outer = next;
         if !self.paused {
             self.reconcile_all(true);
         }
-        self.persist_settings_notice(format!("Outer gap: {next} px"))
+        self.persist_settings_notice(&before, format!("Outer gap: {next} px"))
     }
 
     pub fn set_single_window_max_width(&mut self, width: i32) -> String {
+        let before = self.config.settings.clone();
         let next = width.clamp(0, 3840);
         self.config.settings.single_window_max_width = next;
         if !self.paused {
@@ -2738,10 +2752,11 @@ impl Engine {
         } else {
             format!("Lone window max: {next} DIP")
         };
-        self.persist_settings_notice(label)
+        self.persist_settings_notice(&before, label)
     }
 
     pub fn toggle_auto_pause_fullscreen(&mut self) -> String {
+        let before = self.config.settings.clone();
         self.config.settings.auto_pause_fullscreen = !self.config.settings.auto_pause_fullscreen;
         if !self.config.settings.auto_pause_fullscreen {
             self.fullscreen_suppressed = false;
@@ -2751,27 +2766,29 @@ impl Engine {
         } else {
             "off"
         };
-        self.persist_settings_notice(format!("Auto-pause games: {state}"))
+        self.persist_settings_notice(&before, format!("Auto-pause games: {state}"))
     }
 
     pub fn toggle_restore_on_quit(&mut self) -> String {
+        let before = self.config.settings.clone();
         self.config.settings.restore_on_quit = !self.config.settings.restore_on_quit;
         let state = if self.config.settings.restore_on_quit {
             "on"
         } else {
             "off"
         };
-        self.persist_settings_notice(format!("Restore on quit: {state}"))
+        self.persist_settings_notice(&before, format!("Restore on quit: {state}"))
     }
 
     pub fn toggle_focus_follows_mouse(&mut self) -> String {
+        let before = self.config.settings.clone();
         self.config.settings.focus_follows_mouse = !self.config.settings.focus_follows_mouse;
         let state = if self.config.settings.focus_follows_mouse {
             "on"
         } else {
             "off"
         };
-        self.persist_settings_notice(format!("Focus follows mouse: {state}"))
+        self.persist_settings_notice(&before, format!("Focus follows mouse: {state}"))
     }
 
     pub fn focus_specific_hwnd(&mut self, hwnd: u32) -> String {
@@ -3934,6 +3951,7 @@ impl Engine {
     }
 
     fn tool_layout_mode(&mut self, args: &serde_json::Value) -> (bool, serde_json::Value, bool) {
+        let before = self.config.settings.clone();
         let mut actions_taken: Vec<String> = Vec::new();
         let monitor_q = args
             .get("monitor")
@@ -4095,7 +4113,8 @@ impl Engine {
         }
 
         if settings_dirty
-            && let Err(e) = config::save_settings(&config::config_path(), &self.config.settings)
+            && let Err(e) =
+                config::save_settings(&config::config_path(), &before, &self.config.settings)
         {
             return (
                 false,
@@ -4394,11 +4413,14 @@ impl Engine {
                             false,
                         );
                     }
+                    let before = self.config.settings.clone();
                     self.config
                         .settings
                         .ignore_monitors
                         .retain(|m| !m.eq_ignore_ascii_case(&mon));
-                    let _ = config::save_settings(&path, &self.config.settings);
+                    if let Err(e) = config::save_settings(&path, &before, &self.config.settings) {
+                        sw_log!("failed to persist config.toml: {e}");
+                    }
                     if let Ok(reloaded) = config::load_config(&path) {
                         self.config = reloaded;
                     }
@@ -4562,6 +4584,7 @@ impl Engine {
                         false,
                     );
                 }
+                let before = self.config.settings.clone();
                 let mut updated = Vec::new();
                 if let Some(layout_s) = src.get("layout").and_then(serde_json::Value::as_str) {
                     match LayoutMode::from_str(layout_s) {
@@ -4679,7 +4702,7 @@ impl Engine {
                 }
 
                 if let Err(e) =
-                    config::save_settings(&config::config_path(), &self.config.settings)
+                    config::save_settings(&config::config_path(), &before, &self.config.settings)
                 {
                     return (
                         false,
