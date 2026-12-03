@@ -1,7 +1,7 @@
 //! Win32 hidden top-level message window, true 0%-idle event-driven loop, tray menu & flyout,
 //! transient OLED-safe Action HUD, live config watcher, power & hotkey host.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -76,6 +76,110 @@ struct DaemonState {
 
 thread_local! {
     static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+    /// Shell broadcasts that arrived while `DAEMON` was borrowed, still to be handled.
+    static DEFERRED: Cell<Deferred> = const { Cell::new(Deferred::NONE) };
+    /// Registered `TaskbarCreated` id, readable while `DAEMON` is borrowed.
+    static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Sent messages that Windows dispatches re-entrantly while the engine holds the `DAEMON`
+/// borrow (for example during a synchronous cross-process `SetWindowPos`). They are recorded
+/// here instead of being dropped and handled as soon as the outer handler returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Deferred {
+    topology: bool,
+    taskbar_created: bool,
+    end_session: bool,
+    /// Latest `GUID_CONSOLE_DISPLAY_STATE` value (0 = off).
+    display_state: Option<u32>,
+}
+
+impl Deferred {
+    const NONE: Self = Self {
+        topology: false,
+        taskbar_created: false,
+        end_session: false,
+        display_state: None,
+    };
+
+    fn is_empty(self) -> bool {
+        self == Self::NONE
+    }
+}
+
+/// Read the console display state from a `PBT_POWERSETTINGCHANGE` broadcast, if that is what
+/// it carries.
+fn console_display_state(lparam: LPARAM) -> Option<u32> {
+    if lparam == 0 {
+        return None;
+    }
+    let pbs = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+    if !guid_eq(&pbs.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE) || pbs.DataLength < 4 {
+        return None;
+    }
+    // SAFETY: Win32 guarantees `DataLength` bytes follow `POWERBROADCAST_SETTING.Data`.
+    Some(unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr().cast::<u32>()) })
+}
+
+/// Record a message that could not be handled because `DAEMON` was already borrowed.
+/// Returns true when the message is one the daemon must not lose.
+fn defer_reentrant(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+    let mut d = DEFERRED.with(Cell::get);
+    let taskbar_msg = TASKBAR_CREATED_MSG.with(Cell::get);
+    match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => d.topology = true,
+        WM_SETTINGCHANGE if wparam as u32 == SPI_SETWORKAREA => d.topology = true,
+        WM_POWERBROADCAST if wparam as u32 == PBT_POWERSETTINGCHANGE => {
+            match console_display_state(lparam) {
+                Some(val) => d.display_state = Some(val),
+                None => return false,
+            }
+        }
+        WM_ENDSESSION if wparam != 0 => d.end_session = true,
+        m if taskbar_msg != 0 && m == taskbar_msg => d.taskbar_created = true,
+        _ => return false,
+    }
+    DEFERRED.with(|c| c.set(d));
+    true
+}
+
+/// Handle broadcasts recorded by [`defer_reentrant`] once nobody holds the `DAEMON` borrow.
+/// A nested call (borrow still held) leaves them for the outermost window-procedure frame.
+fn run_deferred() {
+    // Bounded: handling one batch can itself be interrupted by new broadcasts.
+    for _ in 0..8 {
+        if DEFERRED.with(Cell::get).is_empty() {
+            return;
+        }
+        let ran = DAEMON.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return false;
+            };
+            let d = DEFERRED.with(|c| c.replace(Deferred::NONE));
+            let Some(state) = guard.as_mut() else {
+                return true;
+            };
+            sw_log!("handling broadcasts that arrived during a window update: {d:?}");
+            if d.taskbar_created
+                && let Some(tray) = state.tray.as_mut()
+            {
+                tray.add_or_restore(state.engine.paused, state.engine.config.settings.layout);
+            }
+            if let Some(val) = d.display_state {
+                handle_console_display_state(state, val);
+            }
+            if d.topology {
+                handle_topology_change(state);
+            }
+            if d.end_session {
+                handle_end_session(state);
+            }
+            true
+        });
+        if !ran {
+            return;
+        }
+    }
 }
 
 pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Result<(), String> {
@@ -85,6 +189,7 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
     let class_name: Vec<u16> = "SpaceWinDaemonHost\0".encode_utf16().collect();
     let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+    TASKBAR_CREATED_MSG.with(|c| c.set(taskbar_created_msg));
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -225,6 +330,17 @@ unsafe extern "system" fn daemon_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = unsafe { dispatch_daemon_message(hwnd, msg, wparam, lparam) };
+    run_deferred();
+    result
+}
+
+unsafe fn dispatch_daemon_message(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     // Handle right-click tray menu OUTSIDE the DAEMON RefCell borrow so the modal menu loop
     // never blocks incoming WinEvents, timers, or IPC calls.
     if msg == WM_TRAY_ICON {
@@ -261,6 +377,10 @@ unsafe extern "system" fn daemon_wnd_proc(
 
     let handled = DAEMON.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else {
+            // Re-entrant delivery while the engine is mid-update: remember the broadcasts
+            // that matter and let `run_deferred` handle them once the borrow is released.
+            // The message itself still goes to DefWindowProc.
+            defer_reentrant(msg, wparam, lparam);
             return false;
         };
         let Some(state) = guard.as_mut() else {
@@ -453,35 +573,16 @@ unsafe extern "system" fn daemon_wnd_proc(
             // policy refresh and more; only a work-area change (taskbar moved, resized or
             // auto-hide toggled) affects tiling. Everything else goes to DefWindowProc.
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                state.engine.on_display_topology_change(&mut state.preview);
-                refresh_visible_flyout(state);
-                sync_timer_and_tray(state);
+                handle_topology_change(state);
                 true
             }
             WM_SETTINGCHANGE if wparam as u32 == SPI_SETWORKAREA => {
-                state.engine.on_display_topology_change(&mut state.preview);
-                refresh_visible_flyout(state);
-                sync_timer_and_tray(state);
+                handle_topology_change(state);
                 true
             }
             WM_POWERBROADCAST if wparam as u32 == PBT_POWERSETTINGCHANGE => {
-                if lparam != 0 {
-                    let pbs = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
-                    if guid_eq(&pbs.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE)
-                        && pbs.DataLength >= 4
-                    {
-                        // SAFETY: Win32 guarantees `DataLength` bytes follow `POWERBROADCAST_SETTING.Data`.
-                        let val =
-                            unsafe { std::ptr::read_unaligned(pbs.Data.as_ptr().cast::<u32>()) };
-                        if val == 0 {
-                            state.flyout.hide();
-                            state.hud.hide();
-                        }
-                        state
-                            .engine
-                            .on_display_sleep_state(val == 0, &mut state.preview);
-                        sync_timer_and_tray(state);
-                    }
+                if let Some(val) = console_display_state(lparam) {
+                    handle_console_display_state(state, val);
                 }
                 true
             }
@@ -503,19 +604,7 @@ unsafe extern "system" fn daemon_wnd_proc(
             }
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    state.flyout.hide();
-                    state.hud.hide();
-                    if state.engine.config.settings.restore_on_quit {
-                        // Same as `quit`: frames are back, so drop the saved session rather
-                        // than leaving window and executable history behind on disk.
-                        let _ = state.engine.restore_original_frames();
-                        state.engine.discard_session();
-                    } else {
-                        state.engine.flush_session();
-                    }
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
+                    handle_end_session(state);
                 }
                 true
             }
@@ -536,6 +625,39 @@ unsafe extern "system" fn daemon_wnd_proc(
         0
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+fn handle_topology_change(state: &mut DaemonState) {
+    state.engine.on_display_topology_change(&mut state.preview);
+    refresh_visible_flyout(state);
+    sync_timer_and_tray(state);
+}
+
+fn handle_console_display_state(state: &mut DaemonState, val: u32) {
+    if val == 0 {
+        state.flyout.hide();
+        state.hud.hide();
+    }
+    state
+        .engine
+        .on_display_sleep_state(val == 0, &mut state.preview);
+    sync_timer_and_tray(state);
+}
+
+fn handle_end_session(state: &mut DaemonState) {
+    state.flyout.hide();
+    state.hud.hide();
+    if state.engine.config.settings.restore_on_quit {
+        // Same as `quit`: frames are back, so drop the saved session rather
+        // than leaving window and executable history behind on disk.
+        let _ = state.engine.restore_original_frames();
+        state.engine.discard_session();
+    } else {
+        state.engine.flush_session();
+    }
+    unsafe {
+        PostQuitMessage(0);
     }
 }
 
@@ -912,5 +1034,46 @@ fn open_in_notepad(path: &std::path::Path) {
     };
     if let Err(err) = std::process::Command::new(&notepad).arg(path).spawn() {
         sw_log!("failed to start {}: {err}", notepad.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn take_deferred() -> Deferred {
+        DEFERRED.with(|c| c.replace(Deferred::NONE))
+    }
+
+    #[test]
+    fn reentrant_topology_and_session_broadcasts_are_kept() {
+        take_deferred();
+        assert!(defer_reentrant(WM_DISPLAYCHANGE, 0, 0));
+        assert!(defer_reentrant(WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0));
+        assert!(defer_reentrant(WM_ENDSESSION, 1, 0));
+        let d = take_deferred();
+        assert!(d.topology && d.end_session && !d.taskbar_created);
+        assert_eq!(d.display_state, None);
+    }
+
+    #[test]
+    fn reentrant_taskbar_created_is_kept() {
+        take_deferred();
+        TASKBAR_CREATED_MSG.with(|c| c.set(0xC123));
+        assert!(defer_reentrant(0xC123, 0, 0));
+        assert!(take_deferred().taskbar_created);
+    }
+
+    #[test]
+    fn unrelated_reentrant_messages_are_not_deferred() {
+        take_deferred();
+        TASKBAR_CREATED_MSG.with(|c| c.set(0));
+        // Accent colour / environment broadcasts, a cancelled end-session, a power event
+        // without a console display payload, and the unregistered taskbar id 0.
+        assert!(!defer_reentrant(WM_SETTINGCHANGE, 0, 0));
+        assert!(!defer_reentrant(WM_ENDSESSION, 0, 0));
+        assert!(!defer_reentrant(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as WPARAM, 0));
+        assert!(!defer_reentrant(0, 0, 0));
+        assert!(take_deferred().is_empty());
     }
 }
