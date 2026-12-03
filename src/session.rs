@@ -100,21 +100,7 @@ pub fn save_session(path: &Path, state: &SessionState) -> Result<(), String> {
         return fs_guard::write_in_place(path, &json)
             .map_err(|e| format!("failed to save {}: {e}", path.display()));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &json).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::write(path, &json)
-                .map_err(|e| format!("failed to save {}: {e}", path.display()))?;
-            let _ = fs::remove_file(&tmp);
-            Ok(())
-        }
-    }
+    config::replace_file(path, &json)
 }
 
 pub fn clear_session() {

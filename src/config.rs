@@ -3,12 +3,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use windows_sys::Win32::Storage::FileSystem::{
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
+};
+use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::core::{LayoutMode, Spacing};
 use crate::defaults;
@@ -18,6 +24,8 @@ pub const DEFAULT_AGENT_MCP_PORT: u16 = 18439;
 pub const DEFAULT_AGENT_BIND_HOST: &str = "127.0.0.1";
 
 static LAST_SELF_WRITE_MS: AtomicU64 = AtomicU64::new(0);
+/// Makes temp-file names unique within this process (the pid makes them unique across processes).
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -840,10 +848,77 @@ pub fn load_or_create_config(path: &Path) -> Result<Config, String> {
     load_config(path)
 }
 
-/// Read `config.toml` for a comment-preserving edit, creating the default file if missing.
-/// Refuses a file that does not load (invalid TOML, schema or version) so an edit never builds
-/// on a broken config, and never stores values a caller filled in from defaults over it.
-fn read_for_edit(path: &Path) -> Result<(Config, DocumentMut), String> {
+/// Advisory lock on `<config>.lock`, held across a read-modify-write of `config.toml`. The
+/// Python bridge (`config_file_lock`) locks the same byte, so the daemon, `spacewin --mcp` and
+/// the bridge never interleave their edits or lose each other's updates.
+pub struct ConfigLock(fs::File);
+
+impl ConfigLock {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub fn acquire(config: &Path) -> Result<Self, String> {
+        Self::acquire_within(config, Self::TIMEOUT)
+    }
+
+    fn acquire_within(config: &Path, timeout: Duration) -> Result<Self, String> {
+        let mut name = config
+            .file_name()
+            .map_or_else(|| "config.toml".into(), std::ffi::OsStr::to_os_string);
+        name.push(".lock");
+        let lock_path = config.with_file_name(name);
+        if let Some(parent) = lock_path.parent() {
+            fs_guard::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+        let file = fs_guard::open(
+            &lock_path,
+            fs::OpenOptions::new().read(true).write(true).create(true),
+        )
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: a zeroed OVERLAPPED selects offset 0; the handle is owned by `file`.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle().cast(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(Self(file));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "{} is being changed by another SpaceWin process; try again",
+                    display_path(config)
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        // SAFETY: unlocks the byte locked in `acquire` through the same handle.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            UnlockFileEx(self.0.as_raw_handle().cast(), 0, 1, 0, &mut ov);
+        }
+    }
+}
+
+/// Lock and read `config.toml` for a comment-preserving edit, creating the default file if
+/// missing. Hold the returned lock until the edit is written. Refuses a file that does not load
+/// (invalid TOML, schema or version) so an edit never builds on a broken config, and never
+/// stores values a caller filled in from defaults over it.
+fn read_for_edit(path: &Path) -> Result<(ConfigLock, Config, DocumentMut), String> {
+    let lock = ConfigLock::acquire(path)?;
     let _ = ensure_default_config(path)?;
     let raw = fs_guard::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -852,13 +927,13 @@ fn read_for_edit(path: &Path) -> Result<(Config, DocumentMut), String> {
     let doc = raw
         .parse::<DocumentMut>()
         .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
-    Ok((cfg, doc))
+    Ok((lock, cfg, doc))
 }
 
 /// Append a `[[rules]]` float entry for `exe` without disturbing comments or formatting.
 /// Returns `Ok(true)` if added, `Ok(false)` if an identical rule already exists.
 pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
-    let (existing, mut doc) = read_for_edit(path)?;
+    let (_lock, existing, mut doc) = read_for_edit(path)?;
     if existing.rules.iter().any(|r| {
         r.action == Some(RuleAction::Float)
             && r.class.is_none()
@@ -893,7 +968,7 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
 
 /// Remove the user `[[rules]]` entry at `index` cleanly without disturbing comments.
 pub fn remove_rule_at(path: &Path, index: usize) -> Result<bool, String> {
-    let (_, mut doc) = read_for_edit(path)?;
+    let (_lock, _, mut doc) = read_for_edit(path)?;
     let removed = match doc.get_mut("rules") {
         Some(Item::ArrayOfTables(arr)) if index < arr.len() => {
             arr.remove(index);
@@ -921,7 +996,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
         return Err("rule must specify action (float|tile|ignore) and/or monitor".into());
     }
 
-    let (_, mut doc) = read_for_edit(path)?;
+    let (_lock, _, mut doc) = read_for_edit(path)?;
 
     let opt_eq_ci = |a: Option<&str>, b: Option<&str>| match (a, b) {
         (None, None) => true,
@@ -1026,7 +1101,7 @@ pub fn remove_window_rules(
         return Err("specify index or at least one matcher (exe, class, title_contains)".into());
     }
 
-    let (_, mut doc) = read_for_edit(path)?;
+    let (_lock, _, mut doc) = read_for_edit(path)?;
 
     let target_action = action.map(|a| match a {
         RuleAction::Float => "float",
@@ -1091,7 +1166,7 @@ pub fn upsert_monitor_override(
     layout: Option<LayoutMode>,
     ignore: Option<bool>,
 ) -> Result<(), String> {
-    let (_, mut doc) = read_for_edit(path)?;
+    let (_lock, _, mut doc) = read_for_edit(path)?;
 
     let needle = match_name.trim().to_ascii_lowercase();
     let arr = match doc.get_mut("monitors") {
@@ -1137,7 +1212,7 @@ pub fn upsert_monitor_override(
 /// Persist user-editable `[settings]` fields back into `config.toml` without disturbing comments,
 /// hotkey overrides, `[[monitors]]`, or `[[rules]]`.
 pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), String> {
-    let (_, mut doc) = read_for_edit(path)?;
+    let (_lock, _, mut doc) = read_for_edit(path)?;
 
     if !doc.contains_key("settings") || !doc["settings"].is_table() {
         doc["settings"] = Item::Table(Table::new());
@@ -1207,40 +1282,72 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map(|()| LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed))
             .map_err(|e| format!("failed to save {}: {e}", path.display()));
     }
+    replace_file(path, bytes)?;
+    LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed);
+    Ok(())
+}
+
+/// Replace `path` with `bytes` through a uniquely named temp file (`<name>.<pid>.<n>.tmp`) and
+/// a rename, retried with backoff while antivirus or the indexer briefly holds the file. Only if
+/// every rename fails (for example an editor keeps the file open without delete sharing) is the
+/// file overwritten in place, and then only after its current contents are copied to
+/// `<name>.bak`. Not for use while elevated (see `fs_guard`).
+pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
 
-    // Retry briefly against Windows Defender / indexer sharing violations.
+    const ATTEMPTS: u64 = 10;
     let mut last_err = None;
-    for attempt in 0..5 {
+    for attempt in 1..=ATTEMPTS {
         match fs::rename(&tmp, path) {
-            Ok(()) => {
-                LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed);
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(err) => {
-                if path.exists()
-                    && fs::write(path, bytes).is_ok()
-                {
-                    let _ = fs::remove_file(&tmp);
-                    LAST_SELF_WRITE_MS.store(now_epoch_ms(), Ordering::Relaxed);
-                    return Ok(());
-                }
                 last_err = Some(err);
-                std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                if attempt < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(25 * attempt));
+                }
             }
         }
     }
+    let rename_err = last_err.map_or_else(|| "unknown error".into(), |e| e.to_string());
+    let result = if path.exists() {
+        let bak = path.with_file_name(format!("{file_name}.bak"));
+        match fs::copy(path, &bak) {
+            Ok(_) => fs::write(path, bytes).map_err(|e| {
+                format!(
+                    "failed to save {} ({e}); its previous contents are in {}",
+                    path.display(),
+                    bak.display()
+                )
+            }),
+            Err(e) => Err(format!(
+                "failed to save {}: {rename_err} (not overwriting it in place: backup failed: {e})",
+                path.display()
+            )),
+        }
+    } else {
+        Err(format!("failed to save {}: {rename_err}", path.display()))
+    };
     let _ = fs::remove_file(&tmp);
-    Err(format!(
-        "failed to save {}: {}",
-        path.display(),
-        last_err.map_or_else(|| "unknown error".into(), |e| e.to_string())
-    ))
+    result
 }
 
 fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
@@ -1562,6 +1669,38 @@ agent_remote_token = \"placeholder-token\"
             assert!(upsert_window_rule(&path, &rule).is_err());
             assert_eq!(fs::read_to_string(&path).expect("read"), raw, "file was changed");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_lock_is_exclusive_and_writes_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("spacewin-lock-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        let held = ConfigLock::acquire(&path).expect("first lock");
+        let other = path.clone();
+        let blocked = std::thread::spawn(move || {
+            ConfigLock::acquire_within(&other, Duration::from_millis(100)).is_err()
+        });
+        assert!(blocked.join().expect("thread"), "second writer got the lock");
+        drop(held);
+        let _again = ConfigLock::acquire_within(&path, Duration::from_millis(100)).expect("relock");
+        drop(_again);
+
+        for i in 0..3 {
+            replace_file(&path, format!("version = 1 # {i}
+").as_bytes()).expect("replace");
+        }
+        assert_eq!(fs::read_to_string(&path).expect("read"), "version = 1 # 2
+");
+        assert!(append_float_rule(&path, "a.exe").expect("append under lock"));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
