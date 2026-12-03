@@ -4442,20 +4442,40 @@ mod tests {
     fn stdio_proxy_turns_http_error_bodies_into_jsonrpc_errors() {
         let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#;
         let ok = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
-        assert_eq!(proxied_reply_line(req, 200, &format!(" {ok}\n")).as_deref(), Some(ok));
+        assert_eq!(
+            proxied_reply_line(req, 200, &format!(" {ok}\n")).as_deref(),
+            Some(ok)
+        );
         assert!(proxied_reply_line(req, 202, "").is_none());
         // The daemon's own JSON-RPC parse error on 400 passes through unchanged.
-        let parse_err = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
-        assert_eq!(proxied_reply_line("{", 400, parse_err).as_deref(), Some(parse_err));
+        let parse_err =
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
+        assert_eq!(
+            proxied_reply_line("{", 400, parse_err).as_deref(),
+            Some(parse_err)
+        );
 
         for (status, body, needle) in [
-            (401, r#"{"ok":false,"error":"unauthorized","detail":"Valid Authorization required"}"#, "HTTP 401: unauthorized (Valid Authorization required)"),
-            (403, r#"{"ok":false,"error":"host_not_allowed"}"#, "HTTP 403: host_not_allowed"),
-            (503, r#"{"ok":false,"error":"agent_mcp_disabled","hint":"Set agent_mcp_enabled = true"}"#, "HTTP 503: agent_mcp_disabled"),
+            (
+                401,
+                r#"{"ok":false,"error":"unauthorized","detail":"Valid Authorization required"}"#,
+                "HTTP 401: unauthorized (Valid Authorization required)",
+            ),
+            (
+                403,
+                r#"{"ok":false,"error":"host_not_allowed"}"#,
+                "HTTP 403: host_not_allowed",
+            ),
+            (
+                503,
+                r#"{"ok":false,"error":"agent_mcp_disabled","hint":"Set agent_mcp_enabled = true"}"#,
+                "HTTP 503: agent_mcp_disabled",
+            ),
             (503, "", "HTTP 503: no response body"),
             (500, "boom", "HTTP 500: boom"),
         ] {
-            let reply: Value = serde_json::from_str(&proxied_reply_line(req, status, body).unwrap()).unwrap();
+            let reply: Value =
+                serde_json::from_str(&proxied_reply_line(req, status, body).unwrap()).unwrap();
             assert_eq!(reply["jsonrpc"], "2.0");
             assert_eq!(reply["id"], 7);
             assert_eq!(reply["error"]["code"], -32001);
@@ -4464,7 +4484,14 @@ mod tests {
         }
 
         let denied = r#"{"ok":false,"error":"unauthorized"}"#;
-        assert!(proxied_reply_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 401, denied).is_none());
+        assert!(
+            proxied_reply_line(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                401,
+                denied
+            )
+            .is_none()
+        );
         let batch = proxied_reply_line(
             r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/x"},{"jsonrpc":"2.0","id":"b","method":"ping"}]"#,
             401,
@@ -4474,7 +4501,8 @@ mod tests {
         let batch: Value = serde_json::from_str(&batch).unwrap();
         let ids: Vec<&Value> = batch.as_array().unwrap().iter().map(|r| &r["id"]).collect();
         assert_eq!(ids, [&json!(1), &json!("b")]);
-        let unparsable: Value = serde_json::from_str(&proxied_reply_line("{", 401, denied).unwrap()).unwrap();
+        let unparsable: Value =
+            serde_json::from_str(&proxied_reply_line("{", 401, denied).unwrap()).unwrap();
         assert!(unparsable["id"].is_null());
     }
 
