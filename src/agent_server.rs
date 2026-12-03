@@ -2793,8 +2793,10 @@ fn exchange_with_daemon(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
+    // X-SpaceWin-Proxied: when the port is held by `spacewin_mcp.py --http` instead of the
+    // daemon, that server answers the request itself instead of forwarding it again.
     let mut req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nX-SpaceWin-Proxied: 1\r\nConnection: close\r\nContent-Length: {}\r\n",
         raw_json.len()
     );
     if !token.is_empty() {

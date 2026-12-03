@@ -17,6 +17,8 @@ Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, a
 Usage:
   python mcp/spacewin_mcp.py                           # Start MCP stdio server
   python mcp/spacewin_mcp.py --http --port 18439       # Start standalone/proxy HTTP + REST + SSE server
+                                                       # (forwards to a daemon on another port; a daemon
+                                                       # URL that names this server is never used)
   python mcp/spacewin_mcp.py --print-config http       # Print ready-to-paste client MCP config
   python mcp/spacewin_mcp.py --self-test               # Isolated end-to-end verification (zero side effects)
 """
@@ -1568,12 +1570,44 @@ def _daemon_post(base_url: str, path: str, body: bytes, headers: Dict[str, str])
         conn.close()
 
 
+# Set on every request the bridge forwards to a SpaceWin listener. The Python --http server
+# never forwards a request that carries it, so two bridges pointed at each other (or one at
+# itself) cannot bounce a request back and forth.
+PROXY_HOP_HEADER = "X-SpaceWin-Proxied"
+
+
+def _targets_own_listener(base_url: str, own_address: Tuple[Any, ...]) -> bool:
+    """Would a request to `base_url` arrive at the --http server bound at `own_address`?
+
+    `python spacewin_mcp.py --http` on the configured port can only bind it while the daemon
+    is not listening there, so its daemon URL then names the server itself.
+    """
+    try:
+        parts = urllib.parse.urlsplit(base_url)
+        host = (parts.hostname or "").strip().lower()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return False
+    own_host = str(own_address[0]).strip("[]").lower()
+    if port != int(own_address[1]):
+        return False
+    if own_host in ("", "0.0.0.0", "::") or host == own_host:
+        return True
+    return (host == "localhost" or _is_loopback_ip(host)) and (own_host == "localhost" or _is_loopback_ip(own_host))
+
+
 def proxy_to_daemon_http(
     raw_line: str,
     *,
     disable_proxy: bool = False,
     port_override: Optional[int] = None,
+    own_address: Optional[Tuple[Any, ...]] = None,
 ) -> Optional[Tuple[int, str]]:
+    """Forward one JSON-RPC message to the daemon; None means "handle it here".
+
+    `own_address` is the calling --http server's bound address: a daemon URL that points back
+    at that server is never used.
+    """
     global _daemon_probe_retry_at
     if disable_proxy or os.environ.get("SPACEWIN_DISABLE_PROXY", "") in _TRUTHY:
         return None
@@ -1583,12 +1617,14 @@ def proxy_to_daemon_http(
     base_url = daemon_base_url(port_override)
     if base_url is None:
         return None
+    if own_address is not None and _targets_own_listener(base_url, own_address):
+        return None
     reached = False
     try:
         if not _daemon_target_trusted(base_url):
             return None
         token = auth_token()
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json", PROXY_HOP_HEADER: "1"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
@@ -3409,7 +3445,16 @@ def make_http_server(
                 if not body.strip():
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Empty body"}}, extra)
                     return
-                proxied = proxy_to_daemon_http(body.decode("utf-8", errors="replace"), disable_proxy=disable_proxy)
+                # A request another bridge already forwarded is answered here, never sent on.
+                proxied = (
+                    None
+                    if self.headers.get(PROXY_HOP_HEADER) is not None
+                    else proxy_to_daemon_http(
+                        body.decode("utf-8", errors="replace"),
+                        disable_proxy=disable_proxy,
+                        own_address=self.server.server_address,
+                    )
+                )
                 if proxied is not None:
                     st, resp_txt = proxied
                     if st == 202 or not resp_txt.strip():
@@ -3793,6 +3838,117 @@ def _self_test_bridge_caching(tmp_cfg: Path) -> None:
         assert proxy_to_daemon_http('{"jsonrpc":"2.0","id":2,"method":"ping"}') is None
         assert time.monotonic() - started < 0.05, "daemon re-probed during back-off"
     finally:
+        with _daemon_probe_lock:
+            _daemon_probe_retry_at = 0.0
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+class _StubDaemon:
+    """A throwaway HTTP listener standing in for the daemon: records each request it gets and
+    answers with `status` / `body` (a JSON-RPC echo of the request when `body` is None)."""
+
+    def __init__(self) -> None:
+        self.seen: List[Dict[str, Any]] = []
+        self.status = 200
+        self.body: Optional[str] = None
+        stub = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
+                stub.seen.append({"method": self.command, "path": self.path, "headers": dict(self.headers.items()), "body": raw})
+                if stub.body is not None:
+                    out = stub.body
+                else:
+                    try:
+                        rid = json.loads(raw).get("id")
+                    except Exception:
+                        rid = None
+                    out = json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stub": True}})
+                data = out.encode("utf-8")
+                self.send_response(stub.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _self_test_http_proxying(tmp_cfg: Path) -> None:
+    """--http with proxying on: no request loop, hop header honoured, daemon replies relayed."""
+    global _daemon_probe_retry_at
+    assert _targets_own_listener("http://127.0.0.1:5", ("127.0.0.1", 5))
+    assert _targets_own_listener("http://localhost:5/", ("127.0.0.1", 5))
+    assert _targets_own_listener("http://[::1]:5", ("::1", 5, 0, 0))
+    assert _targets_own_listener("http://127.0.0.1:5", ("0.0.0.0", 5))
+    assert not _targets_own_listener("http://127.0.0.1:6", ("127.0.0.1", 5))
+    assert not _targets_own_listener("http://127.0.0.1:5", ("192.0.2.10", 5))
+
+    cfg = load_config(tmp_cfg)
+    cfg["settings"]["agent_mcp_enabled"] = True
+    save_config(cfg, tmp_cfg)
+    auth = {"Authorization": "Bearer isolated-selftest-secret", "Content-Type": "application/json"}
+    saved = {k: os.environ.get(k) for k in ("SPACEWIN_DISABLE_PROXY", "SPACEWIN_MCP_URL")}
+    server = make_http_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    handled: List[str] = []
+    base_handler = server.RequestHandlerClass
+
+    class _Counting(base_handler):  # type: ignore[valid-type, misc]
+        def do_POST(self) -> None:  # noqa: N802
+            handled.append(self.path)
+            super().do_POST()
+
+    server.RequestHandlerClass = _Counting
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stub = _StubDaemon()
+    try:
+        os.environ.pop("SPACEWIN_DISABLE_PROXY", None)
+        with _daemon_probe_lock:
+            _daemon_probe_retry_at = 0.0
+
+        # The documented `--http --port <agent_mcp_port>` while no daemon listens there: the
+        # daemon URL is this very server, which must answer locally instead of calling itself.
+        os.environ["SPACEWIN_MCP_URL"] = f"http://127.0.0.1:{port}"
+        started = time.monotonic()
+        st, _, body = _http_call(port, "POST", "/mcp", headers=auth, body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}')
+        assert st == 200 and json.loads(body) == {"jsonrpc": "2.0", "id": 1, "result": {}}, (st, body)
+        assert handled == ["/mcp"] and time.monotonic() - started < 2.0, handled
+
+        # A real daemon elsewhere gets the request, marked as already forwarded.
+        os.environ["SPACEWIN_MCP_URL"] = f"http://127.0.0.1:{stub.port}"
+        st, _, body = _http_call(port, "POST", "/mcp", headers=auth, body=b'{"jsonrpc":"2.0","id":2,"method":"ping"}')
+        assert st == 200 and json.loads(body)["result"] == {"stub": True}, (st, body)
+        assert len(stub.seen) == 1 and stub.seen[0]["headers"].get(PROXY_HOP_HEADER) == "1"
+        assert stub.seen[0]["headers"].get("Authorization") == "Bearer isolated-selftest-secret"
+
+        # A request that already carries the hop header is never forwarded again.
+        st, _, body = _http_call(
+            port, "POST", "/mcp", headers={**auth, PROXY_HOP_HEADER: "1"}, body=b'{"jsonrpc":"2.0","id":3,"method":"ping"}'
+        )
+        assert st == 200 and json.loads(body)["result"] == {} and len(stub.seen) == 1, (st, body, stub.seen)
+    finally:
+        stub.close()
+        server.shutdown()
+        server.server_close()
         with _daemon_probe_lock:
             _daemon_probe_retry_at = 0.0
         for k, v in saved.items():
@@ -4417,6 +4573,7 @@ def run_self_test() -> int:
                 assert execute_standalone_tool("spacewin_status", {}, disable_proxy=True)[1]["error"] == "agent_mcp_disabled"
                 assert not raw_config_disables_agents("# agent_mcp_enabled = false\nagent_mcp_enabled = true\n")
                 tmp_cfg.write_text(good_text, encoding="utf-8")
+                _self_test_http_proxying(tmp_cfg)
                 print("[PASS] HTTP MCP + REST v1 + OpenAPI 3.1 + agent.json + SSE + CSRF 403 + Host allowlist 403 + default loopback Bearer 401/200 + token file + exclusive bind + listener owner check + Kill Switch 503 + batch, request-deadline and thread limits")
             finally:
                 server.shutdown()
