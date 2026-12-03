@@ -34,6 +34,7 @@ impl HotkeyRegistry {
         self.unregister_all(hwnd);
         let mut errors = Vec::new();
         let mut next_id: i32 = 1;
+        let mut seen: Vec<(ParsedChord, &str)> = Vec::new();
 
         for (chord, cmd) in bindings {
             let parsed = match parse_chord(chord) {
@@ -43,6 +44,15 @@ impl HotkeyRegistry {
                     continue;
                 }
             };
+            // Different spellings of one chord ("alt+=" and "alt++", "ctrl+alt+x" and
+            // "alt+ctrl+x") would fail RegisterHotKey against SpaceWin's own registration.
+            if let Some((_, first)) = seen.iter().find(|(p, _)| *p == parsed) {
+                errors.push(format!(
+                    "{chord} -> {cmd:?}: duplicate binding (same chord as {first}); ignored"
+                ));
+                continue;
+            }
+            seen.push((parsed, chord.as_str()));
             let ok = unsafe {
                 RegisterHotKey(hwnd, next_id, parsed.modifiers | MOD_NOREPEAT, parsed.vk)
             };

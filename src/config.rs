@@ -397,7 +397,10 @@ impl Default for HotkeysConfig {
 
 impl HotkeysConfig {
     /// Resolve active chord -> command bindings (defaults merged with user overrides;
-    /// setting a chord to `"none"` unbinds it).
+    /// setting a chord to `"none"` unbinds it). Chords are compared as the physical key they
+    /// name, so `"shift+alt+p"` or `"alt + shift + p"` overrides or unbinds the default
+    /// `alt+shift+p` (which keeps its default spelling). Two user entries for the same chord are
+    /// both kept, and registration reports the second as a duplicate binding.
     #[must_use]
     pub fn resolved_bindings(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
@@ -409,14 +412,24 @@ impl HotkeysConfig {
                 map.insert((*chord).to_owned(), (*cmd).to_owned());
             }
         }
+        let parsed = |chord: &str| crate::win32::hotkeys::parse_chord(chord).ok();
+        let same = |a: &str, b: &str| a == b || parsed(a).is_some_and(|x| parsed(b) == Some(x));
+        let mut user_keys: Vec<String> = Vec::new();
         for (chord, cmd) in &self.bindings {
             let norm = chord.trim().to_ascii_lowercase();
             let val = cmd.trim();
             if val.eq_ignore_ascii_case("none") || val.is_empty() {
-                map.remove(&norm);
-            } else {
-                map.insert(norm, val.to_owned());
+                map.retain(|c: &String, _| !same(c, &norm));
+                continue;
             }
+            // A default spelled differently is the same chord: override it under its own name.
+            let target = map
+                .keys()
+                .find(|c| same(c, &norm) && !user_keys.contains(c))
+                .cloned()
+                .unwrap_or(norm);
+            map.insert(target.clone(), val.to_owned());
+            user_keys.push(target);
         }
         map
     }
@@ -1668,6 +1681,22 @@ inner = 6
         save_settings(&path, &next, &next).expect("no-op save");
         assert_eq!(fs::read_to_string(&path).expect("read"), raw);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_overrides_match_the_chord_not_its_spelling() {
+        let mut hk = HotkeysConfig::default();
+        hk.bindings.insert("shift+alt+p".into(), "none".into());
+        hk.bindings.insert("Alt + Shift + R".into(), "balance".into());
+        hk.bindings.insert("ctrl+alt+x".into(), "retile".into());
+        hk.bindings.insert("alt+ctrl+x".into(), "float".into());
+        let map = hk.resolved_bindings();
+        assert!(!map.contains_key("alt+shift+p"), "unbind by another spelling ignored");
+        assert_eq!(map.get("alt+shift+r").map(String::as_str), Some("balance"));
+        assert!(!map.contains_key("alt + shift + r"), "default chord registered twice");
+        assert_eq!(map.len(), DEFAULT_HOTKEYS.len() - 1 + 2);
+        // Two user spellings of one new chord are both kept (registration reports the second).
+        assert!(map.contains_key("ctrl+alt+x") && map.contains_key("alt+ctrl+x"));
     }
 
     #[test]

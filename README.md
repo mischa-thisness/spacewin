@@ -277,7 +277,7 @@ cargo build --release --locked
 | `Alt+Shift+M` | Toggle Dwindle / Columns layout |
 | `Ctrl+Alt+S` | Toggle SpaceWin tray control panel |
 
-All hotkeys can be remapped or disabled (`"none"`) under `[hotkeys.bindings]` in `config.toml`.
+All hotkeys can be remapped or disabled (`"none"`) under `[hotkeys.bindings]` in `config.toml`. Modifier order and spaces do not matter: `"shift+alt+p" = "none"` disables `Alt+Shift+P`. Two bindings for the same chord are reported as a duplicate binding.
 
 ---
 
