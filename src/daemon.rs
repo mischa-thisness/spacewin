@@ -16,9 +16,10 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, KillTimer, MSG, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL, SetTimer, TranslateMessage,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::agent_server::{
@@ -335,12 +336,7 @@ unsafe extern "system" fn daemon_wnd_proc(
     result
 }
 
-unsafe fn dispatch_daemon_message(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe fn dispatch_daemon_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Handle right-click tray menu OUTSIDE the DAEMON RefCell borrow so the modal menu loop
     // never blocks incoming WinEvents, timers, or IPC calls.
     if msg == WM_TRAY_ICON {
@@ -1081,7 +1077,11 @@ mod tests {
     fn reentrant_topology_and_session_broadcasts_are_kept() {
         take_deferred();
         assert!(defer_reentrant(WM_DISPLAYCHANGE, 0, 0));
-        assert!(defer_reentrant(WM_SETTINGCHANGE, SPI_SETWORKAREA as WPARAM, 0));
+        assert!(defer_reentrant(
+            WM_SETTINGCHANGE,
+            SPI_SETWORKAREA as WPARAM,
+            0
+        ));
         assert!(defer_reentrant(WM_ENDSESSION, 1, 0));
         let d = take_deferred();
         assert!(d.topology && d.end_session && !d.taskbar_created);
@@ -1104,7 +1104,11 @@ mod tests {
         // without a console display payload, and the unregistered taskbar id 0.
         assert!(!defer_reentrant(WM_SETTINGCHANGE, 0, 0));
         assert!(!defer_reentrant(WM_ENDSESSION, 0, 0));
-        assert!(!defer_reentrant(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as WPARAM, 0));
+        assert!(!defer_reentrant(
+            WM_POWERBROADCAST,
+            PBT_POWERSETTINGCHANGE as WPARAM,
+            0
+        ));
         assert!(!defer_reentrant(0, 0, 0));
         assert!(take_deferred().is_empty());
     }

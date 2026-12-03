@@ -27,9 +27,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,7 +178,12 @@ impl RequestClaim {
     #[must_use]
     pub fn start(&self) -> bool {
         self.0
-            .compare_exchange(CLAIM_PENDING, CLAIM_STARTED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                CLAIM_PENDING,
+                CLAIM_STARTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 
@@ -186,7 +191,12 @@ impl RequestClaim {
     #[must_use]
     pub fn abandon(&self) -> bool {
         self.0
-            .compare_exchange(CLAIM_PENDING, CLAIM_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                CLAIM_PENDING,
+                CLAIM_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
     }
 }
@@ -1061,7 +1071,12 @@ mod tests {
             thread::sleep(Duration::from_millis(60));
             tx.send("done".into()).unwrap();
         });
-        let waited = wait_for_reply(&rx, &claim, Duration::from_millis(10), Duration::from_secs(5));
+        let waited = wait_for_reply(
+            &rx,
+            &claim,
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+        );
         assert_eq!(waited, Ok("done".to_owned()));
         assert!(!claim.abandon());
         worker.join().unwrap();
@@ -1072,7 +1087,12 @@ mod tests {
         let (_tx, rx) = mpsc::channel::<String>();
         let claim = RequestClaim::new();
         assert!(claim.clone().start());
-        let waited = wait_for_reply(&rx, &claim, Duration::from_millis(10), Duration::from_millis(20));
+        let waited = wait_for_reply(
+            &rx,
+            &claim,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
         assert_eq!(waited, Err(ReplyTimeout::Unfinished));
     }
 }

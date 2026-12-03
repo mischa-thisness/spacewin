@@ -94,7 +94,11 @@ fn display_geometry_changed(prev: &[DisplayInfo], next: &[DisplayInfo]) -> bool 
 /// changed (minimums are physical pixels at the monitor's scale).
 fn monitors_with_stale_minimums(prev: &[DisplayInfo], next: &[DisplayInfo]) -> HashSet<String> {
     prev.iter()
-        .filter(|old| !next.iter().any(|new| new.id == old.id && new.dpi == old.dpi))
+        .filter(|old| {
+            !next
+                .iter()
+                .any(|new| new.id == old.id && new.dpi == old.dpi)
+        })
         .map(|old| old.id.clone())
         .collect()
 }

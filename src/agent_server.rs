@@ -605,7 +605,10 @@ struct ListenerSlot(Mutex<Option<ActiveListener>>);
 
 /// Bind `bind_str` and start serving it, retrying once: a listener closed a moment ago may
 /// still be releasing the port.
-fn start_listener<B: AgentBackend>(bind_str: &str, backend: &Arc<B>) -> Result<ActiveListener, String> {
+fn start_listener<B: AgentBackend>(
+    bind_str: &str,
+    backend: &Arc<B>,
+) -> Result<ActiveListener, String> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut bound = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown));
     if bound.is_err() {
@@ -646,7 +649,9 @@ impl ListenerSlot {
                 // Bind the new address before closing the old one where the two can coexist
                 // (a different port, or a different specific host), so clients never see a gap.
                 let shutdown = Arc::new(AtomicBool::new(false));
-                if let Ok(addr) = spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown)) {
+                if let Ok(addr) =
+                    spawn_http_server(bind_str, Arc::clone(backend), Arc::clone(&shutdown))
+                {
                     stop_http_server(&active.shutdown, active.addr);
                     *slot = Some(ActiveListener {
                         addr,
@@ -734,7 +739,12 @@ impl DaemonAgentBackend {
         unsafe {
             let _ = PostMessageW(self.notify_hwnd as HWND, WM_AGENT_WAKE, 0, 0);
         }
-        match ipc::wait_for_reply(&reply_rx, &claim, AGENT_QUEUE_TIMEOUT, ipc::DAEMON_RUN_TIMEOUT) {
+        match ipc::wait_for_reply(
+            &reply_rx,
+            &claim,
+            AGENT_QUEUE_TIMEOUT,
+            ipc::DAEMON_RUN_TIMEOUT,
+        ) {
             Ok(reply) => reply,
             Err(ipc::ReplyTimeout::Cancelled) => (
                 false,
@@ -4927,20 +4937,35 @@ mod tests {
         let first = slot.bound_addr().expect("listener bound");
 
         // A config edit to a free port: the listener follows without a restart.
-        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let target = format!("127.0.0.1:{free}");
         let moved = slot.reconcile(Some(&target), &backend);
         let second = slot.bound_addr().expect("listener rebound");
-        assert_eq!(moved, ListenerChange::Rebound { from: first, to: second });
+        assert_eq!(
+            moved,
+            ListenerChange::Rebound {
+                from: first,
+                to: second
+            }
+        );
         assert_eq!(second.port(), free);
         assert_eq!(raw_http(second, "GET", "/api/v1/status", &[], "").0, 200);
-        assert_eq!(slot.reconcile(Some(&target), &backend), ListenerChange::Unchanged);
+        assert_eq!(
+            slot.reconcile(Some(&target), &backend),
+            ListenerChange::Unchanged
+        );
 
         // A port someone else holds: the change is reported and the old address is reopened.
         let squatter = TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = format!("127.0.0.1:{}", squatter.local_addr().unwrap().port());
         match slot.reconcile(Some(&taken), &backend) {
-            ListenerChange::RebindFailed { kept: Some(addr), .. } => {
+            ListenerChange::RebindFailed {
+                kept: Some(addr), ..
+            } => {
                 assert_eq!(slot.bound_addr(), Some(addr));
                 assert_eq!(addr.port(), free);
             }
