@@ -2,7 +2,7 @@
 
 SpaceWin ships as a **first-class, AI-agent-native Windows 11 window reframer** with zero cloud dependencies. Whenever `spacewin-daemon.exe` is running, it exposes:
 
-- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18439/mcp` (built natively in Rust — zero Python/Node runtime required)
+- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18439/mcp` (built natively in Rust — zero Python/Node runtime required; `GET /mcp` answers `405` because the server sends no unsolicited messages, and `HEAD` requests get headers only)
 - **Native Zero-Python Stdio MCP:** `spacewin.exe --mcp` (Windows native proxy + Named Pipe + standalone fallback)
 - **Universal Python Stdio & HTTP MCP:** `python mcp/spacewin_mcp.py` (Python 3.9+ stdlib only, zero `pip` installs, `--http` standalone server, `--self-test`)
 - **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18439/openapi.json` & `/api/v1/*`

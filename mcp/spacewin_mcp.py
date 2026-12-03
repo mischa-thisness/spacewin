@@ -3064,7 +3064,7 @@ def build_openapi_schema(port: int) -> Dict[str, Any]:
     paths: Dict[str, Any] = {
         "/mcp": {
             "post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint", "responses": {"200": {"description": "JSON-RPC response"}, "202": {"description": "Notification accepted"}}},
-            "get": {"summary": "MCP endpoint metadata", "responses": {"200": {"description": "Metadata JSON"}}},
+            "get": {"summary": "Not offered: no server-initiated SSE stream", "responses": {"405": {"description": "Method not allowed (Allow: POST, DELETE)"}}},
             "delete": {"summary": "Close MCP session", "responses": {"204": {"description": "Closed"}}},
         },
         "/.well-known/agent.json": {"get": {"summary": "Agent discovery manifest", "responses": {"200": {"description": "Manifest JSON"}}}},
@@ -3559,16 +3559,16 @@ def make_http_server(
                 self._send_json(200, build_openapi_schema(actual_port))
                 return
             if route == "mcp":
+                # Streamable HTTP: GET opens a server-to-client SSE stream, or answers 405 when
+                # the server offers none. This server never sends unsolicited messages.
                 self._send_json(
-                    200,
+                    405,
                     {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION,
-                        "transport": "streamable-http",
-                        "protocolVersions": list(SUPPORTED_PROTOCOLS),
-                        "endpoint": f"http://127.0.0.1:{actual_port}/mcp",
+                        "ok": False,
+                        "error": "method_not_allowed",
+                        "detail": "This MCP endpoint offers no server-initiated SSE stream; send JSON-RPC with POST. Server metadata is at /.well-known/agent.json, live events at /api/v1/events.",
                     },
-                    extra={"Mcp-Session-Id": session_id},
+                    extra={"Allow": "POST, DELETE", "Mcp-Session-Id": session_id},
                 )
                 return
             if route in ("api/v1/status", "api/v1/windows", "api/v1/displays", "api/v1/config") and self._relay_to_daemon(None):
@@ -4934,6 +4934,8 @@ def run_self_test() -> int:
                 assert st == 200 and json.loads(body)["error"]["code"] == -32602, (st, body)
                 st, _, body = _http_call(port, "GET", "/api/v1/config", headers=local_auth)
                 assert st == 200 and local_tok not in body
+                st, hdrs, _ = _http_call(port, "GET", "/mcp", headers=local_auth)
+                assert st == 405 and hdrs.get("allow") == "POST, DELETE", (st, hdrs)
                 st, _, body = _http_call(port, "GET", "/.well-known/agent.json")
                 assert st == 200 and json.loads(body)["security"]["bearer_token_required"] is True and local_tok not in body
                 st, _, body = _http_call(port, "GET", "/openapi.json")

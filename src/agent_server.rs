@@ -1,7 +1,7 @@
 //! Embedded zero-dependency AI Agent server for SpaceWin v0.3.0.
 //!
 //! Exposes directly inside `spacewin-daemon.exe` (default `http://127.0.0.1:18439`):
-//! - `POST/GET/DELETE /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (protocol versions `2024-11-05`..`2025-11-25`)
+//! - `POST/DELETE /mcp` — Streamable HTTP MCP JSON-RPC 2.0 (`GET` is `405`: no server-initiated stream) (protocol versions `2024-11-05`..`2025-11-25`)
 //! - `GET /openapi.json` — OpenAPI 3.1.0 schema
 //! - `GET /.well-known/agent.json` — Machine-readable agent discovery manifest
 //! - `GET /api/v1/{status,windows,displays,config,events}` — Local REST API v1 + real-time SSE
@@ -155,6 +155,9 @@ enum AuditPeer {
 
 thread_local! {
     static AUDIT_PEER: Cell<AuditPeer> = const { Cell::new(AuditPeer::Unknown) };
+    /// Set while this connection thread answers a `HEAD` request: responses then carry the
+    /// headers (and the `Content-Length` a `GET` would get) but no body.
+    static HEAD_REQUEST: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `transport=... peer/pid/user` part of an audit line. For loopback HTTP clients the PID is
@@ -881,7 +884,7 @@ pub fn spawn_http_server<B: AgentBackend>(
                         let workers = Arc::clone(&active_workers);
                         let sse_cnt = Arc::clone(&active_sse);
                         let throttle = Arc::clone(&auth_throttle);
-                        let _ = thread::Builder::new()
+                        let spawned = thread::Builder::new()
                             .name("spacewin-mcp-conn".into())
                             .spawn(move || {
                                 let _guard = AtomicCounterGuard(workers);
@@ -897,6 +900,11 @@ pub fn spawn_http_server<B: AgentBackend>(
                                     &throttle,
                                 );
                             });
+                        if spawned.is_err() {
+                            // The closure never ran, so its counter guard was never made:
+                            // release the worker slot here or it stays taken for good.
+                            active_workers.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     Err(_) => {
                         // Transient accept failure (for example a reset before accept):
@@ -1303,6 +1311,7 @@ fn handle_tcp_connection(
         }
     };
 
+    HEAD_REQUEST.with(|h| h.set(req.method == "HEAD"));
     let guardrails = backend.current_guardrails();
 
     // 1a. DNS-Rebinding Defense: the Host header must name this listener. After a rebinding
@@ -1451,21 +1460,19 @@ fn handle_tcp_connection(
             "DELETE" => {
                 let _ = write_http_response(&mut stream, 204, "", b"", &extra);
             }
-            "GET" => {
-                let info = json!({
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                    "transport": "streamable-http",
-                    "protocolVersions": SUPPORTED_PROTOCOLS,
-                    "endpoint": format!("http://127.0.0.1:{local_port}/mcp"),
-                    "events_sse": format!("http://127.0.0.1:{local_port}/api/v1/events"),
-                    "openapi": format!("http://127.0.0.1:{local_port}/openapi.json"),
-                    "agent_manifest": format!("http://127.0.0.1:{local_port}/.well-known/agent.json"),
-                    "tools": 10,
-                    "resources": 4,
-                    "prompts": 3,
-                });
-                let _ = write_json_response(&mut stream, 200, &info, &extra);
+            "GET" | "HEAD" => {
+                // Streamable HTTP: GET opens a server-to-client SSE stream, or answers 405
+                // when the server offers none. This server never sends unsolicited messages.
+                let _ = write_json_response(
+                    &mut stream,
+                    405,
+                    &json!({
+                        "ok": false,
+                        "error": "method_not_allowed",
+                        "detail": "This MCP endpoint offers no server-initiated SSE stream; send JSON-RPC with POST. Server metadata is at /.well-known/agent.json, live events at /api/v1/events."
+                    }),
+                    &[("Allow", "POST, DELETE"), extra[0]],
+                );
             }
             "POST" => {
                 if req.body.is_empty() {
@@ -1517,7 +1524,12 @@ fn handle_tcp_connection(
                 }
             }
             _ => {
-                let _ = write_json_response(&mut stream, 405, &json!({ "ok": false, "error": "method_not_allowed" }), &extra);
+                let _ = write_json_response(
+                    &mut stream,
+                    405,
+                    &json!({ "ok": false, "error": "method_not_allowed" }),
+                    &[("Allow", "POST, DELETE"), extra[0]],
+                );
             }
         }
         return;
@@ -1665,6 +1677,10 @@ fn serve_sse_stream(
         "Connection: keep-alive\r\n\r\n"
     );
     if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    if HEAD_REQUEST.with(Cell::get) {
+        // HEAD gets the stream's headers only.
         return;
     }
 
@@ -1845,7 +1861,7 @@ fn write_http_response(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    if !body.is_empty() {
+    if !body.is_empty() && !HEAD_REQUEST.with(Cell::get) {
         stream.write_all(body)?;
     }
     stream.flush()
@@ -2450,7 +2466,7 @@ pub fn build_openapi_schema(port: u16) -> Value {
                     "503": { "description": "MCP disabled via agent_mcp_enabled=false" }
                 }
             },
-            "get": { "summary": "MCP endpoint metadata", "responses": { "200": { "description": "Endpoint metadata" } } },
+            "get": { "summary": "Not offered: no server-initiated SSE stream", "responses": { "405": { "description": "Method not allowed (Allow: POST, DELETE)" } } },
             "delete": { "summary": "Close MCP session", "responses": { "204": { "description": "Session closed" } } }
         }),
     );
@@ -3843,7 +3859,11 @@ mod tests {
         assert!(body.contains("columns"));
 
         // 6. GET /mcp, DELETE /mcp, OpenAPI 3.1, agent.json, REST API v1, SSE
-        assert_eq!(raw_http(addr, "GET", "/mcp", &[], "").0, 200);
+        // Streamable HTTP: no server-initiated SSE stream on /mcp, so GET is 405.
+        let (st, hdrs, _) = raw_http(addr, "GET", "/mcp", &[], "");
+        assert_eq!(st, 405);
+        assert_eq!(hdrs.get("allow").map(String::as_str), Some("POST, DELETE"));
+        assert!(hdrs.contains_key("mcp-session-id"));
         assert_eq!(raw_http(addr, "DELETE", "/mcp", &[], "").0, 204);
 
         let (st, _, openapi_body) = raw_http(addr, "GET", "/openapi.json", &[], "");
@@ -3872,6 +3892,25 @@ mod tests {
         assert_eq!(st, 200);
         assert!(hdrs["content-type"].starts_with("text/event-stream"));
         assert!(sse_body.contains("event: status"));
+
+        // HEAD: the GET headers, no body; HEAD on the SSE route ends after its headers.
+        let (st, hdrs, body) = raw_http(addr, "HEAD", "/openapi.json", &[], "");
+        assert_eq!(st, 200);
+        assert!(hdrs["content-length"].parse::<usize>().unwrap() > 0);
+        assert!(body.is_empty(), "HEAD returned a body: {body}");
+        let (st, _, body) = raw_http(addr, "HEAD", "/api/v1/status", &[], "");
+        assert_eq!(st, 200);
+        assert!(body.is_empty());
+        let started = Instant::now();
+        let (st, hdrs, body) = raw_http(addr, "HEAD", "/api/v1/events", &[], "");
+        assert_eq!(st, 200);
+        assert!(hdrs["content-type"].starts_with("text/event-stream"));
+        assert!(body.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (st, hdrs, body) = raw_http(addr, "HEAD", "/mcp", &[], "");
+        assert_eq!(st, 405);
+        assert_eq!(hdrs.get("allow").map(String::as_str), Some("POST, DELETE"));
+        assert!(body.is_empty());
 
         stop_http_server(&shutdown, addr);
     }
@@ -3993,7 +4032,8 @@ mod tests {
         // The local token opens every route.
         for (method, path, body) in routes {
             let (status, _, _) = raw_http(addr, method, path, &[], body);
-            assert!(matches!(status, 200 | 204), "{method} {path} -> {status}");
+            let expected: &[u16] = if (method, path) == ("GET", "/mcp") { &[405] } else { &[200, 204] };
+            assert!(expected.contains(&status), "{method} {path} -> {status}");
         }
         assert!(backend.state_version() > before);
 
