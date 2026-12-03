@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, KillTimer, MSG, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
+    RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
@@ -449,7 +449,16 @@ unsafe extern "system" fn daemon_wnd_proc(
                 sync_timer_and_tray(state);
                 true
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            // WM_SETTINGCHANGE is broadcast for accent colour, wallpaper, environment, locale,
+            // policy refresh and more; only a work-area change (taskbar moved, resized or
+            // auto-hide toggled) affects tiling. Everything else goes to DefWindowProc.
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                state.engine.on_display_topology_change(&mut state.preview);
+                refresh_visible_flyout(state);
+                sync_timer_and_tray(state);
+                true
+            }
+            WM_SETTINGCHANGE if wparam as u32 == SPI_SETWORKAREA => {
                 state.engine.on_display_topology_change(&mut state.preview);
                 refresh_visible_flyout(state);
                 sync_timer_and_tray(state);

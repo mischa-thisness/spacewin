@@ -81,6 +81,24 @@ fn external_move_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t) >= EXTERNAL_MOVE_COOLDOWN)
 }
 
+/// True when the monitor set or any monitor's bounds, work area or DPI differs.
+/// Ephemeral handles (`hmonitor`, `gdi_name`) are ignored.
+fn display_geometry_changed(prev: &[DisplayInfo], next: &[DisplayInfo]) -> bool {
+    prev.len() != next.len()
+        || prev.iter().zip(next).any(|(a, b)| {
+            a.id != b.id || a.bounds != b.bounds || a.work_area != b.work_area || a.dpi != b.dpi
+        })
+}
+
+/// Monitors whose learned window minimums no longer hold: those that went away or whose DPI
+/// changed (minimums are physical pixels at the monitor's scale).
+fn monitors_with_stale_minimums(prev: &[DisplayInfo], next: &[DisplayInfo]) -> HashSet<String> {
+    prev.iter()
+        .filter(|old| !next.iter().any(|new| new.id == old.id && new.dpi == old.dpi))
+        .map(|old| old.id.clone())
+        .collect()
+}
+
 /// Drop the slot mapping of every window `keep` rejects, keeping both maps in step.
 ///
 /// `hwnd_to_slot` must hold only windows that are tiled right now: a floated, minimised,
@@ -838,13 +856,26 @@ impl Engine {
             .cloned()
             .collect();
 
+        // Learned minimums are physical pixels at a monitor's DPI: forget them only for windows
+        // on monitors whose DPI changed or that went away, so unrelated refreshes do not force
+        // a relearning retile (windows briefly placed at sizes they refuse, then refit).
+        let geometry_changed = display_geometry_changed(&self.displays, &next);
+        let stale_monitors = monitors_with_stale_minimums(&self.displays, &next);
+        if !stale_monitors.is_empty() {
+            let hwnd_to_monitor = &self.hwnd_to_monitor;
+            self.minimum_sizes.retain(|hwnd, _| {
+                hwnd_to_monitor
+                    .get(hwnd)
+                    .is_some_and(|mon| !stale_monitors.contains(mon))
+            });
+        }
         self.displays = next;
-        // Clear learned minimums on display/DPI topology changes so stale scaling caps never stick.
-        self.minimum_sizes.clear();
-        sw_log!(
-            "refreshed display topology: {} display(s)",
-            self.displays.len()
-        );
+        if geometry_changed {
+            sw_log!(
+                "refreshed display topology: {} display(s)",
+                self.displays.len()
+            );
+        }
 
         for ret_disp in &returning {
             if self
@@ -885,6 +916,8 @@ impl Engine {
                     self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE);
                     let _ = apply_placements(&[(h, target_rect)], ret_disp.dpi, true, false);
                     self.hwnd_to_monitor.insert(h, ret_disp.id.clone());
+                    // Its minimum was learned on another monitor, possibly at another DPI.
+                    self.minimum_sizes.remove(&h);
                 }
                 self.schedule_async_settle();
             }
@@ -4997,6 +5030,55 @@ mod tests {
         let soon = t0 + Duration::from_millis(500);
         assert!(!external_move_due(Some(t0), soon));
         assert!(external_move_due(Some(t0), t0 + EXTERNAL_MOVE_COOLDOWN));
+    }
+
+    fn test_display(id: &str, x: i32, dpi: u32) -> DisplayInfo {
+        DisplayInfo {
+            id: id.into(),
+            friendly_name: id.into(),
+            gdi_name: format!("\\\\.\\{id}"),
+            hmonitor: 1,
+            bounds: Rect::new(x, 0, 1920, 1080),
+            work_area: Rect::new(x, 0, 1920, 1040),
+            dpi,
+            is_primary: x == 0,
+            is_builtin: false,
+            is_virtual: false,
+        }
+    }
+
+    #[test]
+    fn unchanged_displays_keep_learned_minimums() {
+        let prev = vec![test_display("A", 0, 96), test_display("B", 1920, 144)];
+        let mut next = prev.clone();
+        // A WM_SETTINGCHANGE-driven refresh may hand back new HMONITORs and GDI names.
+        next[0].hmonitor = 7;
+        next[1].gdi_name = "\\\\.\\DISPLAY9".into();
+        assert!(!display_geometry_changed(&prev, &next));
+        assert!(monitors_with_stale_minimums(&prev, &next).is_empty());
+    }
+
+    #[test]
+    fn work_area_change_keeps_minimums_but_counts_as_change() {
+        let prev = vec![test_display("A", 0, 96)];
+        let mut next = prev.clone();
+        next[0].work_area = Rect::new(0, 0, 1920, 1080);
+        assert!(display_geometry_changed(&prev, &next));
+        assert!(monitors_with_stale_minimums(&prev, &next).is_empty());
+    }
+
+    #[test]
+    fn dpi_change_or_removal_invalidates_only_that_monitor() {
+        let prev = vec![
+            test_display("A", 0, 96),
+            test_display("B", 1920, 96),
+            test_display("C", 3840, 96),
+        ];
+        let next = vec![test_display("A", 0, 96), test_display("B", 1920, 144)];
+        assert!(display_geometry_changed(&prev, &next));
+        let stale = monitors_with_stale_minimums(&prev, &next);
+        assert_eq!(stale.len(), 2);
+        assert!(stale.contains("B") && stale.contains("C"));
     }
 
     #[test]
