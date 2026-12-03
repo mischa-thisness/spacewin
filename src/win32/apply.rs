@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
+    AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
     EndDeferWindowPos, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsZoomed,
     SM_SWAPBUTTON, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -373,7 +373,14 @@ pub fn focus_window(hwnd_id: u32) -> bool {
         }
     }
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        // Pass foreground rights to the target's process only (so its own follow-up activation
+        // is honoured). ASFW_ANY would lift focus-stealing protection for every process until
+        // the next input, letting a background program grab the keyboard while the user types.
+        let mut target_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut target_pid);
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
         if SetForegroundWindow(hwnd) != 0 {
             return true;
         }
