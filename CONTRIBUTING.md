@@ -45,6 +45,8 @@ Release files are built only by `.github/workflows/release.yml`, never on a deve
 
 Running the workflow by hand (**Actions -> Release -> Run workflow**) builds and uploads the same files as a workflow artifact for inspection, without an attestation or a release.
 
+**Authenticode signing (optional).** Tag builds sign `spacewin.exe` and `spacewin-daemon.exe` with `signtool` (SHA-256 digest, RFC 3161 timestamp) before hashing and attesting them, but only when the repository secret `WINDOWS_SIGNING_CERT_PFX_BASE64` (a base64-encoded code-signing `.pfx`) is set; `WINDOWS_SIGNING_CERT_PASSWORD` holds its password, and the repository variable `SIGNING_TIMESTAMP_URL` overrides the default timestamp server (`http://timestamp.digicert.com`). Without the secret the step is skipped and the draft release notes say the build is unsigned. This covers a certificate exported as a `.pfx`; HSM-bound certificates and signing services (Azure Trusted Signing, SignPath Foundation for OSS) need their own action in place of this step, still before the hashing step. A self-signed certificate does not satisfy SmartScreen. Keep `README.md`'s *Verifying a release* section in step with what the releases actually provide.
+
 ## Architecture Principles
 
 1. **Zero Custom Virtual Workspaces & Public Win32 APIs Only:** Keep SpaceWin free of undocumented COM cloaking, `SW_HIDE` ghost windows, and `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks.

@@ -33,6 +33,12 @@ jobs:
       contents: read
       id-token: write # OIDC token for the provenance attestation
       attestations: write
+    outputs:
+      signed: ${{ steps.sign.outcome == 'success' }}
+    env:
+      # Authenticode signing runs only on tags and only when the maintainer has stored a
+      # code-signing certificate in the repository secrets (see CONTRIBUTING.md).
+      SIGNING_ENABLED: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,6 +81,34 @@ jobs:
       # embedded, because the build runs with the release profile and CI=true.
       - name: Build release binaries
         run: cargo build --release --locked
+
+      # Signs before hashing and attesting, so SHA256SUMS and the provenance cover the signed
+      # files. The PFX is written to the runner's temp folder and deleted right after.
+      - name: Authenticode-sign the executables
+        id: sign
+        if: env.SIGNING_ENABLED == 'true' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.SIGNING_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+          $files = @('target/release/spacewin.exe', 'target/release/spacewin-daemon.exe')
+          $pfx = Join-Path $env:RUNNER_TEMP 'spacewin-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+            $signArgs = @('sign', '/fd', 'SHA256', '/f', $pfx, '/tr', $env:TIMESTAMP_URL, '/td', 'SHA256', '/d', 'SpaceWin')
+            if ($env:CERT_PASSWORD) { $signArgs += @('/p', $env:CERT_PASSWORD) }
+            & $signtool.FullName @signArgs @files
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+          & $signtool.FullName verify /pa /all @files
+          if ($LASTEXITCODE -ne 0) { throw "signtool verify failed ($LASTEXITCODE)" }
 
       - name: Stage zip and SHA256SUMS
         shell: pwsh
@@ -125,15 +159,32 @@ jobs:
           name: release-files
           path: dist
 
-      # Creates a draft (never a published release). A rerun replaces the assets of a draft
+      # Creates a draft (never a published release). The notes say how to verify the files and
+      # whether they are Authenticode-signed. A rerun replaces the assets of a draft
       # but refuses to touch a release that has already been published.
       - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          SIGNED: ${{ needs.build.outputs.signed }}
         run: |
           set -euo pipefail
+          if [ "$SIGNED" = "true" ]; then
+            signing="The executables are Authenticode-signed (Properties -> Digital Signatures)."
+          else
+            signing="The executables are **not** Authenticode-signed, so SmartScreen may warn on first run. Only run them after the checksum and attestation below verify."
+          fi
+          {
+            echo "$signing"
+            echo
+            echo "Verify the download before running it:"
+            echo
+            echo '```powershell'
+            echo "Get-FileHash -Algorithm SHA256 .\spacewin-$TAG-x86_64-pc-windows-msvc.zip   # must match SHA256SUMS"
+            echo "gh attestation verify .\spacewin-$TAG-x86_64-pc-windows-msvc.zip --repo $GH_REPO"
+            echo '```'
+          } > notes.md
           if is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$is_draft" != "true" ]; then
               echo "::error::release $TAG is already published; not replacing its assets"
@@ -141,5 +192,5 @@ jobs:
             fi
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --draft --verify-tag --generate-notes --title "SpaceWin $TAG"
+            gh release create "$TAG" dist/* --draft --verify-tag --generate-notes --notes-file notes.md --title "SpaceWin $TAG"
           fi

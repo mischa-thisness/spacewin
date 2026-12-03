@@ -199,7 +199,7 @@ spacewin/
 
 ### Download Prebuilt Binary (Fastest)
 
-1. Download the latest `spacewin-v*-x86_64-pc-windows-msvc.zip` (~1 MB) from [**GitHub Releases**](https://github.com/mischa-thisness/spacewin/releases/latest) (SHA-256 checksums included).
+1. Download the latest `spacewin-v*-x86_64-pc-windows-msvc.zip` (~1 MB) and `SHA256SUMS` from [**GitHub Releases**](https://github.com/mischa-thisness/spacewin/releases/latest), and verify the zip before extracting it (see *Verifying a release* below).
 2. Extract `spacewin.exe` and `spacewin-daemon.exe` into the same folder (and optionally add that folder to your user `PATH`).
 3. Check for FancyZones / Snap Assist conflicts and launch:
 
@@ -208,7 +208,16 @@ spacewin/
 .\spacewin.exe --paused          # Start paused first (press Alt+Shift+P or click the tray icon to enable)
 ```
 
-> **Note:** Prebuilt release binaries are currently unsigned, so Windows SmartScreen may prompt once on first run (`More info -> Run anyway`). Building locally from source below avoids SmartScreen entirely.
+#### Verifying a release
+
+Releases after v0.3.0 are built only by the [Release workflow](.github/workflows/release.yml) on GitHub Actions, from a version tag on `main`, never on a developer machine. Each release carries `SHA256SUMS` and a signed build-provenance attestation that ties the zip and both executables to the exact commit and workflow run (v0.3.0 and earlier predate the workflow and have no attestation):
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip   # must equal the zip's line in SHA256SUMS
+gh attestation verify .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip --repo mischa-thisness/spacewin
+```
+
+> **Code signing:** the release notes say whether the executables are Authenticode-signed (when they are, *Properties -> Digital Signatures* shows the signer). An unsigned build makes Windows SmartScreen warn on first run. Do not click past that warning for a file you did not download from the Releases page above, or whose checksum or attestation does not verify; build from source instead. This matters most before registering SpaceWin as an elevated logon task.
 
 ### Build from Source
 
