@@ -103,7 +103,7 @@ The token is your own `agent_remote_token` / `SPACEWIN_MCP_TOKEN` when set; othe
   ```json
   { "mcpServers": { "spacewin": { "command": "python", "args": ["C:\\path\\to\\spacewin\\mcp\\spacewin_mcp.py"] } } }
   ```
-- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`. The HTTP variants embed your Bearer token, so treat their output as a secret. Use `spacewin.exe` for this, not `spacewin-daemon.exe`: the daemon is a GUI program, so a shell does not wait for it and its output can land after the next prompt.
+- **CLI Config Generators:** Run `spacewin.exe --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]` or `python mcp/spacewin_mcp.py --print-config <client>`. The HTTP variants embed your Bearer token, so treat their output as a secret; the Python stdio variant names the full path of the interpreter that ran it. Use `spacewin.exe` for this, not `spacewin-daemon.exe`: the daemon is a GUI program, so a shell does not wait for it and its output can land after the next prompt.
 
 ### MCP Tools, Resources & Prompts
 
@@ -185,7 +185,7 @@ spacewin/
 │   ├── deploy.ps1                 # Test, release build, publish staging & optional startup
 │   ├── install-task.ps1           # Optional logon task (\SpaceWin-Tray); -Elevated for admin windows
 │   └── uninstall-task.ps1         # Remove the logon task and the HKCU Run entry
-├── docs/                          # UI screenshots (tray-flyout.png, action-hud.png)
+├── docs/                          # UI screenshots (tray-flyout.png, action-hud.png); assets/ holds README art & icon
 ├── llms.txt                       # Machine-readable AI discovery index
 ├── AGENTS.md                      # Coding-agent & contributor orientation
 ├── SECURITY.md                    # Security architecture & disclosure policy

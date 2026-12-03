@@ -3847,8 +3847,9 @@ def print_client_config(client: str) -> None:
     url = f"http://127.0.0.1:{port}/mcp"
     c = client.lower()
     if c in ("claude", "stdio"):
-        # The stdio server reads the token itself; nothing to embed.
-        out: Dict[str, Any] = {"mcpServers": {"spacewin": {"command": "python3", "args": [script_path]}}}
+        # The stdio server reads the token itself; nothing to embed. Name this interpreter:
+        # on stock Windows "python3" is often the Microsoft Store alias, not a real Python.
+        out: Dict[str, Any] = {"mcpServers": {"spacewin": {"command": sys.executable or "python", "args": [script_path]}}}
     else:
         # HTTP clients must authenticate on loopback too.
         token = auth_token(create=True)
@@ -5144,6 +5145,8 @@ def run_self_test() -> int:
                 with contextlib.redirect_stdout(out_buf):
                     print_client_config("claude")
                 assert rotated not in out_buf.getvalue() and "headers" not in out_buf.getvalue()
+                stdio_entry = json.loads(out_buf.getvalue())["mcpServers"]["spacewin"]
+                assert stdio_entry["command"] == (sys.executable or "python"), stdio_entry
 
                 seed_back = load_config(tmp_cfg)
                 seed_back["settings"]["agent_remote_token"] = "isolated-selftest-secret"
