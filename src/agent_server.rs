@@ -184,7 +184,8 @@ fn audit_summary(name: &str, args: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(|a| a.trim().to_ascii_lowercase());
     let read_only = match name {
-        "spacewin_status" | "spacewin_list_windows" => true,
+        "spacewin_status" | "spacewin_list_windows" | "spacewin_layout_tree" => true,
+        "spacewin_window_action" => action.as_deref() == Some("close_excluded_check"),
         "spacewin_rules" => matches!(action.as_deref(), None | Some("list")),
         "spacewin_config" => matches!(action.as_deref(), None | Some("get")),
         "spacewin_pause_resume" => action.as_deref() == Some("status"),
@@ -3793,6 +3794,18 @@ mod tests {
     fn mutating_tool_calls_get_an_audit_summary_without_values() {
         assert_eq!(audit_summary("spacewin_status", &json!({})), None);
         assert_eq!(audit_summary("spacewin_list_windows", &json!({})), None);
+        assert_eq!(audit_summary("spacewin_layout_tree", &json!({})), None);
+        assert_eq!(
+            audit_summary(
+                "spacewin_window_action",
+                &json!({ "action": "close_excluded_check" })
+            ),
+            None
+        );
+        assert_eq!(
+            audit_summary("spacewin_window_action", &json!({ "action": "float" })).as_deref(),
+            Some("tool=spacewin_window_action action=float")
+        );
         assert_eq!(audit_summary("spacewin_rules", &json!({})), None);
         assert_eq!(
             audit_summary("spacewin_rules", &json!({ "action": "LIST" })),

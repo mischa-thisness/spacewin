@@ -1539,7 +1539,9 @@ def _audit_word(s: Any) -> str:
 def audit_summary(name: str, args: Dict[str, Any]) -> Optional[str]:
     action = args.get("action")
     action = action.strip().lower() if isinstance(action, str) else None
-    if name in ("spacewin_status", "spacewin_list_windows"):
+    if name in ("spacewin_status", "spacewin_list_windows", "spacewin_layout_tree"):
+        return None
+    if name == "spacewin_window_action" and action == "close_excluded_check":
         return None
     if name == "spacewin_rules" and action in (None, "list"):
         return None
@@ -2922,6 +2924,9 @@ def run_self_test() -> int:
             assert not any("action=get" in l or "spacewin_status" in l for l in audit_lines)
             assert audit_summary("spacewin_rules", {"action": "add_ignore", "exe": "demo-app.exe"}) == "tool=spacewin_rules action=add_ignore"
             assert audit_summary("evil\nname", {"action": "x y"}) == "tool=? action=?"
+            assert audit_summary("spacewin_layout_tree", {}) is None
+            assert audit_summary("spacewin_window_action", {"action": "close_excluded_check"}) is None
+            assert audit_summary("spacewin_window_action", {"action": "float"}) == "tool=spacewin_window_action action=float"
             assert not any(k in json.dumps(cfg_props) for k in ("agent_bind_host", "agent_mcp_port"))
 
             # Remote mode: strong token, Tailscale address unless plaintext is opted into, 401 backoff.
