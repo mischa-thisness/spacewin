@@ -3590,7 +3590,9 @@ def make_http_server(
             self._send_bytes(st, "application/json; charset=utf-8", text.encode("utf-8"))
             return True
 
-        def _status_snapshot(self) -> Any:
+        def _status_snapshot(self, full: bool = True) -> Any:
+            """The status from the daemon, else the Named Pipe; with `full`, else the offline
+            status (which runs `spacewin.exe inspect`). None when not `full` and neither answered."""
             relayed = None if self.headers.get(PROXY_HOP_HEADER) is not None else proxy_rest_to_daemon(
                 "GET", "/api/v1/status", disable_proxy=disable_proxy, own_address=self.server.server_address
             )
@@ -3599,6 +3601,11 @@ def make_http_server(
                     return json.loads(relayed[1])
                 except ValueError:
                     pass
+            if not full:
+                pipe = send_named_pipe("status", disable_proxy=disable_proxy)
+                if pipe and pipe.get("ok") and isinstance(pipe.get("data"), dict):
+                    return pipe["data"]
+                return None
             return execute_standalone_tool("spacewin_status", {}, disable_proxy=disable_proxy)[1]
 
         def _serve_events(self, once: bool) -> None:
@@ -3624,15 +3631,25 @@ def make_http_server(
                 if once:
                     return
                 last = json.dumps(snap, sort_keys=True)
-                last_sent = time.monotonic()
+                last_sent = last_offline = time.monotonic()
                 stopping = self.server.stopping
                 while not stopping.wait(SSE_POLL_INTERVAL_S):
                     if not bool((load_config().get("settings") or {}).get("agent_mcp_enabled", True)):
                         self.wfile.write(b'event: disabled\ndata: {"ok":false,"error":"agent_mcp_disabled"}\n\n')
                         self.wfile.flush()
                         return
-                    snap = self._status_snapshot()
-                    cur = json.dumps(snap, sort_keys=True)
+                    snap = self._status_snapshot(full=False)
+                    if snap is None:
+                        # No daemon and no pipe: the offline status starts spacewin.exe, so it is
+                        # refreshed only every SSE_PING_INTERVAL_S, not on every poll.
+                        if time.monotonic() - last_offline < SSE_PING_INTERVAL_S:
+                            cur = last
+                        else:
+                            last_offline = time.monotonic()
+                            snap = self._status_snapshot()
+                            cur = json.dumps(snap, sort_keys=True)
+                    else:
+                        cur = json.dumps(snap, sort_keys=True)
                     if cur != last:
                         last = cur
                         self.wfile.write(f"event: status\ndata: {json.dumps(snap)}\n\n".encode("utf-8"))
