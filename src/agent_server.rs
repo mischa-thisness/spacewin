@@ -15,6 +15,7 @@
 //! Also provides native zero-Python stdio MCP (`spacewin --mcp`) and client config generation
 //! (`spacewin --mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -128,6 +129,102 @@ pub fn is_tailnet_addr(ip: IpAddr) -> bool {
             seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
         }
     }
+}
+
+/// Transport and peer of the agent request handled on the current thread, for audit lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditPeer {
+    Unknown,
+    /// `spacewin --mcp` (this process) serving a client over stdin/stdout.
+    Stdio,
+    /// An embedded HTTP connection: the client's address and the listener address it reached.
+    Http {
+        peer: SocketAddr,
+        local: Option<SocketAddr>,
+    },
+}
+
+thread_local! {
+    static AUDIT_PEER: Cell<AuditPeer> = const { Cell::new(AuditPeer::Unknown) };
+}
+
+/// `transport=... peer/pid/user` part of an audit line. For loopback HTTP clients the PID is
+/// looked up in the TCP connection table and its account compared with ours; remote clients
+/// are identified by address only (they authenticated with the Bearer token).
+fn audit_transport(peer: AuditPeer) -> String {
+    match peer {
+        AuditPeer::Http { peer, local } if peer.ip().is_loopback() => {
+            let pid = local.and_then(|l| identity::tcp_client_pid(peer, l));
+            format!(
+                "transport=http peer={peer} {}",
+                identity::describe_peer_process(pid)
+            )
+        }
+        AuditPeer::Http { peer, .. } => format!("transport=http peer={peer} remote=true"),
+        AuditPeer::Stdio => format!("transport=stdio pid={} user=self", std::process::id()),
+        AuditPeer::Unknown => "transport=unknown".to_owned(),
+    }
+}
+
+/// Agent-supplied identifier made safe for one log line: ASCII letters, digits, `_`, `-` and
+/// `.` only, at most 48 characters; anything else becomes `?`.
+fn audit_word(s: &str) -> String {
+    let ok = !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if ok { s.to_owned() } else { "?".to_owned() }
+}
+
+/// `tool=... action=... keys=...` for a tool call that can change windows, rules or config,
+/// or `None` for read-only calls. Only names are logged: never values, titles or tokens.
+fn audit_summary(name: &str, args: &Value) -> Option<String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|a| a.trim().to_ascii_lowercase());
+    let read_only = match name {
+        "spacewin_status" | "spacewin_list_windows" => true,
+        "spacewin_rules" => matches!(action.as_deref(), None | Some("list")),
+        "spacewin_config" => matches!(action.as_deref(), None | Some("get")),
+        "spacewin_pause_resume" => action.as_deref() == Some("status"),
+        _ => false,
+    };
+    if read_only {
+        return None;
+    }
+    let mut line = format!("tool={}", audit_word(name));
+    if let Some(action) = &action {
+        line.push_str(&format!(" action={}", audit_word(action)));
+    }
+    if name == "spacewin_config" {
+        let src = args.get("settings").unwrap_or(args);
+        if let Some(obj) = src.as_object() {
+            let keys: Vec<String> = obj
+                .keys()
+                .filter(|k| !matches!(k.as_str(), "action" | "settings"))
+                .take(32)
+                .map(|k| audit_word(k))
+                .collect();
+            line.push_str(&format!(" keys={}", keys.join(",")));
+        }
+    }
+    Some(line)
+}
+
+/// Run a tool and, if it can change state, log one audit line with the transport, the peer
+/// and the outcome (SEC-19).
+fn dispatch_audited(backend: &dyn AgentBackend, name: &str, args: Value) -> (bool, Value) {
+    let summary = audit_summary(name, &args);
+    let (ok, payload) = backend.dispatch_tool(name, args);
+    // Unit tests drive mock backends; keep their calls out of the user's real log.
+    if let Some(summary) = summary
+        && !cfg!(test)
+    {
+        let peer = AUDIT_PEER.with(Cell::get);
+        sw_log!("audit: {} {summary} ok={ok}", audit_transport(peer));
+    }
+    (ok, payload)
 }
 
 /// Told to every MCP client in `initialize`: window text comes from other programs.
@@ -1082,6 +1179,13 @@ fn handle_tcp_connection(
     active_sse: &Arc<AtomicUsize>,
     auth_throttle: &AuthThrottle,
 ) {
+    // Each connection runs on its own thread, so this tags every tool call it makes.
+    AUDIT_PEER.with(|p| {
+        p.set(AuditPeer::Http {
+            peer: peer_addr,
+            local: stream.local_addr().ok(),
+        });
+    });
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -1406,7 +1510,7 @@ fn handle_tcp_connection(
                 }
             }
         };
-        let (ok, payload) = backend.dispatch_tool(tool_name, args);
+        let (ok, payload) = dispatch_audited(backend, tool_name, args);
         let status = if ok {
             200
         } else if payload
@@ -1706,7 +1810,7 @@ pub fn handle_mcp_rpc(req: &Value, backend: &dyn AgentBackend) -> Option<Value> 
             if name.is_empty() {
                 return Some(jsonrpc_error(rid, -32602, "Missing tool name"));
             }
-            let (ok, payload) = backend.dispatch_tool(name, args);
+            let (ok, payload) = dispatch_audited(backend, name, args);
             let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
             Some(jsonrpc_result(
                 rid,
@@ -2404,6 +2508,7 @@ fn build_mcp_client_config(
 /// the per-user Named Pipe (`ipc::pipe_name`) and falls back to standalone Win32 inspection + config.toml.
 pub fn run_stdio_mcp() -> Result<(), String> {
     let backend = StandaloneAgentBackend;
+    AUDIT_PEER.with(|p| p.set(AuditPeer::Stdio));
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
@@ -3682,6 +3787,87 @@ mod tests {
         }
         let later = t0 + AUTH_FAILURE_MEMORY;
         assert_eq!(throttle.record_failure(other, later), Duration::ZERO);
+    }
+
+    #[test]
+    fn mutating_tool_calls_get_an_audit_summary_without_values() {
+        assert_eq!(audit_summary("spacewin_status", &json!({})), None);
+        assert_eq!(audit_summary("spacewin_list_windows", &json!({})), None);
+        assert_eq!(audit_summary("spacewin_rules", &json!({})), None);
+        assert_eq!(
+            audit_summary("spacewin_rules", &json!({ "action": "LIST" })),
+            None
+        );
+        assert_eq!(
+            audit_summary("spacewin_config", &json!({ "action": "get" })),
+            None
+        );
+        assert_eq!(
+            audit_summary("spacewin_pause_resume", &json!({ "action": "status" })),
+            None
+        );
+        assert_eq!(
+            audit_summary("spacewin_pause_resume", &json!({ "action": "pause" })).as_deref(),
+            Some("tool=spacewin_pause_resume action=pause")
+        );
+        assert_eq!(
+            audit_summary(
+                "spacewin_rules",
+                &json!({ "action": "add_ignore", "exe": "demo-app.exe" })
+            )
+            .as_deref(),
+            Some("tool=spacewin_rules action=add_ignore")
+        );
+        // Config writes name the keys, never the values.
+        let set = audit_summary(
+            "spacewin_config",
+            &json!({ "action": "set", "settings": { "show_hud": false, "preview_color": "secret-ish" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            set,
+            "tool=spacewin_config action=set keys=preview_color,show_hud"
+        );
+        assert!(!set.contains("secret-ish"));
+        // Agent-chosen names cannot inject text or new lines into the log.
+        assert_eq!(
+            audit_summary("evil\nname", &json!({ "action": "x y" })).as_deref(),
+            Some("tool=? action=?")
+        );
+        assert_eq!(audit_word(&"a".repeat(49)), "?");
+    }
+
+    #[test]
+    fn audit_transport_names_the_peer() {
+        assert_eq!(audit_transport(AuditPeer::Unknown), "transport=unknown");
+        assert_eq!(
+            audit_transport(AuditPeer::Stdio),
+            format!("transport=stdio pid={} user=self", std::process::id())
+        );
+        let remote = AuditPeer::Http {
+            peer: "192.0.2.7:50000".parse().unwrap(),
+            local: None,
+        };
+        assert_eq!(
+            audit_transport(remote),
+            "transport=http peer=192.0.2.7:50000 remote=true"
+        );
+        // A loopback client of our own listener resolves to this process.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(server).unwrap();
+        let (_accepted, peer) = listener.accept().unwrap();
+        let line = audit_transport(AuditPeer::Http {
+            peer,
+            local: Some(server),
+        });
+        assert_eq!(
+            line,
+            format!(
+                "transport=http peer={peer} pid={} user=self",
+                std::process::id()
+            )
+        );
     }
 
     #[test]

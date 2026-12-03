@@ -40,8 +40,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThread, OpenThreadToken};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -121,7 +122,39 @@ impl Drop for SingleInstanceGuard {
 
 pub struct IpcRequest {
     pub command: String,
+    /// Process id of the pipe client, for audit log lines (`None` if Windows cannot say).
+    pub client_pid: Option<u32>,
     pub reply: Sender<String>,
+}
+
+/// Audit line for a pipe command that can change state (SEC-19), or `None` for read-only verbs.
+/// The client already passed the same-user, same-session check, so its PID is all that is
+/// logged about it; arguments are left out.
+#[must_use]
+pub fn audit_line(command: &str, client_pid: Option<u32>) -> Option<String> {
+    let verb = command.split_whitespace().next()?.to_ascii_lowercase();
+    if matches!(
+        verb.as_str(),
+        "status" | "windows" | "displays" | "tree" | "hud-test"
+    ) {
+        return None;
+    }
+    let safe = verb.len() <= 32
+        && verb
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let pid = client_pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+    Some(format!(
+        "audit: transport=pipe pid={pid} user=self verb={}",
+        if safe { verb.as_str() } else { "?" }
+    ))
+}
+
+/// Process id of the client currently connected to `pipe`.
+fn client_process_id(pipe: HANDLE) -> Option<u32> {
+    let mut pid = 0u32;
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) };
+    (ok != 0 && pid != 0).then_some(pid)
 }
 
 /// The one server instance of a pipe. Reused for every client: disconnecting keeps the
@@ -285,7 +318,7 @@ fn run_pipe_server(
     name: &str,
     user_sid: &str,
     session_id: u32,
-    mut handle: impl FnMut(String) -> Option<String>,
+    mut handle: impl FnMut(String, Option<u32>) -> Option<String>,
 ) {
     let pipe = create_instance_with_backoff(name, user_sid);
     loop {
@@ -300,7 +333,7 @@ fn run_pipe_server(
             "{\"ok\":false,\"error\":\"empty command\"}".to_owned()
         } else {
             match authorize_client(pipe.0, user_sid, session_id) {
-                Ok(()) => match handle(cmd) {
+                Ok(()) => match handle(cmd, client_process_id(pipe.0)) {
                     Some(resp) => resp,
                     None => break,
                 },
@@ -344,10 +377,11 @@ pub fn spawn_ipc_server(notify_hwnd: HWND) -> Receiver<IpcRequest> {
                 return;
             };
             let name = pipe_name_for(&user_sid, session_id);
-            run_pipe_server(&name, &user_sid, session_id, |command| {
+            run_pipe_server(&name, &user_sid, session_id, |command, client_pid| {
                 let (reply_tx, reply_rx) = mpsc::channel::<String>();
                 tx.send(IpcRequest {
                     command,
+                    client_pid,
                     reply: reply_tx,
                 })
                 .ok()?;
@@ -457,6 +491,25 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[test]
+    fn mutating_pipe_verbs_are_audited_without_arguments() {
+        assert_eq!(audit_line("status", Some(7)), None);
+        assert_eq!(audit_line("  Windows ", Some(7)), None);
+        assert_eq!(audit_line("", Some(7)), None);
+        assert_eq!(
+            audit_line("float-remember some-app.exe", Some(42)).as_deref(),
+            Some("audit: transport=pipe pid=42 user=self verb=float-remember")
+        );
+        assert_eq!(
+            audit_line("quit", None).as_deref(),
+            Some("audit: transport=pipe pid=unknown user=self verb=quit")
+        );
+        assert_eq!(
+            audit_line("we\u{1b}ird", Some(1)).as_deref(),
+            Some("audit: transport=pipe pid=1 user=self verb=?")
+        );
+    }
+
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION,
@@ -484,8 +537,13 @@ mod tests {
         let (name, sid) = (name.to_owned(), sid.to_owned());
         thread::spawn(move || {
             let mut seen = Vec::new();
-            run_pipe_server(&name, &sid, session, |cmd| {
-                seen.push(cmd.clone());
+            run_pipe_server(&name, &sid, session, |cmd, client_pid| {
+                // The clients in these tests are this process.
+                if client_pid == Some(std::process::id()) {
+                    seen.push(cmd.clone());
+                } else {
+                    seen.push(format!("unexpected client pid {client_pid:?}"));
+                }
                 (cmd != "stop").then(|| format!("{{\"ok\":true,\"echo\":\"{cmd}\"}}"))
             });
             seen

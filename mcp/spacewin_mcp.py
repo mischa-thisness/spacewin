@@ -1511,7 +1511,77 @@ def _rule_summary(rule: Dict[str, Any]) -> str:
     return target
 
 
+# ---------------------------------------------------------------------------
+# Audit Trail (mirrors agent_server::dispatch_audited and ipc::audit_line)
+# ---------------------------------------------------------------------------
+#
+# Every tool call that can change windows, rules or config appends one line to the shared
+# SpaceWin log: transport, peer, tool, action and (for spacewin_config) the setting names.
+# Values, window titles and tokens are never logged.
+
+_AUDIT_PEER = threading.local()
+
+
+def audit_log_path() -> Path:
+    # SPACEWIN_LOG_FILE is honoured by this bridge only (the self-test points it at a temp file).
+    explicit = os.environ.get("SPACEWIN_LOG_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".local" / "state" / "spacewin" / "spacewin.log"
+
+
+def _audit_word(s: Any) -> str:
+    s = str(s)
+    ok = 0 < len(s) <= 48 and s.isascii() and all(c.isalnum() or c in "_-." for c in s)
+    return s if ok else "?"
+
+
+def audit_summary(name: str, args: Dict[str, Any]) -> Optional[str]:
+    action = args.get("action")
+    action = action.strip().lower() if isinstance(action, str) else None
+    if name in ("spacewin_status", "spacewin_list_windows"):
+        return None
+    if name == "spacewin_rules" and action in (None, "list"):
+        return None
+    if name == "spacewin_config" and action in (None, "get"):
+        return None
+    if name == "spacewin_pause_resume" and action == "status":
+        return None
+    line = f"tool={_audit_word(name)}"
+    if action is not None:
+        line += f" action={_audit_word(action)}"
+    if name == "spacewin_config":
+        src = args.get("settings") if isinstance(args.get("settings"), dict) else args
+        keys = sorted(_audit_word(k) for k in src if k not in ("action", "settings"))[:32]
+        line += " keys=" + ",".join(keys)
+    return line
+
+
+def audit_log(line: str) -> None:
+    try:
+        path = audit_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"[{int(time.time())}] {line}\n")
+    except OSError:
+        pass
+
+
 def execute_standalone_tool(
+    name: str,
+    args: Dict[str, Any],
+    *,
+    disable_proxy: bool = False,
+) -> Tuple[bool, Dict[str, Any]]:
+    summary = audit_summary(name, args if isinstance(args, dict) else {})
+    ok, payload = _execute_standalone_tool(name, args, disable_proxy=disable_proxy)
+    if summary is not None:
+        peer = getattr(_AUDIT_PEER, "desc", None) or f"transport=python-stdio pid={os.getpid()} user=self"
+        audit_log(f"audit: {peer} {summary} ok={str(bool(ok)).lower()}")
+    return ok, payload
+
+
+def _execute_standalone_tool(
     name: str,
     args: Dict[str, Any],
     *,
@@ -2482,6 +2552,10 @@ def make_http_server(
             ok, _ = self._check_security(route)
             if not ok:
                 return
+            # ThreadingHTTPServer handles each connection on its own thread.
+            peer_host, peer_port = self.client_address[0], self.client_address[1]
+            remote = "" if _is_loopback_ip(str(peer_host)) else " remote=true"
+            _AUDIT_PEER.desc = f"transport=python-http peer={peer_host}:{peer_port}{remote}"
             body = self._read_body()
             if body is None:
                 return
@@ -2755,6 +2829,7 @@ def run_self_test() -> int:
     orig_tok = os.environ.get("SPACEWIN_MCP_TOKEN")
     orig_dis = os.environ.get("SPACEWIN_DISABLE_PROXY")
     orig_tok_file = os.environ.get("SPACEWIN_MCP_TOKEN_FILE")
+    orig_log = os.environ.get("SPACEWIN_LOG_FILE")
 
     try:
         with tempfile.TemporaryDirectory(prefix="spacewin-mcp-selftest-") as tmpdir:
@@ -2764,6 +2839,8 @@ def run_self_test() -> int:
             os.environ.pop("SPACEWIN_MCP_TOKEN", None)
             tmp_token = Path(tmpdir) / "state" / TOKEN_FILE_NAME
             os.environ["SPACEWIN_MCP_TOKEN_FILE"] = str(tmp_token)
+            tmp_log = Path(tmpdir) / "spacewin.log"
+            os.environ["SPACEWIN_LOG_FILE"] = str(tmp_log)
 
             # Seed isolated config with a test secret to verify redaction
             seed = load_config(tmp_cfg)
@@ -2836,6 +2913,15 @@ def run_self_test() -> int:
             assert load_config(tmp_cfg)["settings"]["show_hud"] is True
             assert load_config(tmp_cfg)["settings"]["agent_bind_host"] == DEFAULT_BIND_HOST
             cfg_props = next(t for t in TOOLS_SPEC if t["name"] == "spacewin_config")["inputSchema"]["properties"]
+
+            # Audit trail: config writes are logged with setting names only; reads are not logged.
+            audit_lines = [l for l in tmp_log.read_text(encoding="utf-8").splitlines() if " audit: " in l]
+            assert any("tool=spacewin_config action=set" in l and "single_window_max_width" in l and l.endswith("ok=true") for l in audit_lines), audit_lines
+            assert any("keys=agent_bind_host,show_hud" in l and l.endswith("ok=false") for l in audit_lines), audit_lines
+            assert all("0.0.0.0" not in l and "2560" not in l for l in audit_lines)
+            assert not any("action=get" in l or "spacewin_status" in l for l in audit_lines)
+            assert audit_summary("spacewin_rules", {"action": "add_ignore", "exe": "demo-app.exe"}) == "tool=spacewin_rules action=add_ignore"
+            assert audit_summary("evil\nname", {"action": "x y"}) == "tool=? action=?"
             assert not any(k in json.dumps(cfg_props) for k in ("agent_bind_host", "agent_mcp_port"))
 
             # Remote mode: strong token, Tailscale address unless plaintext is opted into, 401 backoff.
@@ -3078,6 +3164,10 @@ def run_self_test() -> int:
             os.environ.pop("SPACEWIN_MCP_TOKEN_FILE", None)
         else:
             os.environ["SPACEWIN_MCP_TOKEN_FILE"] = orig_tok_file
+        if orig_log is None:
+            os.environ.pop("SPACEWIN_LOG_FILE", None)
+        else:
+            os.environ["SPACEWIN_LOG_FILE"] = orig_log
 
     print("ALL SPACEWIN MCP SELF-TESTS PASSED.")
     return 0

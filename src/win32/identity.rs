@@ -12,7 +12,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::Security::Authorization::{
@@ -224,9 +225,9 @@ struct ListenerRow {
     pid: u32,
 }
 
-/// Raw `MIB_TCPTABLE_OWNER_PID` / `MIB_TCP6TABLE_OWNER_PID` listener table as `u32` words
+/// Raw `MIB_TCPTABLE_OWNER_PID` / `MIB_TCP6TABLE_OWNER_PID` table of `class` as `u32` words
 /// (both layouts consist of 4-byte fields only).
-fn tcp_listener_table(family: u16) -> Option<Vec<u32>> {
+fn tcp_owner_table(family: u16, class: TCP_TABLE_CLASS) -> Option<Vec<u32>> {
     let mut bytes = 0u32;
     for _ in 0..4 {
         let mut buf = vec![0u32; (bytes as usize).div_ceil(4).max(1)];
@@ -237,7 +238,7 @@ fn tcp_listener_table(family: u16) -> Option<Vec<u32>> {
                 &mut size,
                 0,
                 u32::from(family),
-                TCP_TABLE_OWNER_PID_LISTENER,
+                class,
                 0,
             )
         };
@@ -255,7 +256,7 @@ fn tcp_listeners() -> Option<Vec<ListenerRow>> {
     let mut rows = Vec::new();
 
     // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
-    let v4 = tcp_listener_table(AF_INET)?;
+    let v4 = tcp_owner_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
     let count = *v4.first()? as usize;
     for row in v4[1..].chunks_exact(6).take(count) {
         rows.push(ListenerRow {
@@ -267,7 +268,7 @@ fn tcp_listeners() -> Option<Vec<ListenerRow>> {
 
     // MIB_TCP6ROW_OWNER_PID: local addr[16], scope, local port, remote addr[16], scope,
     // remote port, state, pid. IPv6 may be disabled, in which case there is nothing to add.
-    if let Some(v6) = tcp_listener_table(AF_INET6) {
+    if let Some(v6) = tcp_owner_table(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER) {
         let count = v6.first().copied().unwrap_or(0) as usize;
         for row in v6[1..].chunks_exact(14).take(count) {
             let mut addr = [0u8; 16];
@@ -311,6 +312,63 @@ pub fn listener_owner(addr: SocketAddr) -> ListenerOwner {
         }
     }
     ListenerOwner::CurrentUser
+}
+
+/// PID of the local process whose TCP connection has local endpoint `client` and remote
+/// endpoint `server`, i.e. the client of a connection this process accepted on `server`.
+/// `None` when the connection is not local or is gone. Used for audit log lines only.
+#[must_use]
+pub fn tcp_client_pid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    match (client, server) {
+        (SocketAddr::V4(c), SocketAddr::V4(s)) => {
+            // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
+            let table = tcp_owner_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+            let count = *table.first()? as usize;
+            table[1..].chunks_exact(6).take(count).find_map(|row| {
+                let matches = Ipv4Addr::from(row[1].to_ne_bytes()) == *c.ip()
+                    && u16::from_be(row[2] as u16) == c.port()
+                    && Ipv4Addr::from(row[3].to_ne_bytes()) == *s.ip()
+                    && u16::from_be(row[4] as u16) == s.port();
+                matches.then_some(row[5])
+            })
+        }
+        (SocketAddr::V6(c), SocketAddr::V6(s)) => {
+            // MIB_TCP6ROW_OWNER_PID: local addr[16], scope, local port, remote addr[16], scope,
+            // remote port, state, pid.
+            let table = tcp_owner_table(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+            let count = table.first().copied().unwrap_or(0) as usize;
+            let addr = |words: &[u32]| {
+                let mut bytes = [0u8; 16];
+                for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
+                    chunk.copy_from_slice(&word.to_ne_bytes());
+                }
+                Ipv6Addr::from(bytes)
+            };
+            table[1..].chunks_exact(14).take(count).find_map(|row| {
+                let matches = addr(&row[0..4]) == *c.ip()
+                    && u16::from_be(row[5] as u16) == c.port()
+                    && addr(&row[6..10]) == *s.ip()
+                    && u16::from_be(row[11] as u16) == s.port();
+                matches.then_some(row[13])
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `pid=<n> user=<self|other|unknown>` for audit log lines: whether `pid` runs as the same
+/// account as this process. Never includes the SID or account name.
+#[must_use]
+pub fn describe_peer_process(pid: Option<u32>) -> String {
+    let Some(pid) = pid else {
+        return "pid=unknown user=unknown".to_owned();
+    };
+    let user = match (current_user_sid(), process_user_sid(pid)) {
+        (Some(me), Some(them)) if same_sid(&me, &them) => "self",
+        (Some(_), Some(_)) => "other",
+        _ => "unknown",
+    };
+    format!("pid={pid} user={user}")
 }
 
 #[cfg(test)]
@@ -360,5 +418,24 @@ mod tests {
     fn unknown_process_has_no_identity() {
         // PID 0 (System Idle Process) can never be opened.
         assert!(process_user_sid(0).is_none());
+        assert_eq!(describe_peer_process(None), "pid=unknown user=unknown");
+        assert_eq!(describe_peer_process(Some(0)), "pid=0 user=unknown");
+    }
+
+    #[test]
+    fn loopback_tcp_clients_resolve_to_their_process() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let server = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server).expect("connect");
+        let (_accepted, peer) = listener.accept().expect("accept");
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert_eq!(tcp_client_pid(peer, server), Some(std::process::id()));
+        let own = format!("pid={} user=self", std::process::id());
+        assert_eq!(describe_peer_process(tcp_client_pid(peer, server)), own);
+        // Swapped endpoints or a different port match nothing.
+        let elsewhere = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert_eq!(tcp_client_pid(peer, elsewhere), None);
     }
 }

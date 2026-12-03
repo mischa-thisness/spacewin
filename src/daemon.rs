@@ -33,7 +33,7 @@ use crate::win32::flyout::{FlyoutAction, FlyoutTab, FlyoutWindow, WM_FLYOUT_ACTI
 use crate::win32::fs_guard;
 use crate::win32::hotkeys::HotkeyRegistry;
 use crate::win32::hud::{ActionHud, HudGlyph, HudTone};
-use crate::win32::ipc::{IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
+use crate::win32::ipc::{self, IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::tray::{
     CMD_LAYOUT_COLUMNS, CMD_LAYOUT_DWINDLE, CMD_OPEN_CONFIG, CMD_OPEN_LOG, CMD_OPEN_PANEL,
@@ -333,6 +333,9 @@ unsafe extern "system" fn daemon_wnd_proc(
                     }
 
                     let mut reply = state.engine.execute_command(trimmed, &mut state.preview);
+                    if let Some(line) = ipc::audit_line(trimmed, req.client_pid) {
+                        sw_log!("{line} ok={}", reply.ok);
+                    }
                     if trimmed.eq_ignore_ascii_case("status")
                         && let Some(serde_json::Value::Object(ref mut map)) = reply.data
                     {
