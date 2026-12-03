@@ -70,11 +70,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{json}");
             Ok(())
         }
-        "status" | "windows" | "displays" | "tree" | "pause" | "resume" | "toggle-pause"
-        | "retile" | "restore" | "layout" | "focus" | "focus-last" | "back-and-forth"
-        | "move" | "resize" | "balance" | "promote" | "rotate" | "focus-monitor" | "float"
-        | "float-remember" | "pin" | "scratchpad" | "fullscreen" | "flip-axis" | "reload"
-        | "ui" | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test" | "quit" => {
+        "status" | "windows" | "displays" | "tree" | "workspaces" | "workspace" | "ws"
+        | "switch" | "memory" | "overlay-cards" | "move-next-monitor" | "pause" | "resume"
+        | "toggle-pause" | "retile" | "restore" | "layout" | "focus" | "focus-last"
+        | "back-and-forth" | "move" | "resize" | "balance" | "promote" | "rotate"
+        | "focus-monitor" | "float" | "float-remember" | "pin" | "scratchpad" | "fullscreen"
+        | "flip-axis" | "reload" | "ui" | "toggle-ui" | "show-ui" | "hide-ui" | "hud-test"
+        | "quit" => {
             let joined = args.join(" ");
             let reply = ipc::send_command(&joined)?;
             println!("{reply}");
@@ -277,6 +279,13 @@ USAGE:
 
 LIVE DAEMON CONTROL (Named Pipe \\.\pipe\SpaceWin_v1 & HTTP http://127.0.0.1:18439):
   spacewin status | windows | displays | tree     Show live daemon/window/display/tree JSON
+  spacewin workspaces                             Show numbered workspaces & Win11 Virtual Desktops
+  spacewin workspace switch <1..10|next|prev|back-and-forth>
+                                                  Switch numbered workspace (Spaceman Alt+1..0)
+  spacewin workspace move <1..10|next|prev> [--follow]
+                                                  Move focused window to another numbered workspace
+  spacewin memory [status|clear]                  Inspect or reset cross-relaunch placement memory
+  spacewin overlay-cards                          Inspect live Hold-Alt+Shift action overlay cards
   spacewin pause | resume | toggle-pause          Pause or resume automatic reframing
   spacewin retile                                 Force exact retile across all monitors
   spacewin restore                                Restore pre-tiling window frames and pause

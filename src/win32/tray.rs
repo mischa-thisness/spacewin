@@ -62,6 +62,10 @@ pub struct TrayVisual {
     pub layout: LayoutMode,
     pub tiled_count: usize,
     pub scratchpad_count: usize,
+    pub active_workspace: u8,
+    pub workspaces_enabled: bool,
+    pub virtual_desktop_index: usize,
+    pub virtual_desktop_count: usize,
     pub tiles: Vec<NormalizedTile>,
 }
 
@@ -82,6 +86,10 @@ impl TrayVisual {
             layout,
             tiled_count: 0,
             scratchpad_count: 0,
+            active_workspace: 1,
+            workspaces_enabled: true,
+            virtual_desktop_index: 1,
+            virtual_desktop_count: 1,
             tiles: Vec::new(),
         }
     }
@@ -113,13 +121,23 @@ impl TrayVisual {
         } else {
             "Active"
         };
+        let ws_tag = if self.workspaces_enabled {
+            format!(" · WS {}", self.active_workspace)
+        } else {
+            String::new()
+        };
+        let vd_tag = if self.virtual_desktop_count > 1 {
+            format!(" · D{}/{}", self.virtual_desktop_index, self.virtual_desktop_count)
+        } else {
+            String::new()
+        };
         let sp = if self.scratchpad_count > 0 {
             format!(" · {} stashed", self.scratchpad_count)
         } else {
             String::new()
         };
         format!(
-            "SpaceWin — {status} ({}, {} tile{}){sp}",
+            "SpaceWin — {status}{ws_tag}{vd_tag} ({}, {} tile{}){sp}",
             self.layout.as_str(),
             self.tiled_count,
             if self.tiled_count == 1 { "" } else { "s" }

@@ -14,6 +14,10 @@ pub mod layout_tree;
 pub mod navigation;
 #[allow(dead_code)]
 pub mod spacing;
+#[allow(dead_code)]
+pub mod window_overlay;
+#[allow(dead_code)]
+pub mod workspaces;
 
 pub use geometry::{Axis, Direction, LayoutMode, Rect, ResizeDirection, SlotId};
 pub use layout_tree::{LayoutTree, MIN_TILE_EXTENT, Minimums};

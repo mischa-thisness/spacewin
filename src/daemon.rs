@@ -17,14 +17,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, KillTimer, MSG, PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SW_SHOWNORMAL, SetTimer, TranslateMessage, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_POPUP,
 };
 
 use crate::agent_server::{
     AgentDaemonOp, DaemonAgentHandle, WM_AGENT_WAKE, spawn_daemon_agent_server,
 };
 use crate::config::{self, Config};
+use crate::core::window_overlay::{HoldChange, HoldModifiers, OverlayHold};
 use crate::engine::{CommandReply, Engine, FlyoutSnapshot, HudNotice, UiCommand};
 use crate::sw_log;
 use crate::win32::config_watch::{WM_CONFIG_CHANGED, spawn_config_watcher};
@@ -33,6 +35,11 @@ use crate::win32::flyout::{FlyoutAction, FlyoutTab, FlyoutWindow, WM_FLYOUT_ACTI
 use crate::win32::hotkeys::HotkeyRegistry;
 use crate::win32::hud::{ActionHud, HudTone};
 use crate::win32::ipc::{IpcRequest, SingleInstanceGuard, WM_IPC_WAKE, spawn_ipc_server};
+use crate::win32::overlay::{
+    WM_OVERLAY_ACTION, WindowOverlayManager, drain_overlay_actions, is_alt_or_shift_vk,
+    parse_raw_keyboard_input, register_raw_keyboard_sink, sample_hold_modifiers,
+    unregister_raw_keyboard_sink,
+};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::tray::{
     CMD_LAYOUT_COLUMNS, CMD_LAYOUT_DWINDLE, CMD_OPEN_CONFIG, CMD_OPEN_LOG, CMD_OPEN_PANEL,
@@ -60,6 +67,9 @@ struct DaemonState {
     preview: PreviewOverlay,
     flyout: FlyoutWindow,
     hud: ActionHud,
+    overlay: WindowOverlayManager,
+    overlay_hold: OverlayHold,
+    raw_input_registered: bool,
     hotkeys: HotkeyRegistry,
     hotkey_count: usize,
     hotkey_conflicts: usize,
@@ -141,11 +151,15 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
     let preview = PreviewOverlay::new()?;
     let flyout = FlyoutWindow::new(hwnd)?;
     let hud = ActionHud::new()?;
+    let overlay = WindowOverlayManager::new(hwnd)?;
+    let raw_input_registered = config.labs.window_overlay && register_raw_keyboard_sink(hwnd);
     let mut hotkeys = HotkeyRegistry::default();
-    let bindings = config.hotkeys.resolved_bindings();
+    let bindings = config.resolved_hotkeys();
     let (reg_ok, reg_errs) = hotkeys.register_all(hwnd, &bindings);
     let hotkey_conflicts = reg_errs.len();
-    sw_log!("registered {reg_ok} global hotkeys ({hotkey_conflicts} conflicts)");
+    sw_log!(
+        "registered {reg_ok} global hotkeys ({hotkey_conflicts} conflicts, overlay_sink={raw_input_registered})"
+    );
     for err in &reg_errs {
         sw_log!("hotkey warning: {err}");
     }
@@ -164,6 +178,9 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
             preview,
             flyout,
             hud,
+            overlay,
+            overlay_hold: OverlayHold::new(),
+            raw_input_registered,
             hotkeys,
             hotkey_count: reg_ok,
             hotkey_conflicts,
@@ -194,11 +211,16 @@ pub fn run_daemon(config: Config, start_paused: bool, enable_tray: bool) -> Resu
             state.agent.shutdown();
             state.flyout.hide();
             state.hud.hide();
+            state.overlay.hide();
             state.preview.hide();
+            if state.raw_input_registered {
+                unregister_raw_keyboard_sink();
+            }
             state.hotkeys.unregister_all(state.hwnd);
             drop(state.tray);
             drop(state.flyout);
             drop(state.hud);
+            drop(state.overlay);
         }
     });
 
@@ -278,11 +300,41 @@ unsafe extern "system" fn daemon_wnd_proc(
                 sync_timer_and_tray(state);
                 true
             }
+            WM_INPUT => {
+                if state.engine.config.labs.window_overlay {
+                    if let Some((vk, is_down)) = parse_raw_keyboard_input(lparam) {
+                        if is_down && !is_alt_or_shift_vk(vk) {
+                            if state.overlay_hold.interrupt() == Some(HoldChange::Hide) {
+                                state.overlay.hide();
+                            }
+                        } else {
+                            sample_overlay_hold(state);
+                        }
+                        sync_timer_and_tray(state);
+                    }
+                }
+                true
+            }
+            WM_OVERLAY_ACTION => {
+                for action in drain_overlay_actions() {
+                    let reply = state.engine.execute_overlay_action(action);
+                    handle_reply_side_effects(state, &reply, false);
+                }
+                if state.overlay_hold.is_shown() {
+                    let cards = state.engine.overlay_cards_snapshot();
+                    state.overlay.show(&cards);
+                }
+                sync_timer_and_tray(state);
+                true
+            }
             WM_TIMER if wparam == TIMER_TICK_ID => {
                 let events = drain_win_events();
                 state.engine.handle_win_events(events, &mut state.preview);
                 state.engine.tick(&mut state.preview);
                 state.hud.poll_expire();
+                if !state.overlay_hold.is_idle() {
+                    sample_overlay_hold(state);
+                }
                 if state.flyout.is_visible() {
                     let expired = state
                         .flyout_notice
@@ -297,6 +349,9 @@ unsafe extern "system" fn daemon_wnd_proc(
                 true
             }
             WM_HOTKEY => {
+                if state.overlay_hold.interrupt() == Some(HoldChange::Hide) {
+                    state.overlay.hide();
+                }
                 let id = wparam as i32;
                 if let Some(cmd) = state.hotkeys.command_for(id).map(str::to_owned) {
                     let reply = state.engine.execute_command(&cmd, &mut state.preview);
@@ -346,6 +401,14 @@ unsafe extern "system" fn daemon_wnd_proc(
                         map.insert(
                             "hud_visible".into(),
                             serde_json::json!(state.hud.is_visible()),
+                        );
+                        map.insert(
+                            "overlay_visible".into(),
+                            serde_json::json!(state.overlay.is_visible()),
+                        );
+                        map.insert(
+                            "raw_input_overlay_sink".into(),
+                            serde_json::json!(state.raw_input_registered),
                         );
                         map.insert(
                             "timer_idle".into(),
@@ -410,11 +473,7 @@ unsafe extern "system" fn daemon_wnd_proc(
                     };
                     let _ = req.reply.send((ok, payload));
                     if reload_hotkeys {
-                        let bindings = state.engine.config.hotkeys.resolved_bindings();
-                        let (n, errs) = state.hotkeys.register_all(state.hwnd, &bindings);
-                        state.hotkey_count = n;
-                        state.hotkey_conflicts = errs.len();
-                        state.hotkey_warnings = errs;
+                        reload_hotkeys_and_overlay_sink(state);
                     }
                     refresh_visible_flyout(state);
                     sync_timer_and_tray(state);
@@ -626,6 +685,30 @@ fn handle_flyout_action(state: &mut DaemonState, action: FlyoutAction) {
             set_flyout_notice(state, msg);
             refresh_visible_flyout(state);
         }
+        FlyoutAction::SwitchWorkspace(ws) => {
+            let reply = state.engine.cmd_workspace_switch(ws);
+            set_flyout_notice(state, reply.message.clone());
+            handle_reply_side_effects(state, &reply, false);
+        }
+        FlyoutAction::CycleWorkspaceMode => {
+            let (msg, reload_hk) = state.engine.cycle_workspace_mode();
+            if reload_hk {
+                reload_hotkeys_and_overlay_sink(state);
+            }
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleWindowMemory => {
+            let msg = state.engine.toggle_window_memory();
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
+        FlyoutAction::ToggleWindowOverlay => {
+            let (msg, _on) = state.engine.toggle_window_overlay();
+            sync_overlay_sink(state);
+            set_flyout_notice(state, msg);
+            refresh_visible_flyout(state);
+        }
         FlyoutAction::ToggleRecentFocus => {
             let msg = state.engine.toggle_recent_focus();
             set_flyout_notice(state, msg);
@@ -790,13 +873,9 @@ fn handle_tray_menu_command(state: &mut DaemonState, cmd_id: u32) {
 
 fn handle_reply_side_effects(state: &mut DaemonState, reply: &CommandReply, allow_hud: bool) {
     if reply.reload_hotkeys {
-        let bindings = state.engine.config.hotkeys.resolved_bindings();
-        let (n, errs) = state.hotkeys.register_all(state.hwnd, &bindings);
-        state.hotkey_count = n;
-        state.hotkey_conflicts = errs.len();
-        state.hotkey_warnings = errs;
+        reload_hotkeys_and_overlay_sink(state);
         state.agent.update_guardrails(&state.engine.config);
-        sw_log!("reloaded {n} hotkeys ({} conflicts)", state.hotkey_conflicts);
+        sw_log!("reloaded {} hotkeys ({} conflicts)", state.hotkey_count, state.hotkey_conflicts);
     } else {
         state.agent.bump_state();
     }
@@ -838,9 +917,58 @@ fn handle_reply_side_effects(state: &mut DaemonState, reply: &CommandReply, allo
     if reply.request_quit {
         state.flyout.hide();
         state.hud.hide();
+        state.overlay.hide();
         unsafe {
             PostQuitMessage(0);
         }
+    }
+}
+
+fn reload_hotkeys_and_overlay_sink(state: &mut DaemonState) {
+    let bindings = state.engine.config.resolved_hotkeys();
+    let (n, errs) = state.hotkeys.register_all(state.hwnd, &bindings);
+    state.hotkey_count = n;
+    state.hotkey_conflicts = errs.len();
+    state.hotkey_warnings = errs;
+    sync_overlay_sink(state);
+}
+
+fn sync_overlay_sink(state: &mut DaemonState) {
+    let want = state.engine.config.labs.window_overlay;
+    if want && !state.raw_input_registered {
+        state.raw_input_registered = register_raw_keyboard_sink(state.hwnd);
+    } else if !want && state.raw_input_registered {
+        unregister_raw_keyboard_sink();
+        state.raw_input_registered = false;
+        if state.overlay_hold.reset() == Some(HoldChange::Hide) {
+            state.overlay.hide();
+        }
+    }
+}
+
+fn sample_overlay_hold(state: &mut DaemonState) {
+    let enabled = state.engine.config.labs.window_overlay
+        && !state.engine.paused
+        && !state.engine.displays_asleep
+        && !state.engine.is_dragging();
+    let (mods, mouse_down) = sample_hold_modifiers();
+    match state.overlay_hold.sample(
+        Instant::now(),
+        enabled,
+        HoldModifiers::ALT_SHIFT,
+        mods,
+        mouse_down,
+    ) {
+        Some(HoldChange::Show) => {
+            let cards = state.engine.overlay_cards_snapshot();
+            if !cards.is_empty() {
+                state.overlay.show(&cards);
+            }
+        }
+        Some(HoldChange::Hide) => {
+            state.overlay.hide();
+        }
+        None => {}
     }
 }
 
@@ -853,6 +981,19 @@ fn sync_timer_and_tray(state: &mut DaemonState) {
     }
 
     let mut earliest: Option<Instant> = state.engine.next_timer_deadline();
+    if let Some(ov_due) = state.overlay_hold.next_deadline() {
+        earliest = Some(match earliest {
+            Some(prev) if prev <= ov_due => prev,
+            _ => ov_due,
+        });
+    } else if state.overlay_hold.is_shown() {
+        // Lightweight release watchdog ONLY while Alt+Shift overlay is actively visible (0 wakeups at rest).
+        let check_due = Instant::now() + Duration::from_millis(55);
+        earliest = Some(match earliest {
+            Some(prev) if prev <= check_due => prev,
+            _ => check_due,
+        });
+    }
     if let Some(hud_due) = state.hud.hide_deadline() {
         earliest = Some(match earliest {
             Some(prev) if prev <= hud_due => prev,

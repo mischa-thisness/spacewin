@@ -9,6 +9,8 @@ pub mod flyout;
 pub mod hotkeys;
 pub mod hud;
 pub mod ipc;
+pub mod overlay;
 pub mod preview;
 pub mod tray;
+pub mod virtual_desktop;
 pub mod window;

@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# SpaceWin (v0.4.0)
+# SpaceWin (v0.5.0)
 
 [![CI](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/spacewin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/spacewin?style=flat-square&color=38bdf8)](https://github.com/mischa-thisness/spacewin/releases/latest)
@@ -38,12 +38,14 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust â
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time state stream, plus repo-root [llms.txt](llms.txt) and portable [skills/spacewin/SKILL.md](skills/spacewin/SKILL.md).
   - **Built-In Security Guardrails:** Loopback-only (`127.0.0.1`) by default, strict browser `Origin:` CSRF/DNS-rebinding rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agent_remote_token` / `SPACEWIN_MCP_TOKEN`), master kill switch (`agent_mcp_enabled` -> `503`), and automatic secret redaction.
 - **Automatic Reframing (unlike manual FancyZones):** New windows automatically split along the focused tile's longer side (`Dwindle`) or join as siblings (`Columns`), and closing, minimizing, or floating any window immediately reflows and re-orients survivors.
-- **Zero Custom Virtual Workspaces = Zero Cloaking Bugs:** Built on 100% documented public Win32 + DWM + CCD APIs (`SetWinEventHook`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `BeginDeferWindowPos`, `QueryDisplayConfig`, `RegisterHotKey`). No undocumented COM cloaking, no `SW_HIDE` ghost windows, and no `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks.
-- **Mouse + Keyboard Hybrid UX (Spaceman Parity):**
+- **Safe Workspaces & Native Windows 11 Virtual Desktops (Zero Ghost Windows):** Built on 100% documented public Win32 + DWM + CCD + COM APIs (`SetWinEventHook`, `DWMWA_EXTENDED_FRAME_BOUNDS`, `BeginDeferWindowPos`, `QueryDisplayConfig`, `RegisterHotKey`, `IVirtualDesktopManager`, `RIDEV_INPUTSINK`). Switching Windows 11 Virtual Desktops (`Win+Ctrl+Left/Right`) preserves independent layout trees per desktop, while Spaceman-style numbered workspaces (`Alt+1..0`, `Alt+Shift+1..0`, `Alt+[`/`]`, `Alt+Shift+Backspace`) park inactive windows safely via `SW_SHOWMINNOACTIVE` (always visible in the taskbar, auto-switching on click, zero `SW_HIDE` ghost windows, zero `WH_KEYBOARD_LL` hooks).
+- **Mouse + Keyboard Hybrid UX (Full Spaceman Parity):**
   - **Live-Layout Tray Icon:** Pure-SDF monochrome tray glyph mirroring the active monitor's live split geometry (`15:11` landscape / `11:15` portrait), solid fill in stacked Monocle mode, dimmed `||` bars when paused/game-suppressed, and automatic Windows dark/light taskbar adaptation.
+  - **Hold-`Alt+Shift` Window Action Overlay (`[labs] window_overlay`):** Async zero-hook `RIDEV_INPUTSINK` detection (~180 ms hold) shows translucent quick-action cards over every visible window (workspace quick-send pills, Float, Pin, Fullscreen, Swap, Next Monitor) and immediately `SW_HIDE`s on release for OLED VRR purity.
+  - **Cross-Relaunch Window Memory (`window-memory.json`):** Remembers per-`(exe, title)` preferred monitor, workspace, floating, and pin state across app restarts via 5-tier exact/fuzzy/frame matching.
   - Drag any tiled window to see a transient translucent drop preview (swap in center, nest along the outer 25% edge, full-height/row display edge dock, or drop onto another monitor).
   - Resize any window edge or corner and sibling tiles reconcile live (~35 Hz async) and commit cleanly on release.
-  - Native Windows 11 dark tray flyout on left-click (`Ctrl+Alt+S`) + transient Action HUD pill (`top`/`bottom` configurable, with live layout glyph) strictly `SW_HIDE` at rest for high-refresh VRR/OLED MPO purity.
+  - Native Windows 11 dark tray flyout on left-click (`Ctrl+Alt+S`) with live workspace strip + transient Action HUD pill (`top`/`bottom` configurable, with live layout glyph) strictly `SW_HIDE` at rest for high-refresh VRR/OLED MPO purity.
   - Stacked **Monocle / Fullscreen**, **Scratchpad** (`Alt+\` / `Alt+Shift+\` via safe `SW_MINIMIZE`), **Pin Always-on-Top** (`Alt+Shift+T` / `action = "pin"`), **Focus Ring & Back-and-Forth** (`Alt+\`` / `Alt+Backspace`), **Recency-Aware Directional Focus**, **Smart `mouse_follows_focus`** (`off` / `display` / `window`), and **`pause_on_builtin_display`**.
 - **0.0% Idle CPU & Multi-Monitor / Sleep Resilience:** Event-driven timer disarms completely when idle (0 wakeups/sec), persistent PID process cache, non-blocking cross-DPI settle passes, 1.4 s DisplayPort wake hysteresis + home-monitor auto-return, hardware-stable CCD `monitorDevicePath` tracking (survives virtual/streaming display hotplugs and GPU mode switches), live `config.toml` auto-reload, and crash-safe `session.json` tree/frame persistence.
 - **Per-Monitor & Per-App Control:** Respects each display's `MONITORINFO.rcWork` (taskbars and top bars), supports per-monitor `[[monitors]]` layout/gap/centering/ignore overrides, and supports `[[rules]]` float/tile/ignore and monitor-routing rules.
@@ -233,6 +235,11 @@ cargo build --release --locked
 
 | Chord | Action |
 |---|---|
+| `Alt+1..9, Alt+0` | Switch numbered workspace (`1..5` Primary, `6..0` Secondary in Spaceman mode) |
+| `Alt+Shift+1..9, 0` | Send focused window to workspace `1..10` |
+| `Alt+[` / `Alt+]` | Step to previous / next workspace on active monitor |
+| `Alt+Shift+Backspace` | **Workspace Back-and-Forth** on active monitor |
+| `Hold Alt+Shift` | Show **Window Action Overlay** cards over visible windows (send WS, Float, Pin, Full, Swap, Mon) |
 | `Alt+H / J / K / L` | Focus left / down / up / right (recency-aware, crosses displays, steps stack in Monocle) |
 | ``Alt+` `` / ``Alt+Shift+` `` | Cycle focus **next / prev** through tiles & floating windows on active monitor |
 | `Alt+Backspace` | **Focus Back-and-Forth** (jump back to previously focused window) |

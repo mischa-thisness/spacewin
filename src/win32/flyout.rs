@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 
 use crate::config::{HudPosition, MouseFollowsFocus};
+use crate::core::workspaces::{WorkspaceMode, workspace_key_label};
 use crate::core::LayoutMode;
 use crate::engine::FlyoutSnapshot;
 use crate::win32::tray::NormalizedTile;
@@ -77,6 +78,10 @@ pub enum FlyoutAction {
     ToggleRecentFocus,
     ToggleShowHud,
     ToggleHudPosition,
+    SwitchWorkspace(u8),
+    CycleWorkspaceMode,
+    ToggleWindowMemory,
+    ToggleWindowOverlay,
     ScratchpadToggle,
     CycleMonitorLayout(String, LayoutMode),
     ToggleMonitorIgnore(String, bool),
@@ -427,7 +432,12 @@ fn compute_desired_height_dip(tab: FlyoutTab, snap: Option<&FlyoutSnapshot>) -> 
             } else {
                 0.0
             };
-            528.0 + err_extra
+            let ws_extra = if snap.is_some_and(|s| s.workspace_mode.is_enabled()) {
+                44.0
+            } else {
+                0.0
+            };
+            (564.0_f32 + err_extra + ws_extra).min(640.0)
         }
         FlyoutTab::Windows => {
             let Some(s) = snap else {
@@ -1373,8 +1383,21 @@ fn draw_flyout_ui(
 
     match active_tab {
         FlyoutTab::Control => {
-            *max_scroll_y = 0.0;
-            draw_control_tab(c, f, snap, PAD_DIP, body_top, content_w, hovered, pressed, regions);
+            c.set_clip_dip(body_top, body_bottom);
+            let total_h = draw_control_tab(
+                c,
+                f,
+                snap,
+                PAD_DIP,
+                body_top - scroll_y,
+                content_w,
+                hovered,
+                pressed,
+                regions,
+            );
+            c.reset_clip();
+            *max_scroll_y = (total_h - body_h).max(0.0);
+            draw_scrollbar(c, w - 7.0, body_top, body_h, scroll_y, *max_scroll_y);
         }
         FlyoutTab::Windows => {
             c.set_clip_dip(body_top, body_bottom);
@@ -1471,12 +1494,13 @@ fn draw_control_tab(
     f: &Fonts,
     snap: &FlyoutSnapshot,
     x: f32,
-    mut y: f32,
+    start_y: f32,
     w: f32,
     hovered: Option<usize>,
     pressed: Option<usize>,
     regions: &mut Vec<HitRegion>,
-) {
+) -> f32 {
+    let mut y = start_y;
     // --- Optional config parse warning banner ---
     if let Some(err) = snap.config_error.as_deref() {
         let banner = DipRect::new(x, y, w, 26.0);
@@ -1489,6 +1513,74 @@ fn draw_control_tab(
             DT_LEFT,
         );
         y += 34.0;
+    }
+
+    // --- Numbered Workspaces Strip (Spaceman 1..10 parity) ---
+    if snap.workspace_mode.is_enabled() {
+        let header = if snap.virtual_desktop_count > 1 {
+            format!(
+                "WORKSPACES  ·  WIN DESKTOP {}/{}",
+                snap.virtual_desktop_index, snap.virtual_desktop_count
+            )
+        } else {
+            "WORKSPACES".to_owned()
+        };
+        c.text(&header, DipRect::new(x + 2.0, y, w, 14.0), f.section, TEXT_MUTED, DT_LEFT);
+        y += 17.0;
+
+        let pill_gap = 4.0;
+        let pill_w = (w - pill_gap * 9.0) / 10.0;
+        let pill_h = 22.0;
+        for (i, ws) in (1u8..=10u8).enumerate() {
+            let pr = DipRect::new(x + (i as f32) * (pill_w + pill_gap), y, pill_w, pill_h);
+            let is_active = snap
+                .displays
+                .iter()
+                .any(|d| !d.ignored && d.active_workspace == ws);
+            let is_occupied = snap
+                .displays
+                .iter()
+                .any(|d| !d.ignored && d.occupied_workspaces.contains(&ws));
+            let label = workspace_key_label(ws);
+            let idx = push_region(regions, pr, HitTarget::Action(FlyoutAction::SwitchWorkspace(ws)));
+            let hov = hovered == Some(idx);
+            let prs = pressed == Some(idx);
+            let bg = if is_active {
+                if hov { ACCENT_BLUE_HOVER } else { ACCENT_BLUE }
+            } else if is_occupied {
+                if hov { ACCENT_SOFT_HOVER } else { ACCENT_SOFT_BG }
+            } else if prs {
+                BG_PILL_PRESS
+            } else if hov {
+                BG_PILL_HOVER
+            } else {
+                BG_CARD
+            };
+            let border = if is_active {
+                Some(ACCENT_SKY)
+            } else if is_occupied {
+                Some(ACCENT_BORDER)
+            } else if hov {
+                Some(BORDER_STRONG)
+            } else {
+                Some(BORDER_SUBTLE)
+            };
+            c.rounded_rect(pr, 6.0, bg, border);
+            c.text(
+                label,
+                pr,
+                f.small_semi,
+                if is_active {
+                    WHITE
+                } else if is_occupied {
+                    ACCENT_SKY
+                } else {
+                    TEXT_SECONDARY
+                },
+                DT_CENTER,
+            );
+        }
+        y += pill_h + 10.0;
     }
 
     // --- Layout Mode Cards ---
@@ -1681,7 +1773,7 @@ fn draw_control_tab(
     y += sp_card.h + 10.0;
 
     // --- Behavior Toggles Card ---
-    let tog_card = DipRect::new(x, y, w, 192.0);
+    let tog_card = DipRect::new(x, y, w, 224.0);
     c.rounded_rect(tog_card, 10.0, BG_CARD, Some(BORDER_SUBTLE));
     draw_toggle_row(
         c,
@@ -1805,6 +1897,55 @@ fn draw_control_tab(
         regions,
         HitTarget::Action(FlyoutAction::TogglePauseOnBuiltin),
     );
+    c.hline(x + 12.0, y + 193.0, w - 24.0, BORDER_SUBTLE);
+    // Row 7: Tier 2 Spaceman Parity Pills (Workspace Mode / Window Memory / Alt+Shift Overlay)
+    let tier2_gap = 6.0;
+    let tier2_w = (w - 24.0 - tier2_gap * 2.0) / 3.0;
+    let ws_lbl = match snap.workspace_mode {
+        WorkspaceMode::Spaceman => "WS: Lanes",
+        WorkspaceMode::PerMonitor => "WS: Per-Mon",
+        WorkspaceMode::Disabled => "WS: Off",
+    };
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + 12.0, y + 197.0, tier2_w, 22.0),
+        ws_lbl,
+        snap.workspace_mode.is_enabled(),
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::CycleWorkspaceMode),
+    );
+    let mem_lbl = if snap.window_memory {
+        format!("Mem: {} app", snap.window_memory_apps)
+    } else {
+        "Mem: Off".to_owned()
+    };
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + 12.0 + tier2_w + tier2_gap, y + 197.0, tier2_w, 22.0),
+        &mem_lbl,
+        snap.window_memory,
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::ToggleWindowMemory),
+    );
+    draw_button(
+        c,
+        f,
+        DipRect::new(x + 12.0 + (tier2_w + tier2_gap) * 2.0, y + 197.0, tier2_w, 22.0),
+        if snap.window_overlay { "Overlay: On" } else { "Overlay: Off" },
+        snap.window_overlay,
+        hovered,
+        pressed,
+        regions,
+        HitTarget::Action(FlyoutAction::ToggleWindowOverlay),
+    );
+    y += tog_card.h + 8.0;
+    y - start_y
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1874,7 +2015,11 @@ fn draw_windows_tab(
                 if d.ignored { TEXT_SECONDARY } else { TEXT_PRIMARY },
                 DT_LEFT,
             );
-            let spec = format!("{}×{} · {}%", d.width, d.height, d.scale_pct);
+            let spec = if snap.workspace_mode.is_enabled() && !d.ignored {
+                format!("{}×{} · {}% · WS {}", d.width, d.height, d.scale_pct, d.active_workspace)
+            } else {
+                format!("{}×{} · {}%", d.width, d.height, d.scale_pct)
+            };
             c.text(
                 &spec,
                 DipRect::new(x + 38.0, dy + 17.0, 122.0, 14.0),

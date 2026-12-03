@@ -1,7 +1,7 @@
 //! SpaceWin auto-reframing engine: per-monitor Dwindle/Columns trees, learned min-size
 //! arbitration, live drag-to-reorder/nest/edge-dock previews, and edge-seam resizing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,12 @@ use crate::core::drag::{
     resolve_drop_target,
 };
 use crate::core::navigation::{self, NavTile};
+use crate::core::window_overlay::{OverlayAction, OverlayCardModel};
+use crate::core::workspaces::{
+    WorkspaceMode, default_workspace_for_monitor_index, normalize_workspace_id,
+    owner_monitor_index, parse_workspace_id, step_workspace, workspace_key_label,
+    workspaces_for_monitor_index,
+};
 use crate::core::{
     Axis, Direction, LayoutMode, LayoutTree, MIN_TILE_EXTENT, Minimums, Rect, ResizeDirection,
     SlotId, Spacing,
@@ -24,18 +30,22 @@ use crate::session::{
 use crate::sw_log;
 use crate::win32::apply::{
     ApplyOutcome, ApplyResult, apply_placements, cursor_pos, focus_window, foreground_hwnd,
-    minimize_window, restore_window_frame, set_window_topmost, summon_scratchpad_window,
-    warp_cursor,
+    is_window_alive, minimize_window, park_workspace_window, restore_window_frame,
+    set_window_topmost, summon_scratchpad_window, unpark_workspace_window, warp_cursor,
 };
 use crate::win32::displays::{DisplayInfo, display_at_point, enumerate_displays};
 use crate::win32::events::{WinEventKind, set_dragging_hint};
 use crate::win32::hud::{HudGlyph, HudTone};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::tray::{NormalizedTile, TrayVisual};
+use crate::win32::virtual_desktop::{DEFAULT_DESKTOP_ID, VirtualDesktopClient};
 use crate::win32::window::{
     ProcessCache, WindowEligibility, WindowInfo, get_extended_frame_bounds, get_window_rect,
     hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_own_process_hwnd,
     is_shell_hwnd, snapshot_windows_cached,
+};
+use crate::window_memory::{
+    RememberedWindow, WindowMemory, load_window_memory, normalize_app_key, save_window_memory,
 };
 
 const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -57,6 +67,28 @@ struct MonitorState {
     last_focused_slot: Option<SlotId>,
     last_placements: HashMap<u32, Rect>,
     exact_next_apply: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct InactiveWorkspaceState {
+    monitor: MonitorState,
+    hwnd_to_slot: HashMap<u32, SlotId>,
+    slot_to_hwnd: HashMap<SlotId, u32>,
+    floated_hwnds: HashSet<u32>,
+    last_focused_hwnd: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DesktopSnapshot {
+    monitors: HashMap<String, MonitorState>,
+    hwnd_to_slot: HashMap<u32, SlotId>,
+    slot_to_hwnd: HashMap<SlotId, u32>,
+    hwnd_to_monitor: HashMap<u32, String>,
+    active_workspaces: HashMap<String, u8>,
+    previous_workspaces: HashMap<String, u8>,
+    inactive_workspaces: HashMap<(String, u8), InactiveWorkspaceState>,
+    parked_workspace_hwnds: HashMap<u32, (String, u8)>,
+    last_focused_hwnd: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +145,9 @@ pub struct FlyoutDisplayEntry {
     pub tile_count: usize,
     pub monocle: bool,
     pub ignored: bool,
+    pub active_workspace: u8,
+    pub workspaces: Vec<u8>,
+    pub occupied_workspaces: Vec<u8>,
     pub tiles: Vec<NormalizedTile>,
 }
 
@@ -139,6 +174,12 @@ pub struct FlyoutSnapshot {
     pub single_window_max_width: i32,
     pub auto_pause_fullscreen: bool,
     pub pause_on_builtin_display: bool,
+    pub workspace_mode: WorkspaceMode,
+    pub window_memory: bool,
+    pub window_memory_apps: usize,
+    pub window_overlay: bool,
+    pub virtual_desktop_index: usize,
+    pub virtual_desktop_count: usize,
     pub restore_on_quit: bool,
     pub focus_follows_mouse: bool,
     pub mouse_follows_focus: MouseFollowsFocus,
@@ -255,16 +296,31 @@ pub struct Engine {
     fullscreen_suppressed: bool,
     builtin_paused: bool,
     last_hover_hwnd: Option<u32>,
+    virtual_desktops: VirtualDesktopClient,
+    active_virtual_desktop: String,
+    virtual_desktop_snapshots: HashMap<String, DesktopSnapshot>,
+    active_workspaces: HashMap<String, u8>,
+    previous_workspaces: HashMap<String, u8>,
+    inactive_workspaces: HashMap<(String, u8), InactiveWorkspaceState>,
+    parked_workspace_hwnds: HashMap<u32, (String, u8)>,
+    window_memory: WindowMemory,
+    window_memory_dirty: bool,
+    claimed_memory_indices: HashMap<String, BTreeSet<usize>>,
 }
 
 impl Engine {
     #[must_use]
     pub fn new(config: Config, start_paused: bool) -> Self {
         let displays = enumerate_displays();
+        let virtual_desktops = VirtualDesktopClient::new();
+        let window_memory = load_window_memory(&config::window_memory_path());
         sw_log!(
-            "SpaceWin engine initialized: {} display(s), layout={}, start_paused={}",
+            "SpaceWin engine initialized: {} display(s), layout={}, workspaces={}, vd_com={}, mem_apps={}, start_paused={}",
             displays.len(),
             config.settings.layout,
+            config.settings.workspace_mode.as_str(),
+            virtual_desktops.is_available(),
+            window_memory.app_count(),
             start_paused
         );
         let mut engine = Self {
@@ -307,7 +363,18 @@ impl Engine {
             fullscreen_suppressed: false,
             builtin_paused: false,
             last_hover_hwnd: None,
+            virtual_desktops,
+            active_virtual_desktop: DEFAULT_DESKTOP_ID.to_owned(),
+            virtual_desktop_snapshots: HashMap::new(),
+            active_workspaces: HashMap::new(),
+            previous_workspaces: HashMap::new(),
+            inactive_workspaces: HashMap::new(),
+            parked_workspace_hwnds: HashMap::new(),
+            window_memory,
+            window_memory_dirty: false,
+            claimed_memory_indices: HashMap::new(),
         };
+        engine.ensure_default_active_workspaces();
         engine.hydrate_from_session();
         engine
     }
@@ -442,6 +509,13 @@ impl Engine {
         if let Err(err) = session::save_session(&config::session_path(), &state) {
             sw_log!("session save warning: {err}");
         }
+        if self.window_memory_dirty {
+            self.window_memory_dirty = false;
+            if let Err(err) = save_window_memory(&config::window_memory_path(), &self.window_memory)
+            {
+                sw_log!("window-memory save warning: {err}");
+            }
+        }
     }
 
     #[must_use]
@@ -554,7 +628,7 @@ impl Engine {
             })
             .or_else(|| self.displays.first());
 
-        let (monocle, portrait, layout, tiles) = match active_mon {
+        let (monocle, portrait, layout, tiles, active_workspace) = match active_mon {
             Some(d) => {
                 let mon = self.monitors.get(&d.id);
                 let monocle = mon.is_some_and(|m| m.monocle_hwnd.is_some());
@@ -563,10 +637,14 @@ impl Engine {
                     .config
                     .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
                 let tiles = self.normalized_tiles_for_monitor(&d.id);
-                (monocle, portrait, layout, tiles)
+                let ws = self.active_workspace_for(&d.id);
+                (monocle, portrait, layout, tiles, ws)
             }
-            None => (false, false, self.config.settings.layout, Vec::new()),
+            None => (false, false, self.config.settings.layout, Vec::new(), 1),
         };
+        let (vd_idx, vd_cnt) = self
+            .virtual_desktops
+            .desktop_ordinal(&self.active_virtual_desktop);
 
         TrayVisual {
             paused: self.paused,
@@ -577,6 +655,10 @@ impl Engine {
             layout,
             tiled_count: self.hwnd_to_slot.len(),
             scratchpad_count: self.scratchpad.len(),
+            active_workspace,
+            workspaces_enabled: self.config.settings.workspace_mode.is_enabled(),
+            virtual_desktop_index: vd_idx,
+            virtual_desktop_count: vd_cnt,
             tiles,
         }
     }
@@ -721,6 +803,13 @@ impl Engine {
             match ev {
                 WinEventKind::Foreground(hwnd) => {
                     if !is_own_process_hwnd(hwnd) && !is_shell_hwnd(hwnd) {
+                        if !in_self_apply
+                            && !self.paused
+                            && let Some((mon_id, ws)) = self.parked_workspace_hwnds.get(&hwnd).cloned()
+                            && self.active_workspace_for(&mon_id) != ws
+                        {
+                            let _ = self.switch_monitor_workspace(&mon_id, ws, Some(hwnd));
+                        }
                         self.record_focus(hwnd);
                     }
                     // Fast-path fullscreen transition check without enumerating all windows on every Alt+Tab.
@@ -769,11 +858,29 @@ impl Engine {
                         self.update_gesture_kind(hwnd);
                     }
                 }
+                WinEventKind::MinimizeEnd(hwnd) => {
+                    if !in_self_apply
+                        && !self.paused
+                        && let Some((mon_id, ws)) = self.parked_workspace_hwnds.get(&hwnd).cloned()
+                        && self.active_workspace_for(&mon_id) != ws
+                    {
+                        let _ = self.switch_monitor_workspace(&mon_id, ws, Some(hwnd));
+                    } else if !self.paused && self.active_gesture.is_none() {
+                        self.schedule_reconcile(RECONCILE_DEBOUNCE);
+                    }
+                }
+                WinEventKind::MinimizeStart(hwnd) => {
+                    if !in_self_apply
+                        && !self.parked_workspace_hwnds.contains_key(&hwnd)
+                        && !self.paused
+                        && self.active_gesture.is_none()
+                    {
+                        self.schedule_reconcile(RECONCILE_DEBOUNCE);
+                    }
+                }
                 WinEventKind::Show(_)
                 | WinEventKind::Hide(_)
                 | WinEventKind::Destroy(_)
-                | WinEventKind::MinimizeStart(_)
-                | WinEventKind::MinimizeEnd(_)
                 | WinEventKind::Cloaked(_)
                 | WinEventKind::Uncloaked(_) => {
                     if let WinEventKind::Destroy(hwnd) = ev {
@@ -985,6 +1092,19 @@ impl Engine {
         self.routed_hwnds.remove(&hwnd);
         self.window_sigs.remove(&hwnd);
         self.window_first_seen.remove(&hwnd);
+        if let Some((parked_mon, parked_ws)) = self.parked_workspace_hwnds.remove(&hwnd)
+            && let Some(inactive) = self.inactive_workspaces.get_mut(&(parked_mon, parked_ws))
+        {
+            if let Some(slot) = inactive.hwnd_to_slot.remove(&hwnd) {
+                inactive.slot_to_hwnd.remove(&slot);
+                remove_slot_from_tree(&mut inactive.monitor.tree, slot, self.config.settings.layout);
+            }
+            inactive.floated_hwnds.remove(&hwnd);
+            inactive.monitor.last_placements.remove(&hwnd);
+            if inactive.last_focused_hwnd == Some(hwnd) {
+                inactive.last_focused_hwnd = None;
+            }
+        }
         if let Some(slot) = self.hwnd_to_slot.remove(&hwnd) {
             self.slot_to_hwnd.remove(&slot);
         }
@@ -1040,8 +1160,22 @@ impl Engine {
             self.fullscreen_suppressed = false;
         }
 
-        let windows = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+        let raw_windows = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
         let now = Instant::now();
+
+        // 1. Native Windows 11 Virtual Desktop sync via documented IVirtualDesktopManager COM.
+        self.sync_native_virtual_desktop(&raw_windows);
+        self.prune_dead_parked_windows();
+
+        // Filter strictly to windows on the active native Windows 11 Virtual Desktop and not parked
+        // on an inactive numbered workspace.
+        let windows: Vec<WindowInfo> = raw_windows
+            .into_iter()
+            .filter(|w| {
+                self.virtual_desktops.is_window_on_current_desktop(w.hwnd)
+                    && !self.parked_workspace_hwnds.contains_key(&w.hwnd)
+            })
+            .collect();
         let live_set: HashSet<u32> = windows.iter().map(|w| w.hwnd).collect();
 
         // Update signatures and first-seen timestamps for smarter min-size grace & session persistence.
@@ -1072,44 +1206,152 @@ impl Engine {
             self.hwnd_to_monitor.remove(&h);
         }
 
-        // One-time app routing rules (`[[rules]] monitor = "..."`) on newly discovered windows.
+        // One-time app routing (`[[rules]] monitor/workspace`) + Cross-relaunch Window Memory recall.
         let mut routed_any = false;
+        let mut parked_new_hwnds: HashSet<u32> = HashSet::new();
         let active_displays_clone = self.displays.clone();
         for win in &windows {
+            if self.routed_hwnds.contains(&win.hwnd) {
+                continue;
+            }
             if win.eligibility != WindowEligibility::Tileable
-                || self.manual_floats.contains(&win.hwnd)
-                || self.routed_hwnds.contains(&win.hwnd)
+                && win.eligibility != WindowEligibility::RuleFloat
             {
                 continue;
             }
-            if let Some(target_needle) = self.config.route_monitor_for(
+            let explicit_mon = self
+                .config
+                .route_monitor_for(&win.exe, &win.class, &win.title, win.aumid.as_deref())
+                .map(str::to_owned);
+            let explicit_ws = self.config.route_workspace_for(
                 &win.exe,
                 &win.class,
                 &win.title,
                 win.aumid.as_deref(),
-            ) {
-                self.routed_hwnds.insert(win.hwnd);
-                if let Some(dest) = find_display_by_query(&active_displays_clone, target_needle)
-                    && win.monitor_id.as_deref() != Some(dest.id.as_str())
-                {
+            );
+            let explicit_rule = self
+                .config
+                .rule_for(&win.exe, &win.class, &win.title, win.aumid.as_deref());
+
+            let mut target_mon_id: Option<String> = explicit_mon
+                .as_deref()
+                .and_then(|needle| find_display_by_query(&active_displays_clone, needle))
+                .map(|d| d.id.clone());
+            let mut target_ws: Option<u8> = explicit_ws;
+            let mut recalled_float = false;
+            let mut recalled_pin = false;
+            let mut recalled_frame: Option<Rect> = None;
+
+            // If no explicit routing rule claimed this window and it wasn't hydrated from session.json,
+            // check durable cross-relaunch WindowMemory.
+            if target_mon_id.is_none()
+                && target_ws.is_none()
+                && explicit_rule.is_none()
+                && self.config.settings.window_memory
+                && !self.original_frames.contains_key(&win.hwnd)
+                && !self.manual_floats.contains(&win.hwnd)
+                && let Some(app_key) = normalize_app_key(&win.exe, win.aumid.as_deref())
+            {
+                let claimed = self.claimed_memory_indices.entry(app_key.clone()).or_default();
+                if let Some((idx, remembered)) = self.window_memory.match_window(
+                    &app_key,
+                    Some(&win.title),
+                    win.visible_rect,
+                    claimed,
+                ) {
+                    claimed.insert(idx);
+                    if active_displays_clone.iter().any(|d| d.id == remembered.monitor_id) {
+                        target_mon_id = Some(remembered.monitor_id.clone());
+                    }
+                    if self.config.settings.workspace_mode.is_enabled() {
+                        target_ws = Some(remembered.workspace);
+                    }
+                    recalled_float = remembered.floating;
+                    recalled_pin = remembered.pinned;
+                    recalled_frame = Some(remembered.frame);
                     sw_log!(
-                        "routing {} ({:#x}) -> {}",
+                        "window-memory recall {} ({:#x}) -> ws={} float={} pin={}",
                         win.exe,
                         win.hwnd,
-                        display_short_name(dest)
+                        remembered.workspace,
+                        remembered.floating,
+                        remembered.pinned
                     );
+                }
+            }
+
+            // Mark seen once so user manual drags/moves are never fought later.
+            self.routed_hwnds.insert(win.hwnd);
+
+            if recalled_pin {
+                self.manual_floats.insert(win.hwnd);
+                if self.pinned_hwnds.insert(win.hwnd) {
+                    let _ = set_window_topmost(win.hwnd, true);
+                }
+            } else if recalled_float {
+                self.manual_floats.insert(win.hwnd);
+            }
+
+            // Resolve monitor ownership if a workspace was specified without an explicit monitor.
+            if target_mon_id.is_none()
+                && let Some(ws) = target_ws
+                && self.config.settings.workspace_mode.is_enabled()
+            {
+                let cur_mon = win.monitor_id.as_deref();
+                target_mon_id = self.owner_monitor_id_for_workspace(ws, cur_mon);
+            }
+
+            // Move across monitor if destination differs from current monitor.
+            if let Some(dest_id) = target_mon_id.as_deref()
+                && let Some(dest) = active_displays_clone.iter().find(|d| d.id == dest_id)
+                && win.monitor_id.as_deref() != Some(dest.id.as_str())
+            {
+                sw_log!(
+                    "routing {} ({:#x}) -> {}",
+                    win.exe,
+                    win.hwnd,
+                    display_short_name(dest)
+                );
+                let target_rect = if let Some(rf) = recalled_frame
+                    && (recalled_float || recalled_pin)
+                {
+                    crate::core::geometry::onto_displays(rf, &[dest.work_area], dest.work_area)
+                } else {
                     let spacing = self
                         .config
                         .spacing_for_monitor(&dest.friendly_name, &dest.id, dest.is_builtin)
                         .scaled(dest.scale());
-                    let target_rect = spacing.single(spacing.usable(dest.work_area));
-                    self.self_apply_until = Some(now + SELF_APPLY_GRACE);
-                    let res = apply_placements(&[(win.hwnd, target_rect)], dest.dpi, true, false);
-                    self.record_access_denied(&res);
-                    self.home_monitor.insert(win.hwnd, dest.id.clone());
-                    self.hwnd_to_monitor.insert(win.hwnd, dest.id.clone());
-                    routed_any = true;
-                }
+                    spacing.single(spacing.usable(dest.work_area))
+                };
+                self.self_apply_until = Some(now + SELF_APPLY_GRACE);
+                let res = apply_placements(&[(win.hwnd, target_rect)], dest.dpi, true, false);
+                self.record_access_denied(&res);
+                self.home_monitor.insert(win.hwnd, dest.id.clone());
+                self.hwnd_to_monitor.insert(win.hwnd, dest.id.clone());
+                routed_any = true;
+            }
+
+            // If routed to an inactive numbered workspace (and not pinned), park it cleanly there!
+            if let Some(ws) = target_ws
+                && self.config.settings.workspace_mode.is_enabled()
+                && !self.pinned_hwnds.contains(&win.hwnd)
+                && let Some(dest_mon) = target_mon_id
+                    .as_deref()
+                    .or(win.monitor_id.as_deref())
+                    .map(str::to_owned)
+                && self.active_workspace_for(&dest_mon) != ws
+            {
+                self.original_frames
+                    .entry(win.hwnd)
+                    .or_insert(win.visible_rect);
+                self.park_hwnd_into_inactive_workspace(
+                    win.hwnd,
+                    &dest_mon,
+                    ws,
+                    self.manual_floats.contains(&win.hwnd),
+                );
+                parked_new_hwnds.insert(win.hwnd);
+                routed_any = true;
             }
         }
         if routed_any {
@@ -1148,6 +1390,7 @@ impl Engine {
                 || self.pinned_hwnds.contains(&win.hwnd)
                 || self.is_in_scratchpad(win.hwnd)
                 || self.access_denied_hwnds.contains(&win.hwnd)
+                || parked_new_hwnds.contains(&win.hwnd)
             {
                 continue;
             }
@@ -1239,7 +1482,10 @@ impl Engine {
         } else {
             self.settle_retries = 0;
         }
-        if state_mutated {
+        if self.config.settings.window_memory {
+            self.record_window_memory(&windows);
+        }
+        if state_mutated || self.window_memory_dirty {
             self.mark_session_dirty();
         }
     }
@@ -2121,6 +2367,106 @@ impl Engine {
                 }
             }
             "fullscreen" => self.cmd_toggle_fullscreen(),
+            "workspace" | "ws" => {
+                let sub = parts.get(1).copied().unwrap_or("list");
+                match sub.to_ascii_lowercase().as_str() {
+                    "list" | "status" => CommandReply {
+                        ok: true,
+                        message: "workspaces".into(),
+                        data: Some(self.agent_workspaces_json()),
+                        request_quit: false,
+                        reload_hotkeys: false,
+                        ui_command: None,
+                        hud: None,
+                    },
+                    "switch" | "focus" => {
+                        let Some(arg) = parts.get(2).copied() else {
+                            return CommandReply::err("usage: workspace switch <1..10|next|prev|back-and-forth>");
+                        };
+                        self.cmd_workspace_switch_arg(arg)
+                    }
+                    "next" => self.cmd_workspace_step(true),
+                    "prev" | "previous" => self.cmd_workspace_step(false),
+                    "back-and-forth" | "last" => self.cmd_workspace_back_and_forth(),
+                    "move" | "send" => {
+                        let Some(arg) = parts.get(2).copied() else {
+                            return CommandReply::err("usage: workspace move <1..10|next|prev> [--follow]");
+                        };
+                        let follow = parts.iter().any(|p| p.eq_ignore_ascii_case("--follow"))
+                            || self.config.settings.workspace_move_follows;
+                        let Some(hwnd) = self.target_hwnd() else {
+                            return CommandReply::err("no focused window");
+                        };
+                        self.cmd_workspace_move_arg(hwnd, arg, follow)
+                    }
+                    other => self.cmd_workspace_switch_arg(other),
+                }
+            }
+            "switch" => {
+                let Some(arg) = parts.get(1).copied() else {
+                    return CommandReply::err("usage: switch <1..10|next|prev|back-and-forth>");
+                };
+                self.cmd_workspace_switch_arg(arg)
+            }
+            "workspaces" => CommandReply {
+                ok: true,
+                message: "workspaces".into(),
+                data: Some(self.agent_workspaces_json()),
+                request_quit: false,
+                reload_hotkeys: false,
+                ui_command: None,
+                hud: None,
+            },
+            "move-next-monitor" => {
+                let Some(hwnd) = self.target_hwnd() else {
+                    return CommandReply::err("no focused window");
+                };
+                self.cmd_move_next_monitor_hwnd(hwnd)
+            }
+            "memory" => {
+                let sub = parts.get(1).copied().unwrap_or("status");
+                match sub.to_ascii_lowercase().as_str() {
+                    "clear" | "reset" => {
+                        let msg = self.clear_window_memory();
+                        CommandReply::ok(msg)
+                    }
+                    _ => CommandReply {
+                        ok: true,
+                        message: format!(
+                            "{} remembered app(s), {} window(s)",
+                            self.window_memory.app_count(),
+                            self.window_memory.window_count()
+                        ),
+                        data: Some(serde_json::json!({
+                            "ok": true,
+                            "enabled": self.config.settings.window_memory,
+                            "apps": self.window_memory.app_count(),
+                            "windows": self.window_memory.window_count(),
+                            "path": config::window_memory_path(),
+                        })),
+                        request_quit: false,
+                        reload_hotkeys: false,
+                        ui_command: None,
+                        hud: None,
+                    },
+                }
+            }
+            "overlay-cards" => {
+                let cards = self.overlay_cards_snapshot();
+                CommandReply {
+                    ok: true,
+                    message: format!("{} overlay card(s)", cards.len()),
+                    data: Some(serde_json::json!({
+                        "ok": true,
+                        "enabled": self.config.labs.window_overlay,
+                        "cards": cards.len(),
+                    })),
+                    request_quit: false,
+                    reload_hotkeys: false,
+                    ui_command: None,
+                    hud: None,
+                }
+            }
             "reload" => self.cmd_reload(),
             "ui" | "toggle-ui" => {
                 let mut reply = CommandReply::ok("toggled SpaceWin panel");
@@ -3000,6 +3346,907 @@ impl Engine {
                 let _ = focus_window(e.hwnd);
             }
         }
+        self.unpark_all_workspace_windows();
+        if self.window_memory_dirty {
+            self.window_memory_dirty = false;
+            let _ = save_window_memory(&config::window_memory_path(), &self.window_memory);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Native Windows 11 Virtual Desktops (#1), Numbered Workspaces (#4),
+    // Cross-Relaunch Window Memory (#2), and Hold-Alt+Shift Overlay (#3)
+    // -----------------------------------------------------------------------
+
+    fn active_displays_ordered(&self) -> Vec<DisplayInfo> {
+        let mut active: Vec<DisplayInfo> = self
+            .displays
+            .iter()
+            .filter(|d| {
+                !self
+                    .config
+                    .ignores_monitor(&d.friendly_name, &d.id, d.is_builtin)
+            })
+            .cloned()
+            .collect();
+        // Primary display is always index 0 (owns workspaces 1..5 in Spaceman mode).
+        active.sort_by_key(|d| (!d.is_primary, d.bounds.x, d.bounds.y));
+        active
+    }
+
+    fn ensure_default_active_workspaces(&mut self) {
+        let ordered = self.active_displays_ordered();
+        let total = ordered.len();
+        let mode = self.config.settings.workspace_mode;
+        for (idx, disp) in ordered.iter().enumerate() {
+            self.active_workspaces.entry(disp.id.clone()).or_insert_with(|| {
+                default_workspace_for_monitor_index(mode, idx, total)
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn active_workspace_for(&self, monitor_id: &str) -> u8 {
+        if !self.config.settings.workspace_mode.is_enabled() {
+            return 1;
+        }
+        if let Some(&ws) = self.active_workspaces.get(monitor_id) {
+            return ws;
+        }
+        let ordered = self.active_displays_ordered();
+        let idx = ordered
+            .iter()
+            .position(|d| d.id == monitor_id)
+            .unwrap_or(0);
+        default_workspace_for_monitor_index(self.config.settings.workspace_mode, idx, ordered.len())
+    }
+
+    #[must_use]
+    pub fn workspaces_for_monitor(&self, monitor_id: &str) -> Vec<u8> {
+        let ordered = self.active_displays_ordered();
+        let idx = ordered
+            .iter()
+            .position(|d| d.id == monitor_id)
+            .unwrap_or(0);
+        workspaces_for_monitor_index(self.config.settings.workspace_mode, idx, ordered.len())
+    }
+
+    #[must_use]
+    pub fn occupied_workspaces_for_monitor(&self, monitor_id: &str) -> Vec<u8> {
+        let mut set = BTreeSet::new();
+        let cur_ws = self.active_workspace_for(monitor_id);
+        let cur_has_windows = self
+            .monitors
+            .get(monitor_id)
+            .is_some_and(|m| !m.tree.is_empty())
+            || self.manual_floats.iter().any(|h| {
+                !self.pinned_hwnds.contains(h)
+                    && self
+                        .hwnd_to_monitor
+                        .get(h)
+                        .is_some_and(|m| m == monitor_id)
+            });
+        if cur_has_windows {
+            set.insert(cur_ws);
+        }
+        for ((mon_id, ws), st) in &self.inactive_workspaces {
+            if mon_id == monitor_id
+                && (!st.hwnd_to_slot.is_empty() || !st.floated_hwnds.is_empty())
+            {
+                set.insert(*ws);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn owner_monitor_id_for_workspace(
+        &self,
+        ws: u8,
+        focused_mon_id: Option<&str>,
+    ) -> Option<String> {
+        let ordered = self.active_displays_ordered();
+        if ordered.is_empty() {
+            return None;
+        }
+        let focused_idx = focused_mon_id
+            .and_then(|id| ordered.iter().position(|d| d.id == id))
+            .unwrap_or(0);
+        let target_idx = owner_monitor_index(
+            self.config.settings.workspace_mode,
+            ws,
+            focused_idx,
+            ordered.len(),
+        );
+        ordered.get(target_idx).map(|d| d.id.clone())
+    }
+
+    fn sync_native_virtual_desktop(&mut self, raw_windows: &[WindowInfo]) {
+        if !self.virtual_desktops.is_available() {
+            return;
+        }
+        let live_hwnds: Vec<u32> = raw_windows.iter().map(|w| w.hwnd).collect();
+        let detected = self
+            .virtual_desktops
+            .detect_current_desktop(&live_hwnds, &self.active_virtual_desktop);
+        if detected == self.active_virtual_desktop {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.active_virtual_desktop, detected.clone());
+        // First detection on startup upgrades "default" in-place without wiping hydrated state.
+        if prev == DEFAULT_DESKTOP_ID && self.virtual_desktop_snapshots.is_empty() {
+            sw_log!("bound initial native Windows 11 Virtual Desktop: {detected}");
+            return;
+        }
+        sw_log!("native Windows 11 Virtual Desktop changed: {prev} -> {detected}");
+        let outgoing = DesktopSnapshot {
+            monitors: std::mem::take(&mut self.monitors),
+            hwnd_to_slot: std::mem::take(&mut self.hwnd_to_slot),
+            slot_to_hwnd: std::mem::take(&mut self.slot_to_hwnd),
+            hwnd_to_monitor: std::mem::take(&mut self.hwnd_to_monitor),
+            active_workspaces: std::mem::take(&mut self.active_workspaces),
+            previous_workspaces: std::mem::take(&mut self.previous_workspaces),
+            inactive_workspaces: std::mem::take(&mut self.inactive_workspaces),
+            parked_workspace_hwnds: std::mem::take(&mut self.parked_workspace_hwnds),
+            last_focused_hwnd: self.last_focused_hwnd.take(),
+        };
+        self.virtual_desktop_snapshots.insert(prev, outgoing);
+        if let Some(incoming) = self.virtual_desktop_snapshots.remove(&detected) {
+            self.monitors = incoming.monitors;
+            self.hwnd_to_slot = incoming.hwnd_to_slot;
+            self.slot_to_hwnd = incoming.slot_to_hwnd;
+            self.hwnd_to_monitor = incoming.hwnd_to_monitor;
+            self.active_workspaces = incoming.active_workspaces;
+            self.previous_workspaces = incoming.previous_workspaces;
+            self.inactive_workspaces = incoming.inactive_workspaces;
+            self.parked_workspace_hwnds = incoming.parked_workspace_hwnds;
+            self.last_focused_hwnd = incoming.last_focused_hwnd;
+        }
+        self.ensure_default_active_workspaces();
+    }
+
+    fn prune_dead_parked_windows(&mut self) {
+        let dead: Vec<u32> = self
+            .parked_workspace_hwnds
+            .keys()
+            .copied()
+            .filter(|&h| !is_window_alive(h))
+            .collect();
+        for h in dead {
+            if let Some((mon_id, ws)) = self.parked_workspace_hwnds.remove(&h)
+                && let Some(st) = self.inactive_workspaces.get_mut(&(mon_id, ws))
+            {
+                if let Some(slot) = st.hwnd_to_slot.remove(&h) {
+                    st.slot_to_hwnd.remove(&slot);
+                    remove_slot_from_tree(&mut st.monitor.tree, slot, self.config.settings.layout);
+                }
+                st.floated_hwnds.remove(&h);
+                if st.last_focused_hwnd == Some(h) {
+                    st.last_focused_hwnd = None;
+                }
+            }
+        }
+    }
+
+    fn park_hwnd_into_inactive_workspace(
+        &mut self,
+        hwnd: u32,
+        monitor_id: &str,
+        ws: u8,
+        is_float: bool,
+    ) {
+        // Detach from active monitor tree if currently tiled.
+        if let Some(slot) = self.hwnd_to_slot.remove(&hwnd) {
+            self.slot_to_hwnd.remove(&slot);
+            if let Some(old_mon) = self.hwnd_to_monitor.get(&hwnd).cloned()
+                && let Some(mon) = self.monitors.get_mut(&old_mon)
+            {
+                remove_slot_from_tree(&mut mon.tree, slot, self.config.settings.layout);
+                if mon.monocle_hwnd == Some(hwnd) {
+                    mon.monocle_hwnd = None;
+                }
+                mon.last_placements.remove(&hwnd);
+            }
+        }
+        self.hwnd_to_monitor.remove(&hwnd);
+
+        let entry = self
+            .inactive_workspaces
+            .entry((monitor_id.to_owned(), ws))
+            .or_default();
+        if is_float {
+            entry.floated_hwnds.insert(hwnd);
+        } else {
+            let slot = SlotId(self.next_slot_id);
+            self.next_slot_id += 1;
+            entry.hwnd_to_slot.insert(hwnd, slot);
+            entry.slot_to_hwnd.insert(slot, hwnd);
+            let mut slots = entry.monitor.tree.slots();
+            slots.push(slot);
+            let _ = entry.monitor.tree.sync_near(
+                Axis::Horizontal,
+                &slots,
+                None,
+                self.config.settings.layout,
+                Rect::new(0, 0, 1920, 1080),
+            );
+        }
+        entry.last_focused_hwnd = Some(hwnd);
+        self.parked_workspace_hwnds
+            .insert(hwnd, (monitor_id.to_owned(), ws));
+        self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE + Duration::from_millis(120));
+        let _ = park_workspace_window(hwnd);
+    }
+
+    fn unpark_all_workspace_windows(&mut self) {
+        let mut all_parked: Vec<u32> = self.parked_workspace_hwnds.drain().map(|(h, _)| h).collect();
+        self.inactive_workspaces.clear();
+        for snap in self.virtual_desktop_snapshots.values_mut() {
+            all_parked.extend(snap.parked_workspace_hwnds.drain().map(|(h, _)| h));
+            snap.inactive_workspaces.clear();
+        }
+        for hwnd in all_parked {
+            let _ = unpark_workspace_window(hwnd);
+        }
+    }
+
+    pub fn switch_monitor_workspace(
+        &mut self,
+        monitor_id: &str,
+        target_ws: u8,
+        focus_override: Option<u32>,
+    ) -> CommandReply {
+        if !self.config.settings.workspace_mode.is_enabled() {
+            return CommandReply::err("workspaces are disabled in config (settings.workspace_mode = \"disabled\")");
+        }
+        let Some(ws) = normalize_workspace_id(target_ws) else {
+            return CommandReply::err(format!("workspace must be 1..=10 (got {target_ws})"));
+        };
+        let Some(display) = self.displays.iter().find(|d| d.id == monitor_id).cloned() else {
+            return CommandReply::err("target monitor not found");
+        };
+
+        self.ensure_default_active_workspaces();
+        let current_ws = self.active_workspace_for(monitor_id);
+        let mon_name = display_short_name(&display).to_owned();
+
+        if current_ws == ws {
+            // Even if already active, focus a tile on this monitor (matching Spaceman's Alt+6 cross-display focus!).
+            if let Some(h) = focus_override.or_else(|| self.preferred_focus_on_monitor(monitor_id)) {
+                let _ = focus_window(h);
+                self.record_focus(h);
+            }
+            let glyph = self.hud_layout_glyph();
+            return CommandReply::ok(format!("workspace {ws} ({mon_name})")).with_hud(
+                format!("Workspace {ws}"),
+                Some(self.workspace_strip_subtitle(monitor_id, ws)),
+                HudTone::Sky,
+                glyph,
+            );
+        }
+
+        // Snapshot live floats on this monitor (excluding pinned windows, which follow every workspace!).
+        let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+        let active_floats_on_mon: HashSet<u32> = live
+            .iter()
+            .filter(|w| {
+                w.monitor_id.as_deref() == Some(monitor_id)
+                    && self.manual_floats.contains(&w.hwnd)
+                    && !self.pinned_hwnds.contains(&w.hwnd)
+                    && !self.is_in_scratchpad(w.hwnd)
+                    && !self.parked_workspace_hwnds.contains_key(&w.hwnd)
+            })
+            .map(|w| w.hwnd)
+            .collect();
+
+        // 1. Save outgoing active workspace state for `monitor_id`.
+        let out_mon = self.monitors.remove(monitor_id).unwrap_or_default();
+        let mut out_h2s = HashMap::new();
+        let mut out_s2h = HashMap::new();
+        let out_tiled: Vec<u32> = self
+            .hwnd_to_monitor
+            .iter()
+            .filter(|(_, mid)| mid.as_str() == monitor_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &out_tiled {
+            self.hwnd_to_monitor.remove(h);
+            if let Some(slot) = self.hwnd_to_slot.remove(h) {
+                self.slot_to_hwnd.remove(&slot);
+                out_h2s.insert(*h, slot);
+                out_s2h.insert(slot, *h);
+            }
+        }
+        let out_focused = self
+            .target_hwnd()
+            .filter(|h| out_h2s.contains_key(h) || active_floats_on_mon.contains(h));
+
+        let mut outgoing = InactiveWorkspaceState {
+            monitor: out_mon,
+            hwnd_to_slot: out_h2s,
+            slot_to_hwnd: out_s2h,
+            floated_hwnds: active_floats_on_mon.clone(),
+            last_focused_hwnd: out_focused,
+        };
+        let to_park: Vec<u32> = outgoing
+            .hwnd_to_slot
+            .keys()
+            .copied()
+            .chain(outgoing.floated_hwnds.iter().copied())
+            .collect();
+
+        // 2. Load incoming workspace state for `(monitor_id, ws)`.
+        let mut incoming = self
+            .inactive_workspaces
+            .remove(&(monitor_id.to_owned(), ws))
+            .unwrap_or_default();
+        incoming.hwnd_to_slot.retain(|&h, _| is_window_alive(h));
+        incoming.slot_to_hwnd.retain(|_, &mut h| is_window_alive(h));
+        incoming.floated_hwnds.retain(|&h| is_window_alive(h));
+
+        // 3. Atomic swap with grace window so our own SW_SHOWMINNOACTIVE / SW_RESTORE events never churn trees.
+        self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE + Duration::from_millis(200));
+
+        // Record outgoing parked windows first.
+        for &h in &to_park {
+            self.parked_workspace_hwnds
+                .insert(h, (monitor_id.to_owned(), current_ws));
+        }
+        if !outgoing.hwnd_to_slot.is_empty()
+            || !outgoing.floated_hwnds.is_empty()
+            || !outgoing.monitor.tree.is_empty()
+        {
+            outgoing.monitor.last_placements.clear();
+            self.inactive_workspaces
+                .insert((monitor_id.to_owned(), current_ws), outgoing);
+        }
+
+        // Restore incoming windows into live maps.
+        let mut to_unpark: Vec<u32> = Vec::new();
+        for (&h, &slot) in &incoming.hwnd_to_slot {
+            self.parked_workspace_hwnds.remove(&h);
+            self.hwnd_to_slot.insert(h, slot);
+            self.slot_to_hwnd.insert(slot, h);
+            self.hwnd_to_monitor.insert(h, monitor_id.to_owned());
+            to_unpark.push(h);
+        }
+        for &h in &incoming.floated_hwnds {
+            self.parked_workspace_hwnds.remove(&h);
+            self.manual_floats.insert(h);
+            self.hwnd_to_monitor.insert(h, monitor_id.to_owned());
+            to_unpark.push(h);
+        }
+        self.monitors.insert(monitor_id.to_owned(), incoming.monitor);
+        self.previous_workspaces
+            .insert(monitor_id.to_owned(), current_ws);
+        self.active_workspaces.insert(monitor_id.to_owned(), ws);
+
+        // Unpark incoming BEFORE parking outgoing to minimize flicker.
+        for &h in &to_unpark {
+            let _ = unpark_workspace_window(h);
+        }
+        for &h in &to_park {
+            let _ = park_workspace_window(h);
+        }
+
+        if !self.paused {
+            self.reconcile_all(true);
+        }
+
+        let next_focus = focus_override
+            .or(incoming.last_focused_hwnd)
+            .filter(|&h| is_window_alive(h) && !self.parked_workspace_hwnds.contains_key(&h))
+            .or_else(|| self.preferred_focus_on_monitor(monitor_id));
+        if let Some(h) = next_focus {
+            let _ = focus_window(h);
+            self.record_focus(h);
+            if let Some(rect) = self
+                .monitors
+                .get(monitor_id)
+                .and_then(|m| m.last_placements.get(&h))
+                .copied()
+            {
+                self.maybe_warp_pointer(rect, None, Some(monitor_id));
+            }
+        }
+        self.mark_session_dirty();
+
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(format!("switched {mon_name} to workspace {ws}")).with_hud(
+            format!("Workspace {ws}"),
+            Some(self.workspace_strip_subtitle(monitor_id, ws)),
+            HudTone::Sky,
+            glyph,
+        )
+    }
+
+    fn preferred_focus_on_monitor(&self, monitor_id: &str) -> Option<u32> {
+        let mon = self.monitors.get(monitor_id)?;
+        if let Some(mh) = mon.monocle_hwnd {
+            return Some(mh);
+        }
+        if let Some(slot) = mon.last_focused_slot
+            && let Some(&h) = self.slot_to_hwnd.get(&slot)
+        {
+            return Some(h);
+        }
+        mon.tree
+            .slots()
+            .into_iter()
+            .find_map(|s| self.slot_to_hwnd.get(&s).copied())
+    }
+
+    fn workspace_strip_subtitle(&self, monitor_id: &str, active_ws: u8) -> String {
+        let lane = self.workspaces_for_monitor(monitor_id);
+        let occupied = self.occupied_workspaces_for_monitor(monitor_id);
+        let mon_name = self
+            .displays
+            .iter()
+            .find(|d| d.id == monitor_id)
+            .map(display_short_name)
+            .unwrap_or("Display");
+        let strip: Vec<String> = lane
+            .iter()
+            .map(|&w| {
+                let lbl = workspace_key_label(w);
+                if w == active_ws {
+                    format!("[{lbl}]")
+                } else if occupied.contains(&w) {
+                    format!("{lbl}·")
+                } else {
+                    lbl.to_owned()
+                }
+            })
+            .collect();
+        format!("{mon_name} · {}", strip.join(" "))
+    }
+
+    fn focused_monitor_id(&self) -> Option<String> {
+        self.target_hwnd()
+            .and_then(|h| self.hwnd_to_monitor.get(&h).cloned())
+            .or_else(|| {
+                cursor_pos()
+                    .and_then(|(x, y)| display_at_point(&self.displays, x, y))
+                    .map(|d| d.id.clone())
+            })
+            .or_else(|| self.active_displays_ordered().first().map(|d| d.id.clone()))
+    }
+
+    fn cmd_workspace_switch_arg(&mut self, arg: &str) -> CommandReply {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "next" => self.cmd_workspace_step(true),
+            "prev" | "previous" => self.cmd_workspace_step(false),
+            "back-and-forth" | "last" => self.cmd_workspace_back_and_forth(),
+            other => match parse_workspace_id(other) {
+                Some(ws) => self.cmd_workspace_switch(ws),
+                None => CommandReply::err(format!("invalid workspace {other:?} (expected 1..=10, next, prev, or back-and-forth)")),
+            },
+        }
+    }
+
+    pub fn cmd_workspace_switch(&mut self, ws: u8) -> CommandReply {
+        let focused_mon = self.focused_monitor_id();
+        let Some(mon_id) = self.owner_monitor_id_for_workspace(ws, focused_mon.as_deref()) else {
+            return CommandReply::err("no active display");
+        };
+        self.switch_monitor_workspace(&mon_id, ws, None)
+    }
+
+    pub fn cmd_workspace_step(&mut self, forward: bool) -> CommandReply {
+        let Some(mon_id) = self.focused_monitor_id() else {
+            return CommandReply::err("no active display");
+        };
+        let ordered = self.workspaces_for_monitor(&mon_id);
+        let current = self.active_workspace_for(&mon_id);
+        let Some(target) = step_workspace(&ordered, current, forward) else {
+            return CommandReply::ok(format!("already at workspace boundary ({current})"));
+        };
+        self.switch_monitor_workspace(&mon_id, target, None)
+    }
+
+    pub fn cmd_workspace_back_and_forth(&mut self) -> CommandReply {
+        let Some(mon_id) = self.focused_monitor_id() else {
+            return CommandReply::err("no active display");
+        };
+        let Some(&prev) = self.previous_workspaces.get(&mon_id) else {
+            return CommandReply::err("no previous workspace on active monitor");
+        };
+        self.switch_monitor_workspace(&mon_id, prev, None)
+    }
+
+    fn cmd_workspace_move_arg(&mut self, hwnd: u32, arg: &str, follow: bool) -> CommandReply {
+        let cur_mon = self
+            .hwnd_to_monitor
+            .get(&hwnd)
+            .cloned()
+            .or_else(|| self.focused_monitor_id());
+        let target_ws = match arg.trim().to_ascii_lowercase().as_str() {
+            "next" => {
+                let Some(mon_id) = cur_mon.as_deref() else {
+                    return CommandReply::err("no active display");
+                };
+                let lane = self.workspaces_for_monitor(mon_id);
+                let cur = self.active_workspace_for(mon_id);
+                let Some(next) = step_workspace(&lane, cur, true) else {
+                    return CommandReply::ok("already on last workspace");
+                };
+                next
+            }
+            "prev" | "previous" => {
+                let Some(mon_id) = cur_mon.as_deref() else {
+                    return CommandReply::err("no active display");
+                };
+                let lane = self.workspaces_for_monitor(mon_id);
+                let cur = self.active_workspace_for(mon_id);
+                let Some(prev) = step_workspace(&lane, cur, false) else {
+                    return CommandReply::ok("already on first workspace");
+                };
+                prev
+            }
+            other => match parse_workspace_id(other) {
+                Some(ws) => ws,
+                None => return CommandReply::err(format!("invalid workspace {other:?}")),
+            },
+        };
+        self.cmd_workspace_move_hwnd(hwnd, target_ws, follow)
+    }
+
+    pub fn cmd_workspace_move_hwnd(
+        &mut self,
+        hwnd: u32,
+        target_ws: u8,
+        follow: bool,
+    ) -> CommandReply {
+        if !self.config.settings.workspace_mode.is_enabled() {
+            return CommandReply::err("workspaces are disabled in config");
+        }
+        let Some(ws) = normalize_workspace_id(target_ws) else {
+            return CommandReply::err(format!("invalid workspace {target_ws}"));
+        };
+        if self.pinned_hwnds.contains(&hwnd) {
+            return CommandReply::err("unpin window before moving it to a specific workspace");
+        }
+        let src_mon = self
+            .hwnd_to_monitor
+            .get(&hwnd)
+            .cloned()
+            .or_else(|| self.focused_monitor_id());
+        let Some(dest_mon_id) = self.owner_monitor_id_for_workspace(ws, src_mon.as_deref()) else {
+            return CommandReply::err("no destination monitor");
+        };
+        let Some(dest_disp) = self.displays.iter().find(|d| d.id == dest_mon_id).cloned() else {
+            return CommandReply::err("destination display unavailable");
+        };
+
+        let is_float = self.manual_floats.contains(&hwnd);
+        let dest_active_ws = self.active_workspace_for(&dest_mon_id);
+
+        if src_mon.as_deref() == Some(dest_mon_id.as_str()) && dest_active_ws == ws {
+            return CommandReply::ok(format!("window already on workspace {ws}"));
+        }
+
+        // Move window frame onto destination monitor if crossing displays.
+        if src_mon.as_deref() != Some(dest_mon_id.as_str()) {
+            let spacing = self
+                .config
+                .spacing_for_monitor(&dest_disp.friendly_name, &dest_disp.id, dest_disp.is_builtin)
+                .scaled(dest_disp.scale());
+            let target_rect = spacing.single(spacing.usable(dest_disp.work_area));
+            self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE);
+            let _ = apply_placements(&[(hwnd, target_rect)], dest_disp.dpi, true, false);
+            self.home_monitor.insert(hwnd, dest_mon_id.clone());
+        }
+
+        if dest_active_ws == ws {
+            // Destination workspace is currently visible on `dest_mon_id` — detach from old and tile immediately!
+            if let Some(old_slot) = self.hwnd_to_slot.remove(&hwnd) {
+                self.slot_to_hwnd.remove(&old_slot);
+                if let Some(old_mon) = src_mon.as_deref()
+                    && let Some(m) = self.monitors.get_mut(old_mon)
+                {
+                    remove_slot_from_tree(&mut m.tree, old_slot, self.config.settings.layout);
+                    if m.monocle_hwnd == Some(hwnd) {
+                        m.monocle_hwnd = None;
+                    }
+                }
+            }
+            self.hwnd_to_monitor.insert(hwnd, dest_mon_id.clone());
+            if !self.paused {
+                self.reconcile_all(true);
+            }
+            if follow {
+                let _ = focus_window(hwnd);
+                self.record_focus(hwnd);
+            }
+        } else {
+            self.park_hwnd_into_inactive_workspace(hwnd, &dest_mon_id, ws, is_float);
+            if follow {
+                return self.switch_monitor_workspace(&dest_mon_id, ws, Some(hwnd));
+            }
+            if !self.paused {
+                self.reconcile_all(true);
+            }
+        }
+        self.mark_session_dirty();
+
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(format!("moved window to workspace {ws}")).with_hud(
+            format!("Sent to WS {ws}"),
+            Some(display_short_name(&dest_disp).to_owned()),
+            HudTone::Green,
+            glyph,
+        )
+    }
+
+    pub fn cmd_move_next_monitor_hwnd(&mut self, hwnd: u32) -> CommandReply {
+        let ordered = self.active_displays_ordered();
+        if ordered.len() < 2 {
+            return CommandReply::err("only one active display connected");
+        }
+        let cur_mon = self
+            .hwnd_to_monitor
+            .get(&hwnd)
+            .cloned()
+            .or_else(|| {
+                inspect_single_window(hwnd, &self.config, &self.displays)
+                    .and_then(|w| w.monitor_id)
+            });
+        let cur_idx = cur_mon
+            .as_deref()
+            .and_then(|id| ordered.iter().position(|d| d.id == id))
+            .unwrap_or(0);
+        let next_disp = &ordered[(cur_idx + 1) % ordered.len()];
+        let dest_ws = self.active_workspace_for(&next_disp.id);
+        let spacing = self
+            .config
+            .spacing_for_monitor(&next_disp.friendly_name, &next_disp.id, next_disp.is_builtin)
+            .scaled(next_disp.scale());
+        let target_rect = spacing.single(spacing.usable(next_disp.work_area));
+        if let Some(old_slot) = self.hwnd_to_slot.remove(&hwnd) {
+            self.slot_to_hwnd.remove(&old_slot);
+            if let Some(old_id) = cur_mon.as_deref()
+                && let Some(m) = self.monitors.get_mut(old_id)
+            {
+                remove_slot_from_tree(&mut m.tree, old_slot, self.config.settings.layout);
+                if m.monocle_hwnd == Some(hwnd) {
+                    m.monocle_hwnd = None;
+                }
+            }
+        }
+        self.self_apply_until = Some(Instant::now() + SELF_APPLY_GRACE);
+        let _ = apply_placements(&[(hwnd, target_rect)], next_disp.dpi, true, false);
+        self.home_monitor.insert(hwnd, next_disp.id.clone());
+        self.hwnd_to_monitor.insert(hwnd, next_disp.id.clone());
+        if !self.paused {
+            self.reconcile_all(true);
+        }
+        let _ = focus_window(hwnd);
+        self.record_focus(hwnd);
+        self.mark_session_dirty();
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(format!("moved window to {}", display_short_name(next_disp))).with_hud(
+            format!("Moved -> {}", display_short_name(next_disp)),
+            Some(format!("WS {dest_ws}")),
+            HudTone::Sky,
+            glyph,
+        )
+    }
+
+    pub fn cmd_toggle_fullscreen_hwnd(&mut self, hwnd: u32) -> CommandReply {
+        let Some(mon_id) = self.hwnd_to_monitor.get(&hwnd).cloned() else {
+            return CommandReply::err("target window is not tiled");
+        };
+        let enabled = if let Some(mon) = self.monitors.get_mut(&mon_id) {
+            if mon.monocle_hwnd == Some(hwnd) {
+                mon.monocle_hwnd = None;
+                false
+            } else {
+                mon.monocle_hwnd = Some(hwnd);
+                true
+            }
+        } else {
+            return CommandReply::err("monitor not tracked");
+        };
+        self.reconcile_all(true);
+        let _ = focus_window(hwnd);
+        let glyph = self.hud_layout_glyph();
+        CommandReply::ok(if enabled { "fullscreen layout on" } else { "fullscreen layout off" })
+            .with_hud(
+                if enabled { "Monocle On" } else { "Monocle Off" },
+                None,
+                if enabled { HudTone::Violet } else { HudTone::Sky },
+                glyph,
+            )
+    }
+
+    fn record_window_memory(&mut self, live_windows: &[WindowInfo]) {
+        let mut by_app: HashMap<String, Vec<RememberedWindow>> = HashMap::new();
+        for w in live_windows {
+            let is_tiled = self.hwnd_to_slot.contains_key(&w.hwnd);
+            let is_float = self.manual_floats.contains(&w.hwnd);
+            let is_pinned = self.pinned_hwnds.contains(&w.hwnd);
+            if !is_tiled && !is_float && !is_pinned {
+                continue;
+            }
+            let Some(mon_id) = w.monitor_id.as_deref() else {
+                continue;
+            };
+            let Some(app_key) = normalize_app_key(&w.exe, w.aumid.as_deref()) else {
+                continue;
+            };
+            let ws = self.active_workspace_for(mon_id);
+            let frame = self
+                .monitors
+                .get(mon_id)
+                .and_then(|m| m.last_placements.get(&w.hwnd).copied())
+                .unwrap_or(w.visible_rect);
+            by_app.entry(app_key).or_default().push(RememberedWindow {
+                monitor_id: mon_id.to_owned(),
+                workspace: ws,
+                frame,
+                floating: (is_float || is_pinned) && !is_tiled,
+                pinned: is_pinned,
+                title: (!w.title.trim().is_empty()).then(|| w.title.clone()),
+            });
+        }
+        for (app_key, list) in by_app {
+            if self.window_memory.record_app(&app_key, list) {
+                self.window_memory_dirty = true;
+            }
+        }
+    }
+
+    /// Build live Hold-`Alt+Shift` Window Action Overlay cards for every visible managed/floating window.
+    #[must_use]
+    pub fn overlay_cards_snapshot(&mut self) -> Vec<OverlayCardModel> {
+        let live = snapshot_windows_cached(&self.config, &self.displays, &mut self.proc_cache);
+        let focused = self.target_hwnd();
+        let monitor_count = self.active_displays_ordered().len();
+        let mut cards = Vec::new();
+        for w in live {
+            if !self.virtual_desktops.is_window_on_current_desktop(w.hwnd)
+                || self.parked_workspace_hwnds.contains_key(&w.hwnd)
+            {
+                continue;
+            }
+            let is_tiled = self.hwnd_to_slot.contains_key(&w.hwnd);
+            let is_float = self.manual_floats.contains(&w.hwnd);
+            let is_pinned = self.pinned_hwnds.contains(&w.hwnd);
+            if !is_tiled && !is_float && !is_pinned {
+                continue;
+            }
+            let Some(mon_id) = w.monitor_id.as_deref() else {
+                continue;
+            };
+            let Some(disp) = self.displays.iter().find(|d| d.id == mon_id) else {
+                continue;
+            };
+            let frame = self
+                .monitors
+                .get(mon_id)
+                .and_then(|m| m.last_placements.get(&w.hwnd).copied())
+                .unwrap_or(w.visible_rect);
+            if frame.width < 180 || frame.height < 110 {
+                continue;
+            }
+            let mon_state = self.monitors.get(mon_id);
+            let monocle = mon_state.is_some_and(|m| m.monocle_hwnd == Some(w.hwnd));
+            let tile_count = mon_state.map_or(0, |m| m.tree.slots().len());
+            let ws = self.active_workspace_for(mon_id);
+            let workspaces = self.workspaces_for_monitor(mon_id);
+            let occupied_workspaces = self.occupied_workspaces_for_monitor(mon_id);
+            cards.push(OverlayCardModel {
+                hwnd: w.hwnd,
+                exe: w.exe,
+                title: w.title,
+                frame,
+                dpi: disp.dpi,
+                monitor_id: mon_id.to_owned(),
+                workspace: ws,
+                workspaces,
+                occupied_workspaces,
+                floated: (is_float || is_pinned) && !is_tiled,
+                pinned: is_pinned,
+                monocle,
+                focused: focused == Some(w.hwnd),
+                can_swap_left: is_tiled && tile_count > 1,
+                can_swap_right: is_tiled && tile_count > 1,
+                monitor_count,
+            });
+        }
+        cards
+    }
+
+    pub fn execute_overlay_action(&mut self, action: OverlayAction) -> CommandReply {
+        match action {
+            OverlayAction::MoveWorkspace { hwnd, workspace } => {
+                self.cmd_workspace_move_hwnd(hwnd, workspace, false)
+            }
+            OverlayAction::ToggleFloat(hwnd) => self.toggle_float_hwnd(hwnd),
+            OverlayAction::TogglePin(hwnd) => self.toggle_pin_hwnd(hwnd),
+            OverlayAction::ToggleFullscreen(hwnd) => self.cmd_toggle_fullscreen_hwnd(hwnd),
+            OverlayAction::Swap(hwnd, dir) => {
+                let _ = focus_window(hwnd);
+                self.record_focus(hwnd);
+                self.cmd_move(dir)
+            }
+            OverlayAction::MoveNextMonitor(hwnd) => self.cmd_move_next_monitor_hwnd(hwnd),
+        }
+    }
+
+    #[must_use]
+    pub fn agent_workspaces_json(&self) -> serde_json::Value {
+        let (vd_idx, vd_cnt) = self
+            .virtual_desktops
+            .desktop_ordinal(&self.active_virtual_desktop);
+        let monitors: Vec<serde_json::Value> = self
+            .active_displays_ordered()
+            .into_iter()
+            .map(|d| {
+                let active_ws = self.active_workspace_for(&d.id);
+                let lane = self.workspaces_for_monitor(&d.id);
+                let occupied = self.occupied_workspaces_for_monitor(&d.id);
+                serde_json::json!({
+                    "monitor_id": d.id,
+                    "monitor_name": display_short_name(&d),
+                    "active_workspace": active_ws,
+                    "previous_workspace": self.previous_workspaces.get(&d.id).copied(),
+                    "workspaces": lane,
+                    "occupied_workspaces": occupied,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "workspace_mode": self.config.settings.workspace_mode.as_str(),
+            "parked_windows": self.parked_workspace_hwnds.len(),
+            "virtual_desktop": {
+                "id": self.active_virtual_desktop,
+                "index": vd_idx,
+                "count": vd_cnt,
+                "com_available": self.virtual_desktops.is_available(),
+                "tracked_desktops": self.virtual_desktop_snapshots.len() + 1,
+            },
+            "monitors": monitors,
+        })
+    }
+
+    pub fn cycle_workspace_mode(&mut self) -> (String, bool) {
+        let next = self.config.settings.workspace_mode.next();
+        if !next.is_enabled() {
+            self.unpark_all_workspace_windows();
+        }
+        self.config.settings.workspace_mode = next;
+        self.ensure_default_active_workspaces();
+        if !self.paused {
+            self.reconcile_all(true);
+        }
+        let notice = self.persist_settings_notice(format!("Workspaces: {}", next.as_str()));
+        (notice, true)
+    }
+
+    pub fn toggle_window_memory(&mut self) -> String {
+        self.config.settings.window_memory = !self.config.settings.window_memory;
+        let state = if self.config.settings.window_memory { "on" } else { "off" };
+        self.persist_settings_notice(format!("Window memory: {state}"))
+    }
+
+    pub fn clear_window_memory(&mut self) -> String {
+        self.window_memory.clear();
+        self.claimed_memory_indices.clear();
+        self.window_memory_dirty = false;
+        let _ = std::fs::remove_file(config::window_memory_path());
+        "Cleared window placement memory".to_owned()
+    }
+
+    pub fn toggle_window_overlay(&mut self) -> (String, bool) {
+        self.config.labs.window_overlay = !self.config.labs.window_overlay;
+        let on = self.config.labs.window_overlay;
+        let path = config::config_path();
+        let notice = match config::save_labs(&path, &self.config.labs) {
+            Ok(()) => format!("Alt+Shift overlay: {}", if on { "on" } else { "off" }),
+            Err(e) => format!("Overlay toggle failed: {e}"),
+        };
+        (notice, on)
     }
 
     fn cmd_toggle_fullscreen(&mut self) -> CommandReply {
@@ -3123,6 +4370,9 @@ impl Engine {
                 .config
                 .layout_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
             let tiles = self.normalized_tiles_for_monitor(&d.id);
+            let active_workspace = self.active_workspace_for(&d.id);
+            let workspaces = self.workspaces_for_monitor(&d.id);
+            let occupied_workspaces = self.occupied_workspaces_for_monitor(&d.id);
             displays_out.push(FlyoutDisplayEntry {
                 name: short,
                 match_key,
@@ -3133,6 +4383,9 @@ impl Engine {
                 tile_count,
                 monocle,
                 ignored,
+                active_workspace,
+                workspaces,
+                occupied_workspaces,
                 tiles,
             });
         }
@@ -3178,6 +4431,10 @@ impl Engine {
             .map(config::WindowRule::display_summary)
             .collect();
 
+        let (vd_idx, vd_cnt) = self
+            .virtual_desktops
+            .desktop_ordinal(&self.active_virtual_desktop);
+
         FlyoutSnapshot {
             version: env!("CARGO_PKG_VERSION"),
             paused: self.paused,
@@ -3189,6 +4446,12 @@ impl Engine {
             single_window_max_width: self.config.settings.single_window_max_width,
             auto_pause_fullscreen: self.config.settings.auto_pause_fullscreen,
             pause_on_builtin_display: self.config.settings.pause_on_builtin_display,
+            workspace_mode: self.config.settings.workspace_mode,
+            window_memory: self.config.settings.window_memory,
+            window_memory_apps: self.window_memory.app_count(),
+            window_overlay: self.config.labs.window_overlay,
+            virtual_desktop_index: vd_idx,
+            virtual_desktop_count: vd_cnt,
             restore_on_quit: self.config.settings.restore_on_quit,
             focus_follows_mouse: self.config.settings.focus_follows_mouse,
             mouse_follows_focus: self.config.settings.mouse_follows_focus,
@@ -3421,6 +4684,9 @@ impl Engine {
                 let spacing =
                     self.config
                         .spacing_for_monitor(&d.friendly_name, &d.id, d.is_builtin);
+                let active_workspace = self.active_workspace_for(&d.id);
+                let workspaces = self.workspaces_for_monitor(&d.id);
+                let occupied_workspaces = self.occupied_workspaces_for_monitor(&d.id);
                 serde_json::json!({
                     "id": d.id,
                     "name": display_short_name(d),
@@ -3437,6 +4703,9 @@ impl Engine {
                     "ignored": ignored,
                     "tile_count": tile_count,
                     "monocle_hwnd": monocle_hwnd,
+                    "active_workspace": active_workspace,
+                    "workspaces": workspaces,
+                    "occupied_workspaces": occupied_workspaces,
                     "gaps": {
                         "inner": spacing.inner,
                         "top": spacing.top,
@@ -3450,6 +4719,10 @@ impl Engine {
             })
             .collect();
 
+        let (vd_idx, vd_cnt) = self
+            .virtual_desktops
+            .desktop_ordinal(&self.active_virtual_desktop);
+
         serde_json::json!({
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
@@ -3459,6 +4732,21 @@ impl Engine {
             "builtin_paused": self.builtin_paused,
             "displays_asleep": self.displays_asleep,
             "layout": self.config.settings.layout.as_str(),
+            "workspace_mode": self.config.settings.workspace_mode.as_str(),
+            "parked_workspace_windows": self.parked_workspace_hwnds.len(),
+            "virtual_desktop": {
+                "id": self.active_virtual_desktop,
+                "index": vd_idx,
+                "count": vd_cnt,
+                "com_available": self.virtual_desktops.is_available(),
+                "tracked_desktops": self.virtual_desktop_snapshots.len() + 1,
+            },
+            "window_memory": {
+                "enabled": self.config.settings.window_memory,
+                "apps": self.window_memory.app_count(),
+                "windows": self.window_memory.window_count(),
+            },
+            "window_overlay": self.config.labs.window_overlay,
             "displays": self.displays.len(),
             "tiled_windows": self.hwnd_to_slot.len(),
             "managed_windows": self.hwnd_to_slot.len() + self.manual_floats.len(),
@@ -4178,6 +5466,29 @@ impl Engine {
             );
         }
 
+        if action == "switch_workspace" {
+            let ws_arg = args
+                .get("workspace")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "next".to_owned());
+            let reply = self.cmd_workspace_switch_arg(&ws_arg);
+            return (
+                reply.ok,
+                serde_json::json!({
+                    "ok": reply.ok,
+                    "action": "switch_workspace",
+                    "workspace": ws_arg,
+                    "message": reply.message,
+                    "workspaces": self.agent_workspaces_json(),
+                }),
+                false,
+            );
+        }
+
         let Some(hwnd) = self.resolve_agent_target_hwnd(args) else {
             return (
                 false,
@@ -4222,6 +5533,39 @@ impl Engine {
                 (
                     reply.ok,
                     serde_json::json!({ "ok": reply.ok, "action": "toggle_pin", "hwnd": hwnd, "pinned": self.pinned_hwnds.contains(&hwnd), "message": reply.message }),
+                    false,
+                )
+            }
+            "move_to_workspace" => {
+                let ws_arg = args
+                    .get("workspace")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    });
+                let Some(ws_s) = ws_arg else {
+                    return (
+                        false,
+                        serde_json::json!({ "ok": false, "error": "missing_workspace", "hint": "Provide workspace (1..=10, next, or prev)." }),
+                        false,
+                    );
+                };
+                let follow = args
+                    .get("follow")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(self.config.settings.workspace_move_follows);
+                let reply = self.cmd_workspace_move_arg(hwnd, &ws_s, follow);
+                (
+                    reply.ok,
+                    serde_json::json!({
+                        "ok": reply.ok,
+                        "action": "move_to_workspace",
+                        "hwnd": hwnd,
+                        "workspace": ws_s,
+                        "follow": follow,
+                        "message": reply.message,
+                    }),
                     false,
                 )
             }
@@ -4935,6 +6279,7 @@ impl Engine {
                     aumid,
                     action: Some(config::RuleAction::Ignore),
                     monitor: None,
+                    workspace: None,
                 };
                 match config::upsert_window_rule(&path, &rule) {
                     Ok(added) => {
@@ -5069,6 +6414,11 @@ impl Engine {
                     None if action == "set_float_rule" => Some(config::RuleAction::Float),
                     None => None,
                 };
+                let workspace = args
+                    .get("workspace")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok())
+                    .and_then(normalize_workspace_id);
                 let rule = config::WindowRule {
                     exe,
                     class,
@@ -5076,6 +6426,7 @@ impl Engine {
                     aumid,
                     action: rule_action,
                     monitor,
+                    workspace,
                 };
                 match config::upsert_window_rule(&path, &rule) {
                     Ok(added) => {
@@ -5234,6 +6585,44 @@ impl Engine {
                     }
                     updated.push("pause_on_builtin_display");
                 }
+                let mut reload_hk = false;
+                if let Some(v) = src
+                    .get("workspace_mode")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(WorkspaceMode::parse)
+                {
+                    if !v.is_enabled() {
+                        self.unpark_all_workspace_windows();
+                    }
+                    self.config.settings.workspace_mode = v;
+                    self.ensure_default_active_workspaces();
+                    reload_hk = true;
+                    updated.push("workspace_mode");
+                }
+                if let Some(v) = src
+                    .get("workspace_move_follows")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.workspace_move_follows = v;
+                    updated.push("workspace_move_follows");
+                }
+                if let Some(v) = src
+                    .get("window_memory")
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.settings.window_memory = v;
+                    updated.push("window_memory");
+                }
+                if let Some(v) = src
+                    .get("window_overlay")
+                    .or_else(|| src.get("labs").and_then(|l| l.get("window_overlay")))
+                    .and_then(serde_json::Value::as_bool)
+                {
+                    self.config.labs.window_overlay = v;
+                    let _ = config::save_labs(&config::config_path(), &self.config.labs);
+                    reload_hk = true;
+                    updated.push("labs.window_overlay");
+                }
                 if let Some(v) = src
                     .get("hud_position")
                     .and_then(serde_json::Value::as_str)
@@ -5341,7 +6730,7 @@ impl Engine {
                         "updated": updated,
                         "config": self.config.redacted_json(),
                     }),
-                    false,
+                    reload_hk,
                 )
             }
             other => (
@@ -5351,6 +6740,17 @@ impl Engine {
             ),
         }
     }
+}
+
+fn remove_slot_from_tree(tree: &mut LayoutTree, slot: SlotId, mode: LayoutMode) {
+    let remaining: Vec<SlotId> = tree.slots().into_iter().filter(|&s| s != slot).collect();
+    let _ = tree.sync_near(
+        Axis::Horizontal,
+        &remaining,
+        None,
+        mode,
+        Rect::new(0, 0, 1920, 1080),
+    );
 }
 
 fn opt_trimmed_str(val: &serde_json::Value, key: &str) -> Option<String> {
@@ -5380,9 +6780,15 @@ fn parse_hwnd_arg(val: Option<&serde_json::Value>) -> Option<u32> {
 }
 
 fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {
-    let resolved = cfg.hotkeys.resolved_bindings();
-    // Present the primary intuitive rows in a clean, readable order (grouping H/J/K/L cleanly).
+    let resolved = cfg.resolved_hotkeys();
+    // Present the primary intuitive rows in a clean, readable order (grouping H/J/K/L & 1..0 cleanly).
     let mut rows: Vec<(String, String)> = Vec::new();
+    let has_ws_switch = ["alt+1", "alt+2", "alt+3"]
+        .iter()
+        .all(|k| resolved.get(*k).is_some_and(|v| v.starts_with("workspace switch ")));
+    let has_ws_move = ["alt+shift+1", "alt+shift+2", "alt+shift+3"]
+        .iter()
+        .all(|k| resolved.get(*k).is_some_and(|v| v.starts_with("workspace move ")));
     let has_hjkl_focus = ["alt+h", "alt+j", "alt+k", "alt+l"]
         .iter()
         .all(|k| resolved.get(*k).is_some_and(|v| v.starts_with("focus ")));
@@ -5390,6 +6796,15 @@ fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {
         .iter()
         .all(|k| resolved.get(*k).is_some_and(|v| v.starts_with("move ")));
 
+    if has_ws_switch {
+        rows.push(("Alt+1..0".into(), "Switch workspace (1..5 Primary, 6..0 Secondary)".into()));
+    }
+    if has_ws_move {
+        rows.push(("Alt+Shift+1..0".into(), "Send window to workspace 1..10".into()));
+    }
+    if cfg.labs.window_overlay {
+        rows.push(("Hold Alt+Shift".into(), "Show window action cards overlay".into()));
+    }
     if has_hjkl_focus {
         rows.push(("Alt+H/J/K/L".into(), "Focus tile (crosses monitors)".into()));
     }
@@ -5398,6 +6813,9 @@ fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {
     }
 
     let ordered_keys: &[(&str, &str)] = &[
+        ("alt+[", "Previous workspace on display"),
+        ("alt+]", "Next workspace on display"),
+        ("alt+shift+backspace", "Workspace back-and-forth"),
         ("alt+`", "Cycle next window (tiles + floats)"),
         ("alt+shift+`", "Cycle previous window"),
         ("alt+backspace", "Focus previous window (back & forth)"),
@@ -5429,7 +6847,10 @@ fn build_hotkey_rows(cfg: &Config) -> Vec<(String, String)> {
     // Include any custom user bindings not covered above.
     for (chord, cmd) in &resolved {
         let lower = chord.to_ascii_lowercase();
-        if (has_hjkl_focus && matches!(lower.as_str(), "alt+h" | "alt+j" | "alt+k" | "alt+l"))
+        let is_ws_digit = (has_ws_switch && lower.starts_with("alt+") && lower.len() == 5 && lower.as_bytes()[4].is_ascii_digit())
+            || (has_ws_move && lower.starts_with("alt+shift+") && lower.len() == 11 && lower.as_bytes()[10].is_ascii_digit());
+        if is_ws_digit
+            || (has_hjkl_focus && matches!(lower.as_str(), "alt+h" | "alt+j" | "alt+k" | "alt+l"))
             || (has_hjkl_move
                 && matches!(
                     lower.as_str(),

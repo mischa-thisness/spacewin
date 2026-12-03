@@ -1144,13 +1144,15 @@ pub fn tools_spec() -> Vec<Value> {
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["float", "unfloat", "toggle_float", "pin", "unpin", "toggle_pin", "scratchpad_toggle", "scratchpad_mark", "move_to_monitor", "resize_ratio", "promote_master", "toggle_fullscreen", "close_excluded_check"],
-                    "description": "Window action to execute"
+                    "enum": ["float", "unfloat", "toggle_float", "pin", "unpin", "toggle_pin", "scratchpad_toggle", "scratchpad_mark", "switch_workspace", "move_to_workspace", "move_to_monitor", "resize_ratio", "promote_master", "toggle_fullscreen", "close_excluded_check"],
+                    "description": "Window or workspace action to execute"
                 },
                 "hwnd": { "type": ["integer", "string"], "description": "Optional window HWND (defaults to focused window)" },
                 "app": { "type": "string", "description": "Optional executable substring to target" },
                 "title_contains": { "type": "string", "description": "Optional title substring to target" },
                 "monitor": { "type": "string", "description": "Target monitor name/ID/'Built-in' for move_to_monitor" },
+                "workspace": { "type": ["integer", "string"], "description": "Target workspace (1..=10, 'next', 'prev', or 'back-and-forth') for switch_workspace / move_to_workspace" },
+                "follow": { "type": "boolean", "description": "Follow window when executing move_to_workspace" },
                 "ratio": { "type": "number", "minimum": 0.15, "maximum": 0.85, "description": "Target split ratio (0.15..0.85) for resize_ratio" },
                 "axis": { "type": "string", "enum": ["horizontal", "vertical"], "description": "Optional split axis override for resize_ratio" },
                 "width_dips": { "type": "integer", "description": "Explicit target width in logical DIPs for resize_ratio" },
@@ -1247,6 +1249,10 @@ pub fn tools_spec() -> Vec<Value> {
                         "hud_position": { "type": "string", "enum": ["top", "bottom"] },
                         "auto_pause_fullscreen": { "type": "boolean" },
                         "pause_on_builtin_display": { "type": "boolean" },
+                        "workspace_mode": { "type": "string", "enum": ["spaceman", "per_monitor", "disabled"] },
+                        "workspace_move_follows": { "type": "boolean" },
+                        "window_memory": { "type": "boolean" },
+                        "window_overlay": { "type": "boolean" },
                         "restore_on_quit": { "type": "boolean" },
                         "focus_follows_mouse": { "type": "boolean" },
                         "mouse_follows_focus": { "type": ["string", "boolean"], "enum": ["off", "display", "window", true, false] },
@@ -1993,6 +1999,11 @@ fn standalone_rules_tool(args: &Value) -> (bool, Value) {
                     _ => None,
                 }
             };
+            let workspace = args
+                .get("workspace")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .and_then(crate::core::workspaces::normalize_workspace_id);
             let rule = WindowRule {
                 exe,
                 class,
@@ -2000,6 +2011,7 @@ fn standalone_rules_tool(args: &Value) -> (bool, Value) {
                 aumid,
                 action: rule_action,
                 monitor,
+                workspace,
             };
             match config::upsert_window_rule(&path, &rule) {
                 Ok(added) => {
@@ -2108,6 +2120,27 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
             }
             if let Some(v) = src.get("pause_on_builtin_display").and_then(Value::as_bool) {
                 cfg.settings.pause_on_builtin_display = v;
+            }
+            if let Some(v) = src
+                .get("workspace_mode")
+                .and_then(Value::as_str)
+                .and_then(crate::core::workspaces::WorkspaceMode::parse)
+            {
+                cfg.settings.workspace_mode = v;
+            }
+            if let Some(v) = src.get("workspace_move_follows").and_then(Value::as_bool) {
+                cfg.settings.workspace_move_follows = v;
+            }
+            if let Some(v) = src.get("window_memory").and_then(Value::as_bool) {
+                cfg.settings.window_memory = v;
+            }
+            if let Some(v) = src
+                .get("window_overlay")
+                .or_else(|| src.get("labs").and_then(|l| l.get("window_overlay")))
+                .and_then(Value::as_bool)
+            {
+                cfg.labs.window_overlay = v;
+                let _ = config::save_labs(&path, &cfg.labs);
             }
             if let Some(mff) = src.get("mouse_follows_focus") {
                 if let Some(b) = mff.as_bool() {

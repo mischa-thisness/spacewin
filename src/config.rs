@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
+use crate::core::workspaces::{WorkspaceMode, normalize_workspace_id};
 use crate::core::{LayoutMode, Spacing};
 use crate::defaults;
 
@@ -168,6 +169,9 @@ pub struct WindowRule {
     /// (e.g. `"DELL"`, `"Built-in"`, `"SudoMaker"`).
     #[serde(default)]
     pub monitor: Option<String>,
+    /// Optional target numbered workspace (`1..=10`) to route matching windows on first sight.
+    #[serde(default)]
+    pub workspace: Option<u8>,
 }
 
 impl WindowRule {
@@ -234,6 +238,20 @@ impl WindowRule {
                 RuleAction::Pin => "pin",
                 RuleAction::Tile => "tile",
                 RuleAction::Ignore => "ignore",
+            });
+        }
+        if let Some(ws) = self.workspace.and_then(normalize_workspace_id) {
+            effects.push(match ws {
+                1 => "ws 1",
+                2 => "ws 2",
+                3 => "ws 3",
+                4 => "ws 4",
+                5 => "ws 5",
+                6 => "ws 6",
+                7 => "ws 7",
+                8 => "ws 8",
+                9 => "ws 9",
+                _ => "ws 10",
             });
         }
         if let Some(mon) = &self.monitor {
@@ -311,6 +329,13 @@ pub struct SettingsConfig {
     pub recent_focus: bool,
     /// Auto-pause tiling when only the laptop's built-in display is connected (Spaceman parity).
     pub pause_on_builtin_display: bool,
+    /// Numbered workspace lane mode: `"spaceman"` (`1..5` Primary / `6..10` Secondary),
+    /// `"per_monitor"`, or `"disabled"`.
+    pub workspace_mode: WorkspaceMode,
+    /// Whether `Alt+Shift+1..0` follows the moved window to the destination workspace.
+    pub workspace_move_follows: bool,
+    /// Remember per-app `(exe, title)` monitor, workspace, float, and pin placement across relaunches.
+    pub window_memory: bool,
     pub auto_pause_fullscreen: bool,
     pub restore_on_quit: bool,
     pub use_default_rules: bool,
@@ -346,6 +371,9 @@ impl Default for SettingsConfig {
             mouse_follows_focus: MouseFollowsFocus::Off,
             recent_focus: true,
             pause_on_builtin_display: false,
+            workspace_mode: WorkspaceMode::Spaceman,
+            workspace_move_follows: false,
+            window_memory: true,
             auto_pause_fullscreen: true,
             restore_on_quit: true,
             use_default_rules: true,
@@ -533,11 +561,55 @@ pub const DEFAULT_HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+alt+s", "toggle-ui"),
 ];
 
+/// Default Spaceman-compatible workspace chords (automatically enabled when `workspace_mode != "disabled"`).
+pub const WORKSPACE_DEFAULT_HOTKEYS: &[(&str, &str)] = &[
+    ("alt+1", "workspace switch 1"),
+    ("alt+2", "workspace switch 2"),
+    ("alt+3", "workspace switch 3"),
+    ("alt+4", "workspace switch 4"),
+    ("alt+5", "workspace switch 5"),
+    ("alt+6", "workspace switch 6"),
+    ("alt+7", "workspace switch 7"),
+    ("alt+8", "workspace switch 8"),
+    ("alt+9", "workspace switch 9"),
+    ("alt+0", "workspace switch 10"),
+    ("alt+shift+1", "workspace move 1"),
+    ("alt+shift+2", "workspace move 2"),
+    ("alt+shift+3", "workspace move 3"),
+    ("alt+shift+4", "workspace move 4"),
+    ("alt+shift+5", "workspace move 5"),
+    ("alt+shift+6", "workspace move 6"),
+    ("alt+shift+7", "workspace move 7"),
+    ("alt+shift+8", "workspace move 8"),
+    ("alt+shift+9", "workspace move 9"),
+    ("alt+shift+0", "workspace move 10"),
+    ("alt+[", "workspace prev"),
+    ("alt+]", "workspace next"),
+    ("alt+shift+backspace", "workspace back-and-forth"),
+];
+
+/// Spaceman-compatible `[labs]` feature flags (`window_overlay` hold-`Alt+Shift` cards).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct LabsConfig {
+    /// Hold `Alt+Shift` alone (~180 ms) to show floating quick-action cards over visible windows.
+    pub window_overlay: bool,
+}
+
+impl Default for LabsConfig {
+    fn default() -> Self {
+        Self {
+            window_overlay: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
     pub settings: SettingsConfig,
+    pub labs: LabsConfig,
     pub hotkeys: HotkeysConfig,
     pub monitors: Vec<MonitorOverride>,
     pub rules: Vec<WindowRule>,
@@ -548,6 +620,7 @@ impl Default for Config {
         Self {
             version: 1,
             settings: SettingsConfig::default(),
+            labs: LabsConfig::default(),
             hotkeys: HotkeysConfig::default(),
             monitors: Vec::new(),
             rules: Vec::new(),
@@ -556,6 +629,54 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Resolve all effective global hotkeys including Spaceman workspace chords when workspaces are enabled.
+    #[must_use]
+    pub fn resolved_hotkeys(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        if !self.hotkeys.enabled {
+            return map;
+        }
+        if self.hotkeys.defaults {
+            for (chord, cmd) in DEFAULT_HOTKEYS {
+                map.insert((*chord).to_owned(), (*cmd).to_owned());
+            }
+            if self.settings.workspace_mode.is_enabled() {
+                for (chord, cmd) in WORKSPACE_DEFAULT_HOTKEYS {
+                    map.insert((*chord).to_owned(), (*cmd).to_owned());
+                }
+            }
+        }
+        for (chord, cmd) in &self.hotkeys.bindings {
+            let norm = chord.trim().to_ascii_lowercase();
+            let val = cmd.trim();
+            if val.eq_ignore_ascii_case("none") || val.is_empty() {
+                map.remove(&norm);
+            } else {
+                map.insert(norm, val.to_owned());
+            }
+        }
+        map
+    }
+
+    /// Return the first matching app workspace-routing rule target (`1..=10`).
+    #[must_use]
+    pub fn route_workspace_for(
+        &self,
+        exe: &str,
+        class: &str,
+        title: &str,
+        aumid: Option<&str>,
+    ) -> Option<u8> {
+        for rule in &self.rules {
+            if let Some(ws) = rule.workspace.and_then(normalize_workspace_id)
+                && rule.matches(exe, class, title, aumid)
+            {
+                return Some(ws);
+            }
+        }
+        None
+    }
+
     /// Evaluate first-match-wins user rules, then built-in Windows 11 default rules.
     #[must_use]
     pub fn rule_for(
@@ -741,6 +862,11 @@ pub fn session_path() -> PathBuf {
     state_dir().join("session.json")
 }
 
+#[must_use]
+pub fn window_memory_path() -> PathBuf {
+    state_dir().join("window-memory.json")
+}
+
 pub fn ensure_default_config(path: &Path) -> Result<bool, String> {
     if path.exists() {
         return Ok(false);
@@ -847,8 +973,8 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
     {
         return Err("rule must specify at least one matcher (exe, class, title_contains, or aumid)".into());
     }
-    if rule.action.is_none() && rule.monitor.is_none() {
-        return Err("rule must specify action (float|tile|ignore) and/or monitor".into());
+    if rule.action.is_none() && rule.monitor.is_none() && rule.workspace.is_none() {
+        return Err("rule must specify action (float|pin|tile|ignore), monitor, and/or workspace".into());
     }
 
     let _ = ensure_default_config(path)?;
@@ -914,6 +1040,9 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
                     tbl["monitor"] = value(mon.trim());
                 }
             }
+            if let Some(ws) = rule.workspace.and_then(normalize_workspace_id) {
+                tbl["workspace"] = value(i64::from(ws));
+            }
         }
         false
     } else {
@@ -937,6 +1066,9 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
             && !mon.trim().is_empty()
         {
             tbl.insert("monitor", value(mon.trim()));
+        }
+        if let Some(ws) = rule.workspace.and_then(normalize_workspace_id) {
+            tbl.insert("workspace", value(i64::from(ws)));
         }
         arr.push(tbl);
         true
@@ -1103,6 +1235,9 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
     st["resize_step"] = value(i64::from(settings.resize_step));
     st["auto_pause_fullscreen"] = value(settings.auto_pause_fullscreen);
     st["pause_on_builtin_display"] = value(settings.pause_on_builtin_display);
+    st["workspace_mode"] = value(settings.workspace_mode.as_str());
+    st["workspace_move_follows"] = value(settings.workspace_move_follows);
+    st["window_memory"] = value(settings.window_memory);
     st["restore_on_quit"] = value(settings.restore_on_quit);
     st["focus_follows_mouse"] = value(settings.focus_follows_mouse);
     st["mouse_follows_focus"] = value(settings.mouse_follows_focus.as_str());
@@ -1145,6 +1280,23 @@ pub fn save_settings(path: &Path, settings: &SettingsConfig) -> Result<(), Strin
         }
     }
 
+    write_atomic(path, doc.to_string().as_bytes())
+}
+
+/// Persist `[labs]` feature flags back into `config.toml` without disturbing comments.
+pub fn save_labs(path: &Path, labs: &LabsConfig) -> Result<(), String> {
+    let _ = ensure_default_config(path)?;
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("failed to parse TOML for edit: {e}"))?;
+    if !doc.contains_key("labs") || !doc["labs"].is_table() {
+        doc["labs"] = Item::Table(Table::new());
+    }
+    if let Some(tbl) = doc["labs"].as_table_mut() {
+        tbl["window_overlay"] = value(labs.window_overlay);
+    }
     write_atomic(path, doc.to_string().as_bytes())
 }
 
@@ -1216,6 +1368,12 @@ mouse_follows_focus = "off"
 recent_focus = true
 # Auto-pause tiling when only the laptop's built-in display is active (auto-resumes when external connects).
 pause_on_builtin_display = false
+# Numbered workspace lane mode: "spaceman" (1..5 Primary / 6..10 Secondary), "per_monitor", or "disabled".
+workspace_mode = "spaceman"
+# Whether Alt+Shift+1..0 follows the moved window to its destination workspace.
+workspace_move_follows = false
+# Remember per-app (exe, title) monitor, workspace, float, and pin placement across app restarts.
+window_memory = true
 # Auto-pause reframing when a fullscreen / DX12 Flip-Model game or F11 video is active.
 auto_pause_fullscreen = true
 # Restore pre-tiling window frames when quitting SpaceWin cleanly.
@@ -1248,6 +1406,10 @@ outer = 0
 # bottom = 0
 # left = 0
 # right = 0
+
+[labs]
+# Hold Alt+Shift (~180 ms) to show floating quick-action cards over visible windows (OLED-safe SW_HIDE on release).
+window_overlay = true
 
 [hotkeys]
 enabled = true
@@ -1436,6 +1598,7 @@ monitor = "Built-in"
             aumid: None,
             action: Some(RuleAction::Ignore),
             monitor: None,
+            workspace: None,
         };
         assert!(upsert_window_rule(&path, &rule).expect("insert ignore rule"));
         // Updating same matcher should return Ok(false) (updated in place)

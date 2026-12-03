@@ -85,6 +85,8 @@ pub fn is_shell_hwnd(hwnd_id: u32) -> bool {
             | "SpaceWinFlyout"
             | "SpaceWinDaemonHost"
             | "SpaceWinPreviewOverlay"
+            | "SpaceWinActionHud"
+            | "SpaceWinWindowOverlayCard"
     )
 }
 

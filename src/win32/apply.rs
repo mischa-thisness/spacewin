@@ -14,7 +14,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
     EndDeferWindowPos, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsHungAppWindow, IsIconic,
-    IsWindow, IsZoomed, SM_SWAPBUTTON, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    IsWindow, IsZoomed, SM_SWAPBUTTON, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos,
     ShowWindowAsync,
 };
@@ -389,6 +390,39 @@ pub fn minimize_window(hwnd_id: u32) -> bool {
         return false;
     }
     unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) != 0 }
+}
+
+/// Safely park an inactive-workspace window via `SW_SHOWMINNOACTIVE` (remains visible on the
+/// Windows taskbar so crashes or force-kills can NEVER produce `SW_HIDE` ghost windows).
+pub fn park_workspace_window(hwnd_id: u32) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        return true;
+    }
+    unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) != 0 }
+}
+
+/// Restore a parked workspace window cleanly without requiring undocumented COM uncloaking.
+pub fn unpark_workspace_window(hwnd_id: u32) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        unsafe { ShowWindowAsync(hwnd, SW_RESTORE) != 0 }
+    } else {
+        unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) != 0 }
+    }
+}
+
+/// Returns `true` if `hwnd_id` still refers to a live Win32 window.
+#[must_use]
+pub fn is_window_alive(hwnd_id: u32) -> bool {
+    let hwnd = hwnd_from_u32(hwnd_id);
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0
 }
 
 /// Restore a minimized or visible scratchpad window onto `target` (floating above tiles) and focus it.
