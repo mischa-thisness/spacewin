@@ -930,6 +930,38 @@ fn read_for_edit(path: &Path) -> Result<(ConfigLock, Config, DocumentMut), Strin
     Ok((lock, cfg, doc))
 }
 
+/// The `[[name]]` entries of `doc`, or `None` when the key is absent. A valid inline array
+/// (`rules = [{ exe = "a.exe", action = "float" }]`) is converted to `[[name]]` tables with its
+/// entries kept; any other value is refused rather than replaced.
+fn existing_tables_mut<'a>(
+    doc: &'a mut DocumentMut,
+    name: &str,
+) -> Result<Option<&'a mut ArrayOfTables>, String> {
+    if !doc.contains_key(name) {
+        return Ok(None);
+    }
+    let item = &mut doc[name];
+    if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+        *item = Item::ArrayOfTables(ArrayOfTables::new());
+    } else if item.is_value() {
+        match std::mem::take(item).into_array_of_tables() {
+            Ok(arr) => *item = Item::ArrayOfTables(arr),
+            Err(original) => *item = original,
+        }
+    }
+    item.as_array_of_tables_mut().map(Some).ok_or_else(|| {
+        format!("`{name}` in config.toml is not a list of tables; not changing it, fix it by hand")
+    })
+}
+
+/// The `[[name]]` entries of `doc`, created when absent (see `existing_tables_mut`).
+fn tables_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut ArrayOfTables, String> {
+    if !doc.contains_key(name) {
+        doc.insert(name, Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+    existing_tables_mut(doc, name)?.ok_or_else(|| format!("`{name}` could not be created"))
+}
+
 /// Append a `[[rules]]` float entry for `exe` without disturbing comments or formatting.
 /// Returns `Ok(true)` if added, `Ok(false)` if an identical rule already exists.
 pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
@@ -951,16 +983,7 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
     rule_table.insert("exe", value(exe.to_ascii_lowercase()));
     rule_table.insert("action", value("float"));
 
-    match doc.get_mut("rules") {
-        Some(Item::ArrayOfTables(arr)) => {
-            arr.push(rule_table);
-        }
-        _ => {
-            let mut arr = ArrayOfTables::new();
-            arr.push(rule_table);
-            doc.insert("rules", Item::ArrayOfTables(arr));
-        }
-    }
+    tables_mut(&mut doc, "rules")?.push(rule_table);
 
     write_atomic(path, doc.to_string().as_bytes())?;
     Ok(true)
@@ -969,8 +992,8 @@ pub fn append_float_rule(path: &Path, exe: &str) -> Result<bool, String> {
 /// Remove the user `[[rules]]` entry at `index` cleanly without disturbing comments.
 pub fn remove_rule_at(path: &Path, index: usize) -> Result<bool, String> {
     let (_lock, _, mut doc) = read_for_edit(path)?;
-    let removed = match doc.get_mut("rules") {
-        Some(Item::ArrayOfTables(arr)) if index < arr.len() => {
+    let removed = match existing_tables_mut(&mut doc, "rules")? {
+        Some(arr) if index < arr.len() => {
             arr.remove(index);
             true
         }
@@ -1009,15 +1032,7 @@ pub fn upsert_window_rule(path: &Path, rule: &WindowRule) -> Result<bool, String
         _ => false,
     };
 
-    let arr = match doc.get_mut("rules") {
-        Some(Item::ArrayOfTables(arr)) => arr,
-        _ => {
-            doc.insert("rules", Item::ArrayOfTables(ArrayOfTables::new()));
-            doc["rules"]
-                .as_array_of_tables_mut()
-                .ok_or_else(|| "rules is not an array of tables".to_owned())?
-        }
-    };
+    let arr = tables_mut(&mut doc, "rules")?;
 
     let existing_idx = arr.iter().position(|tbl| {
         opt_eq_ci(tbl.get("exe").and_then(Item::as_str), rule.exe.as_deref())
@@ -1110,7 +1125,7 @@ pub fn remove_window_rules(
     });
 
     let mut removed = 0usize;
-    if let Some(Item::ArrayOfTables(arr)) = doc.get_mut("rules") {
+    if let Some(arr) = existing_tables_mut(&mut doc, "rules")? {
         let mut to_remove = Vec::new();
         for (i, tbl) in arr.iter().enumerate() {
             if let Some(want_exe) = exe
@@ -1169,15 +1184,7 @@ pub fn upsert_monitor_override(
     let (_lock, _, mut doc) = read_for_edit(path)?;
 
     let needle = match_name.trim().to_ascii_lowercase();
-    let arr = match doc.get_mut("monitors") {
-        Some(Item::ArrayOfTables(arr)) => arr,
-        _ => {
-            doc.insert("monitors", Item::ArrayOfTables(ArrayOfTables::new()));
-            doc["monitors"]
-                .as_array_of_tables_mut()
-                .ok_or_else(|| "monitors is not an array of tables".to_owned())?
-        }
-    };
+    let arr = tables_mut(&mut doc, "monitors")?;
 
     let existing_idx = arr.iter().position(|tbl| {
         tbl.get("match")
@@ -1701,6 +1708,51 @@ agent_remote_token = \"placeholder-token\"
             .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writers_keep_inline_array_rules_and_monitors() {
+        let dir = std::env::temp_dir().join(format!("spacewin-inline-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let seed = "version = 1
+rules = [{ exe = \"keep.exe\", action = \"float\" }, { exe = \"two.exe\", action = \"tile\" }]
+monitors = [{ match = \"Built-in\", layout = \"columns\" }]
+
+[settings]
+# keep this comment
+layout = \"dwindle\"
+";
+        fs::write(&path, seed).expect("seed");
+
+        assert!(append_float_rule(&path, "new.exe").expect("append"));
+        let cfg = load_config(&path).expect("reload");
+        let exes: Vec<_> = cfg.rules.iter().filter_map(|r| r.exe.as_deref()).collect();
+        assert_eq!(exes, ["keep.exe", "two.exe", "new.exe"]);
+
+        upsert_monitor_override(&path, "DELL", None, Some(true)).expect("monitor");
+        let cfg = load_config(&path).expect("reload");
+        assert_eq!(cfg.monitors.len(), 2);
+        assert_eq!(cfg.monitors[0].layout, Some(LayoutMode::Columns));
+        assert!(fs::read_to_string(&path).expect("read").contains("# keep this comment"));
+
+        fs::write(&path, seed).expect("reseed");
+        assert!(remove_rule_at(&path, 1).expect("remove inline"));
+        let exes: Vec<String> = load_config(&path)
+            .expect("reload")
+            .rules
+            .iter()
+            .filter_map(|r| r.exe.clone())
+            .collect();
+        assert_eq!(exes, ["keep.exe"]);
+
+        fs::write(&path, "version = 1
+rules = []
+").expect("empty inline");
+        assert!(append_float_rule(&path, "a.exe").expect("append to empty"));
+        assert_eq!(load_config(&path).expect("reload").rules.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
