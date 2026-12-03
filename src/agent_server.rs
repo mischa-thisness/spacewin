@@ -38,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::agent_token;
 use crate::config::{self, Config, RuleAction, WindowRule};
 use crate::core::LayoutMode;
+use crate::core::spacing::{EDGE_MAX, INNER_MAX};
 use crate::defaults;
 use crate::sw_log;
 use crate::win32::displays::enumerate_displays;
@@ -2365,12 +2366,12 @@ pub fn tools_spec() -> Vec<Value> {
                 "monitor": { "type": "string", "description": "Optional monitor name/'Built-in' for per-monitor override" },
                 "flip_axis": { "type": "boolean", "description": "Flip root split axis on target/active monitor" },
                 "equalize": { "type": "boolean", "description": "Reset all split weights on target/active monitor to equal ratios" },
-                "inner_gap": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Inner gap between adjacent tiles (DIPs)" },
-                "outer_gap": { "type": "integer", "minimum": 0, "maximum": 64, "description": "Outer margin around monitor work area (DIPs)" },
-                "top_gap": { "type": ["integer", "null"], "description": "Optional top edge gap override (null to inherit outer_gap)" },
-                "bottom_gap": { "type": ["integer", "null"], "description": "Optional bottom edge gap override" },
-                "left_gap": { "type": ["integer", "null"], "description": "Optional left edge gap override" },
-                "right_gap": { "type": ["integer", "null"], "description": "Optional right edge gap override" },
+                "inner_gap": { "type": "integer", "minimum": 0, "maximum": INNER_MAX, "description": "Inner gap between adjacent tiles (DIPs)" },
+                "outer_gap": { "type": "integer", "minimum": 0, "maximum": EDGE_MAX, "description": "Outer margin around monitor work area (DIPs)" },
+                "top_gap": { "type": ["integer", "null"], "minimum": 0, "maximum": EDGE_MAX, "description": "Optional top edge gap override (null to inherit outer_gap)" },
+                "bottom_gap": { "type": ["integer", "null"], "minimum": 0, "maximum": EDGE_MAX, "description": "Optional bottom edge gap override" },
+                "left_gap": { "type": ["integer", "null"], "minimum": 0, "maximum": EDGE_MAX, "description": "Optional left edge gap override" },
+                "right_gap": { "type": ["integer", "null"], "minimum": 0, "maximum": EDGE_MAX, "description": "Optional right edge gap override" },
                 "single_window_max_width": { "type": "integer", "minimum": 0, "maximum": 3840, "description": "Max width (DIPs) to center a lone tiled window (0 = full width)" },
                 "single_window_max_height": { "type": "integer", "minimum": 0, "maximum": 2160, "description": "Max height (DIPs) to center a lone tiled window (0 = full height)" }
             }),
@@ -2431,8 +2432,8 @@ pub fn tools_spec() -> Vec<Value> {
                         "single_window_max_width": { "type": "integer", "minimum": 0, "maximum": 3840 },
                         "single_window_max_height": { "type": "integer", "minimum": 0, "maximum": 2160 },
                         "resize_step": { "type": "integer", "minimum": 10, "maximum": 500 },
-                        "inner_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
-                        "outer_gap": { "type": "integer", "minimum": 0, "maximum": 64 },
+                        "inner_gap": { "type": "integer", "minimum": 0, "maximum": INNER_MAX },
+                        "outer_gap": { "type": "integer", "minimum": 0, "maximum": EDGE_MAX },
                         "show_hud": { "type": "boolean" },
                         "auto_pause_fullscreen": { "type": "boolean" },
                         "restore_on_quit": { "type": "boolean" },
@@ -3790,6 +3791,42 @@ fn standalone_config_tool(args: &Value) -> (bool, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_limits_agree_across_schemas_and_the_python_bridge() {
+        let tools = tools_spec();
+        let props = |tool: &str| -> Value {
+            let t = tools.iter().find(|t| t["name"] == tool).expect(tool);
+            t["inputSchema"]["properties"].clone()
+        };
+        let layout = props("spacewin_layout_mode");
+        assert_eq!(layout["inner_gap"]["maximum"], json!(INNER_MAX));
+        for key in [
+            "outer_gap",
+            "top_gap",
+            "bottom_gap",
+            "left_gap",
+            "right_gap",
+        ] {
+            assert_eq!(layout[key]["maximum"], json!(EDGE_MAX), "{key}");
+        }
+        let settings = &props("spacewin_config")["settings"]["properties"];
+        assert_eq!(settings["inner_gap"]["maximum"], json!(INNER_MAX));
+        assert_eq!(settings["outer_gap"]["maximum"], json!(EDGE_MAX));
+
+        // mcp/spacewin_mcp.py keeps its own copy of the limits; it must match core::spacing.
+        let py = include_str!("../mcp/spacewin_mcp.py");
+        let py_const = |name: &str| -> i32 {
+            let prefix = format!("{name} = ");
+            let line = py
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix.as_str()))
+                .unwrap_or_else(|| panic!("{name} missing from spacewin_mcp.py"));
+            line.trim().parse().expect(name)
+        };
+        assert_eq!(py_const("GAP_INNER_MAX"), INNER_MAX);
+        assert_eq!(py_const("GAP_EDGE_MAX"), EDGE_MAX);
+    }
 
     #[test]
     fn untrusted_titles_are_flattened_stripped_and_capped() {

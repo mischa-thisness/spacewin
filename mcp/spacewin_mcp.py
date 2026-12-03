@@ -66,6 +66,10 @@ PIPE_CLIENT_ACCESS = 0x00120089 | 0x0002
 # How long a pipe client waits for the daemon's single, busy pipe instance (ipc::CLIENT_BUSY_WAIT).
 PIPE_BUSY_WAIT_S = 8.0
 TOKEN_FILE_NAME = "agent-token"
+# Gap limits in DIPs. Must equal INNER_MAX / EDGE_MAX in src/core/spacing.rs (a Rust unit
+# test checks this): inner gaps between tiles, and the outer margin and per-edge overrides.
+GAP_INNER_MAX = 48
+GAP_EDGE_MAX = 128
 SUPPORTED_PROTOCOLS = (
     "2024-11-05",
     "2025-03-26",
@@ -2057,12 +2061,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "monitor": {"type": "string"},
             "flip_axis": {"type": "boolean"},
             "equalize": {"type": "boolean"},
-            "inner_gap": {"type": "integer", "minimum": 0, "maximum": 64},
-            "outer_gap": {"type": "integer", "minimum": 0, "maximum": 64},
-            "top_gap": {"type": ["integer", "null"]},
-            "bottom_gap": {"type": ["integer", "null"]},
-            "left_gap": {"type": ["integer", "null"]},
-            "right_gap": {"type": ["integer", "null"]},
+            "inner_gap": {"type": "integer", "minimum": 0, "maximum": GAP_INNER_MAX},
+            "outer_gap": {"type": "integer", "minimum": 0, "maximum": GAP_EDGE_MAX},
+            "top_gap": {"type": ["integer", "null"], "minimum": 0, "maximum": GAP_EDGE_MAX},
+            "bottom_gap": {"type": ["integer", "null"], "minimum": 0, "maximum": GAP_EDGE_MAX},
+            "left_gap": {"type": ["integer", "null"], "minimum": 0, "maximum": GAP_EDGE_MAX},
+            "right_gap": {"type": ["integer", "null"], "minimum": 0, "maximum": GAP_EDGE_MAX},
             "single_window_max_width": {"type": "integer", "minimum": 0, "maximum": 3840},
             "single_window_max_height": {"type": "integer", "minimum": 0, "maximum": 2160},
         },
@@ -2134,8 +2138,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "single_window_max_width": {"type": "integer", "minimum": 0, "maximum": 3840},
                     "single_window_max_height": {"type": "integer", "minimum": 0, "maximum": 2160},
                     "resize_step": {"type": "integer", "minimum": 10, "maximum": 500},
-                    "inner_gap": {"type": "integer", "minimum": 0, "maximum": 64},
-                    "outer_gap": {"type": "integer", "minimum": 0, "maximum": 64},
+                    "inner_gap": {"type": "integer", "minimum": 0, "maximum": GAP_INNER_MAX},
+                    "outer_gap": {"type": "integer", "minimum": 0, "maximum": GAP_EDGE_MAX},
                     "show_hud": {"type": "boolean"},
                     "auto_pause_fullscreen": {"type": "boolean"},
                     "restore_on_quit": {"type": "boolean"},
@@ -2739,10 +2743,10 @@ def _execute_standalone_tool(
 
         gaps = settings.setdefault("gaps", {"inner": 0, "outer": 0})
         if "inner_gap" in args and args["inner_gap"] is not None:
-            gaps["inner"] = max(0, min(64, _int_arg(args["inner_gap"], "inner_gap")))
+            gaps["inner"] = max(0, min(GAP_INNER_MAX, _int_arg(args["inner_gap"], "inner_gap")))
             changes.append(f"inner_gap={gaps['inner']}")
         if "outer_gap" in args and args["outer_gap"] is not None:
-            gaps["outer"] = max(0, min(64, _int_arg(args["outer_gap"], "outer_gap")))
+            gaps["outer"] = max(0, min(GAP_EDGE_MAX, _int_arg(args["outer_gap"], "outer_gap")))
             changes.append(f"outer_gap={gaps['outer']}")
         for edge in ("top", "bottom", "left", "right"):
             k = f"{edge}_gap"
@@ -2751,7 +2755,7 @@ def _execute_standalone_tool(
                     gaps.pop(edge, None)
                     changes.append(f"{k}=inherit")
                 else:
-                    gaps[edge] = max(0, min(64, _int_arg(args[k], k)))
+                    gaps[edge] = max(0, min(GAP_EDGE_MAX, _int_arg(args[k], k)))
                     changes.append(f"{k}={gaps[edge]}")
         if "single_window_max_width" in args and args["single_window_max_width"] is not None:
             settings["single_window_max_width"] = max(0, min(3840, _int_arg(args["single_window_max_width"], "single_window_max_width")))
@@ -2956,17 +2960,17 @@ def _execute_standalone_tool(
                     settings[str_key] = src[str_key].strip()
                     updated.append(str_key)
             if "inner_gap" in src and src["inner_gap"] is not None:
-                gaps["inner"] = max(0, min(64, _int_arg(src["inner_gap"], "inner_gap")))
+                gaps["inner"] = max(0, min(GAP_INNER_MAX, _int_arg(src["inner_gap"], "inner_gap")))
                 updated.append("gaps.inner")
             if "outer_gap" in src and src["outer_gap"] is not None:
-                gaps["outer"] = max(0, min(64, _int_arg(src["outer_gap"], "outer_gap")))
+                gaps["outer"] = max(0, min(GAP_EDGE_MAX, _int_arg(src["outer_gap"], "outer_gap")))
                 updated.append("gaps.outer")
             if isinstance(src.get("gaps"), dict):
                 if "inner" in src["gaps"]:
-                    gaps["inner"] = max(0, min(64, _int_arg(src["gaps"]["inner"], "gaps.inner")))
+                    gaps["inner"] = max(0, min(GAP_INNER_MAX, _int_arg(src["gaps"]["inner"], "gaps.inner")))
                     updated.append("gaps.inner")
                 if "outer" in src["gaps"]:
-                    gaps["outer"] = max(0, min(64, _int_arg(src["gaps"]["outer"], "gaps.outer")))
+                    gaps["outer"] = max(0, min(GAP_EDGE_MAX, _int_arg(src["gaps"]["outer"], "gaps.outer")))
                     updated.append("gaps.outer")
             if not updated:
                 return False, {"ok": False, "error": "no_recognized_settings"}
@@ -4456,6 +4460,12 @@ def _self_test_rpc_robustness(tmp_cfg: Path) -> None:
     # Numeric strings are still accepted and clamped as before.
     r = reply(call(13, "spacewin_config", {"action": "set", "settings": {"inner_gap": " 12 "}}))
     assert r["result"]["isError"] is False and load_config(tmp_cfg)["settings"]["gaps"]["inner"] == 12, r
+    # Gaps clamp to the engine's limits (src/core/spacing.rs), not one shared 64.
+    r = reply(call(14, "spacewin_config", {"action": "set", "settings": {"inner_gap": 100, "outer_gap": 100}}))
+    gaps = load_config(tmp_cfg)["settings"]["gaps"]
+    assert r["result"]["isError"] is False and gaps["inner"] == GAP_INNER_MAX and gaps["outer"] == 100, (r, gaps)
+    r = reply(call(15, "spacewin_config", {"action": "set", "settings": {"outer_gap": 999}}))
+    assert load_config(tmp_cfg)["settings"]["gaps"]["outer"] == GAP_EDGE_MAX, r
     # A batch answers each member, including the malformed one.
     r = reply('[{"jsonrpc":"2.0","id":1,"method":"ping"},null,{"jsonrpc":"2.0","method":"notifications/x"}]')
     assert [x.get("id") for x in r] == [1, None] and r[1]["error"]["code"] == -32600, r

@@ -2967,7 +2967,8 @@ impl Engine {
 
     pub fn adjust_inner_gap(&mut self, delta: i32) -> String {
         let before = self.config.settings.clone();
-        let next = (self.config.settings.gaps.inner + delta).clamp(0, 48);
+        let next =
+            (self.config.settings.gaps.inner + delta).clamp(0, crate::core::spacing::INNER_MAX);
         self.config.settings.gaps.inner = next;
         if !self.paused {
             self.reconcile_all(true);
@@ -2977,7 +2978,8 @@ impl Engine {
 
     pub fn adjust_outer_gap(&mut self, delta: i32) -> String {
         let before = self.config.settings.clone();
-        let next = (self.config.settings.gaps.outer + delta).clamp(0, 48);
+        let next =
+            (self.config.settings.gaps.outer + delta).clamp(0, crate::core::spacing::EDGE_MAX);
         self.config.settings.gaps.outer = next;
         if !self.paused {
             self.reconcile_all(true);
