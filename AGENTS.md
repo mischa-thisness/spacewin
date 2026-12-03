@@ -4,7 +4,7 @@ Read [README.md](README.md) and [mcp/README.md](mcp/README.md) for user-facing u
 
 ## Quick Orientation
 - **Public Repo (MIT):** `https://github.com/mischa-thisness/spacewin`
-- **Language & Toolchain:** Rust 1.85+ (edition 2024, MSVC `x86_64-pc-windows-msvc`), zero runtime external dependencies beyond Win32/DWM/CCD (`windows-sys`), `serde`/`serde_json`, and `toml`/`toml_edit`.
+- **Language & Toolchain:** Rust 1.88+ (edition 2024, MSVC `x86_64-pc-windows-msvc`), zero runtime external dependencies beyond Win32/DWM/CCD (`windows-sys`), `serde`/`serde_json`, and `toml`/`toml_edit`.
 - **Binaries:**
   - `spacewin.exe` (`src/main.rs`, console subsystem): CLI launcher, `inspect [--json]`, `check-conflicts`, Named Pipe client, native zero-Python stdio MCP (`--mcp`), and client config generator (`--mcp-config`).
   - `spacewin-daemon.exe` (`src/bin/spacewin-daemon.rs`, GUI subsystem): Background tray daemon hosting the Win32 message loop (`src/daemon.rs`), auto-reframing engine (`src/engine.rs`), per-user Named Pipe IPC (`\\.\pipe\SpaceWin_v1-<user SID>-<session id>`, `src/win32/ipc.rs`), and embedded Streamable HTTP MCP / REST / OpenAPI / SSE server (`src/agent_server.rs`, default `http://127.0.0.1:18439`).

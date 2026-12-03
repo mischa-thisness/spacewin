@@ -2,7 +2,7 @@
 name = "spacewin"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 description = "AI-native Windows 11 automatic window reframer with embedded MCP, REST/OpenAPI, SSE, and Spaceman's MIT Dwindle/Columns core"
 readme = "README.md"

@@ -5,7 +5,7 @@ Thank you for contributing to SpaceWin! We welcome bug fixes, layout improvement
 ## Prerequisites
 
 - **Windows 11 (x64)**
-- **Rust 1.85+** (MSVC toolchain via [rustup.rs](https://rustup.rs/)) with `clippy` installed
+- **Rust 1.88+** (MSVC toolchain via [rustup.rs](https://rustup.rs/)) with `clippy` installed
 - **Python 3.9+** (only stdlib needed — zero `pip` installs) for running `mcp/spacewin_mcp.py --self-test`
 
 ## Local Development Workflow
@@ -30,7 +30,7 @@ python mcp/spacewin_mcp.py --self-test
 
 ## Continuous Integration
 
-`.github/workflows/ci.yml` runs the four steps above on `windows-latest` plus a zero-PII/secret scan, and a separate `cargo deny check advisories` job checks `Cargo.lock` against the RustSec advisory database. The workflow token is read-only, and every action is pinned to a full commit SHA with its version in a comment; `.github/dependabot.yml` proposes weekly updates for those pins and for Cargo crates. CI installs the exact Rust version in `RUST_TOOLCHAIN` (kept at or above `rust-version` in `Cargo.toml`); bump it in its own PR and fix any new Clippy lints there. To save runner time, pull requests build the release profile without thin LTO (`--config profile.release.lto=false --config profile.release.codegen-units=16`); pushes to `main` build the exact shipping profile.
+`.github/workflows/ci.yml` runs the four steps above on `windows-latest` plus a zero-PII/secret scan, and a separate `cargo deny check advisories` job checks `Cargo.lock` against the RustSec advisory database. The workflow token is read-only, and every action is pinned to a full commit SHA with its version in a comment; `.github/dependabot.yml` proposes weekly updates for those pins and for Cargo crates. CI installs the exact Rust version in `RUST_TOOLCHAIN` (kept at or above `rust-version` in `Cargo.toml`); bump it in its own PR and fix any new Clippy lints there. A separate `msrv` job runs `cargo check --locked --all-targets` on the toolchain in `RUST_MSRV`, which must equal `rust-version` (currently 1.88, the first release with let-chains in edition 2024); raise both together when the code starts using a newer language feature or std API (Clippy's `incompatible_msrv` lint flags the latter). To save runner time, pull requests build the release profile without thin LTO (`--config profile.release.lto=false --config profile.release.codegen-units=16`); pushes to `main` build the exact shipping profile.
 
 `build.rs` embeds `app.manifest` (PerMonitorV2 DPI awareness, `asInvoker`) and a VERSIONINFO block, and writes the manifest's `assemblyIdentity` version from the `Cargo.toml` version, so neither needs a hand edit at release time. If the resources cannot be embedded (for example `rc.exe` from the Windows SDK is missing), release-profile builds and any build with `CI` set fail; debug builds only warn. `SPACEWIN_ALLOW_MISSING_RESOURCES=1` turns the failure back into a warning for a local experiment; never ship such a build.
 

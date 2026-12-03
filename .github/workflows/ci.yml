@@ -19,6 +19,8 @@ env:
   # Explicit toolchain so CI is reproducible and new clippy lints arrive by a reviewed bump.
   # Keep it at or above Cargo.toml's rust-version.
   RUST_TOOLCHAIN: "1.100.0"
+  # Must equal rust-version in Cargo.toml; the msrv job proves the declared floor builds.
+  RUST_MSRV: "1.88.0"
   # Incremental artifacts only bloat the cache on a fresh runner.
   CARGO_INCREMENTAL: "0"
 
@@ -105,6 +107,34 @@ jobs:
               print("PII/secret hygiene check FAILED:\n" + "\n".join(hits))
               sys.exit(1)
           print("Zero-PII & secret hygiene check PASSED.")
+
+  # Builds every target with the oldest supported toolchain, so rust-version stays honest
+  # (let-chains need 1.88). Check only: lints and tests run on RUST_TOOLCHAIN above.
+  msrv:
+    name: Rust MSRV (cargo check on the declared rust-version)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install MSRV toolchain
+        run: |
+          rustup toolchain install $env:RUST_MSRV --profile minimal --no-self-update
+          rustc +$env:RUST_MSRV --version
+
+      - name: Check declared rust-version matches RUST_MSRV
+        shell: python
+        run: |
+          import os, re, sys
+          declared = re.search(r'^rust-version\s*=\s*"([^"]+)"', open("Cargo.toml", encoding="utf-8").read(), re.M).group(1)
+          msrv = os.environ["RUST_MSRV"]
+          if not (msrv == declared or msrv.startswith(declared + ".")):
+              sys.exit(f"Cargo.toml rust-version {declared} != RUST_MSRV {msrv}")
+          print(f"rust-version {declared} matches RUST_MSRV {msrv}")
+
+      - name: cargo check on MSRV
+        run: cargo +$env:RUST_MSRV check --locked --all-targets
 
   # The bridge supports Python 3.9+. Without tomllib (3.9/3.10) it reads config.toml with its
   # own parser and refuses to edit an existing file; the self-test checks exactly that.

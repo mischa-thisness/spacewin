@@ -514,10 +514,10 @@ impl Config {
         aumid: Option<&str>,
     ) -> Option<RuleAction> {
         for rule in &self.rules {
-            if rule.matches(exe, class, title, aumid) {
-                if let Some(action) = rule.action {
-                    return Some(action);
-                }
+            if rule.matches(exe, class, title, aumid)
+                && let Some(action) = rule.action
+            {
+                return Some(action);
             }
         }
         if self.settings.use_default_rules {

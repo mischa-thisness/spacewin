@@ -258,7 +258,7 @@ fn tcp_listeners() -> Option<Vec<ListenerRow>> {
     // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
     let v4 = tcp_owner_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
     let count = *v4.first()? as usize;
-    for row in v4[1..].chunks_exact(6).take(count) {
+    for row in v4[1..].as_chunks::<6>().0.iter().take(count) {
         rows.push(ListenerRow {
             ip: IpAddr::V4(Ipv4Addr::from(row[1].to_ne_bytes())),
             port: u16::from_be(row[2] as u16),
@@ -270,9 +270,9 @@ fn tcp_listeners() -> Option<Vec<ListenerRow>> {
     // remote port, state, pid. IPv6 may be disabled, in which case there is nothing to add.
     if let Some(v6) = tcp_owner_table(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER) {
         let count = v6.first().copied().unwrap_or(0) as usize;
-        for row in v6[1..].chunks_exact(14).take(count) {
+        for row in v6[1..].as_chunks::<14>().0.iter().take(count) {
             let mut addr = [0u8; 16];
-            for (chunk, word) in addr.chunks_exact_mut(4).zip(&row[0..4]) {
+            for (chunk, word) in addr.as_chunks_mut::<4>().0.iter_mut().zip(&row[0..4]) {
                 chunk.copy_from_slice(&word.to_ne_bytes());
             }
             rows.push(ListenerRow {
@@ -324,7 +324,7 @@ pub fn tcp_client_pid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
             // MIB_TCPROW_OWNER_PID: state, local addr, local port, remote addr, remote port, pid.
             let table = tcp_owner_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
             let count = *table.first()? as usize;
-            table[1..].chunks_exact(6).take(count).find_map(|row| {
+            table[1..].as_chunks::<6>().0.iter().take(count).find_map(|row| {
                 let matches = Ipv4Addr::from(row[1].to_ne_bytes()) == *c.ip()
                     && u16::from_be(row[2] as u16) == c.port()
                     && Ipv4Addr::from(row[3].to_ne_bytes()) == *s.ip()
@@ -339,12 +339,12 @@ pub fn tcp_client_pid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
             let count = table.first().copied().unwrap_or(0) as usize;
             let addr = |words: &[u32]| {
                 let mut bytes = [0u8; 16];
-                for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
+                for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
                     chunk.copy_from_slice(&word.to_ne_bytes());
                 }
                 Ipv6Addr::from(bytes)
             };
-            table[1..].chunks_exact(14).take(count).find_map(|row| {
+            table[1..].as_chunks::<14>().0.iter().take(count).find_map(|row| {
                 let matches = addr(&row[0..4]) == *c.ip()
                     && u16::from_be(row[5] as u16) == c.port()
                     && addr(&row[6..10]) == *s.ip()

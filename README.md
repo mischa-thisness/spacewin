@@ -222,7 +222,7 @@ gh attestation verify .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip --repo mischa
 
 ### Build from Source
 
-**Requirements:** Windows 11 (x64) and [Rust 1.85+](https://rustup.rs/) (MSVC toolchain).
+**Requirements:** Windows 11 (x64) and [Rust 1.88+](https://rustup.rs/) (MSVC toolchain).
 
 ```powershell
 git clone https://github.com/mischa-thisness/spacewin.git
