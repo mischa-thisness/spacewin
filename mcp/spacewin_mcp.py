@@ -1285,6 +1285,8 @@ def run_cli_inspect(*, disable_proxy: bool = False) -> Optional[Dict[str, Any]]:
     try:
         proc = subprocess.run(
             [cli, "inspect", "--json"],
+            # Not the (possibly untrusted) workspace the MCP client started this bridge in.
+            cwd=str(Path(cli).parent),
             capture_output=True,
             text=True,
             timeout=5,
