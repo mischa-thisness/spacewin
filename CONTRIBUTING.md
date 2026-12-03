@@ -28,6 +28,10 @@ python -m py_compile mcp/spacewin_mcp.py
 python mcp/spacewin_mcp.py --self-test
 ```
 
+## Continuous Integration
+
+`.github/workflows/ci.yml` runs the four steps above on `windows-latest` plus a zero-PII/secret scan, and a separate `cargo deny check advisories` job checks `Cargo.lock` against the RustSec advisory database. The workflow token is read-only, and every action is pinned to a full commit SHA with its version in a comment; `.github/dependabot.yml` proposes weekly updates for those pins and for Cargo crates. CI installs the exact Rust version in `RUST_TOOLCHAIN` (kept at or above `rust-version` in `Cargo.toml`); bump it in its own PR and fix any new Clippy lints there.
+
 ## Architecture Principles
 
 1. **Zero Custom Virtual Workspaces & Public Win32 APIs Only:** Keep SpaceWin free of undocumented COM cloaking, `SW_HIDE` ghost windows, and `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks.

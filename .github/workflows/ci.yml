@@ -6,35 +6,47 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only token: no job here writes to the repository or uses secrets.
+permissions:
+  contents: read
+
+# A newer push to the same PR supersedes the running check; pushes to main always finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Explicit toolchain so CI is reproducible and new clippy lints arrive by a reviewed bump.
+  # Keep it at or above Cargo.toml's rust-version.
+  RUST_TOOLCHAIN: "1.100.0"
+
+# Third-party actions are pinned to full commit SHAs (version in the comment);
+# .github/dependabot.yml proposes updates for them.
 jobs:
   check-windows:
     name: Windows (test, clippy, release build, MCP self-test, hygiene)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy --no-self-update
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+          cargo clippy --version
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
+      # Keys on the toolchain, Cargo.lock and Cargo.toml, prunes stale artifacts and
+      # leaves ~/.cargo/bin out of the cache.
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run Rust unit tests
         run: cargo test --locked
@@ -82,3 +94,17 @@ jobs:
               print("PII/secret hygiene check FAILED:\n" + "\n".join(hits))
               sys.exit(1)
           print("Zero-PII & secret hygiene check PASSED.")
+
+  dependency-audit:
+    name: Dependency advisories (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Checks Cargo.lock against the RustSec advisory database.
+      - name: cargo deny check advisories
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories

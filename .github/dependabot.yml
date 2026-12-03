@@ -1,0 +1,20 @@
+# Weekly update proposals for Cargo.lock crates and for the SHA-pinned actions in
+# .github/workflows. Dependabot keeps the "# vX.Y.Z" comment next to each pin in step.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo-patch:
+        update-types: [patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
