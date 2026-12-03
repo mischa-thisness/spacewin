@@ -214,7 +214,8 @@ Releases after v0.3.0 are built only by the [Release workflow](.github/workflows
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip   # must equal the zip's line in SHA256SUMS
-gh attestation verify .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip --repo mischa-thisness/spacewin
+gh attestation verify .\spacewin-vX.Y.Z-x86_64-pc-windows-msvc.zip --repo mischa-thisness/spacewin `
+    --signer-workflow mischa-thisness/spacewin/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 > **Code signing:** the release notes say whether the executables are Authenticode-signed (when they are, *Properties -> Digital Signatures* shows the signer). An unsigned build makes Windows SmartScreen warn on first run. Do not click past that warning for a file you did not download from the Releases page above, or whose checksum or attestation does not verify; build from source instead. This matters most before registering SpaceWin as an elevated logon task.
