@@ -4,6 +4,7 @@
 //! noisy child-control/caret events never wake the auto-reframe engine.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -41,10 +42,17 @@ thread_local! {
     static NOTIFY_HWND: Cell<isize> = const { Cell::new(0) };
     static WAKE_POSTED: Cell<bool> = const { Cell::new(false) };
     static DRAGGING_HINT: Cell<bool> = const { Cell::new(false) };
+    static LOCATION_WATCH: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
 }
 
 pub fn set_dragging_hint(dragging: bool) {
     DRAGGING_HINT.with(|d| d.set(dragging));
+}
+
+/// Windows whose `LocationChange` is delivered even without a drag in progress, so the engine
+/// sees keyboard snaps (Win+Arrow), app-initiated moves and maximise of the windows it manages.
+pub fn set_location_watch(hwnds: HashSet<u32>) {
+    LOCATION_WATCH.with(|w| *w.borrow_mut() = hwnds);
 }
 
 pub fn drain_win_events() -> Vec<WinEventKind> {
@@ -137,8 +145,12 @@ unsafe extern "system" fn win_event_proc(
         EVENT_OBJECT_HIDE => WinEventKind::Hide(id),
         EVENT_OBJECT_DESTROY => WinEventKind::Destroy(id),
         EVENT_OBJECT_LOCATIONCHANGE => {
-            // Drop background scroll/animation LocationChange floods unless user is dragging or holding mouse.
-            if !DRAGGING_HINT.with(Cell::get) && !left_mouse_down() {
+            // Drop background scroll/animation LocationChange floods unless user is dragging or
+            // holding the mouse, or the window is one the engine manages.
+            if !DRAGGING_HINT.with(Cell::get)
+                && !left_mouse_down()
+                && !LOCATION_WATCH.with(|w| w.borrow().contains(&id))
+            {
                 return;
             }
             WinEventKind::LocationChange(id)

@@ -28,13 +28,13 @@ use crate::win32::apply::{
     restore_window_frame, warp_cursor,
 };
 use crate::win32::displays::{DisplayInfo, display_at_point, enumerate_displays};
-use crate::win32::events::{WinEventKind, set_dragging_hint};
+use crate::win32::events::{WinEventKind, set_dragging_hint, set_location_watch};
 use crate::win32::hud::{HudGlyph, HudTone};
 use crate::win32::preview::PreviewOverlay;
 use crate::win32::window::{
     ProcessCache, WindowEligibility, WindowInfo, get_extended_frame_bounds, get_window_rect,
     hwnd_from_u32, inspect_single_window, is_any_fullscreen_active, is_foreign_top_level_window,
-    is_own_process_hwnd, is_shell_hwnd, snapshot_windows_cached,
+    is_own_process_hwnd, is_shell_hwnd, is_window_zoomed, snapshot_windows_cached,
 };
 
 const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(45);
@@ -47,6 +47,9 @@ const NEW_WINDOW_MINSIZE_GRACE: Duration = Duration::from_millis(500);
 const SELF_APPLY_GRACE: Duration = Duration::from_millis(160);
 const LIVE_RESIZE_INTERVAL: Duration = Duration::from_millis(28);
 const MIN_TOLERANCE: i32 = 2;
+/// Least time between two reconciles caused by one window moving on its own, so a window that
+/// keeps nudging itself after every placement cannot drive a reconcile loop.
+const EXTERNAL_MOVE_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Earliest of the engine's one-shot debounce deadlines that `tick()` will actually service.
 ///
@@ -73,12 +76,9 @@ fn earliest_engine_deadline(
         .min()
 }
 
-/// Whether two rects agree within `tol` pixels on every edge.
-fn rects_match(a: Rect, b: Rect, tol: i32) -> bool {
-    (a.x - b.x).abs() <= tol
-        && (a.y - b.y).abs() <= tol
-        && (a.right() - b.right()).abs() <= tol
-        && (a.bottom() - b.bottom()).abs() <= tol
+/// May a window that moved on its own trigger another reconcile now?
+fn external_move_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= EXTERNAL_MOVE_COOLDOWN)
 }
 
 /// Drop the slot mapping of every window `keep` rejects, keeping both maps in step.
@@ -276,6 +276,9 @@ pub struct Engine {
     proc_cache: ProcessCache,
     next_slot_id: u64,
     manual_floats: HashSet<u32>,
+    /// Tiles the user or the app maximised; left maximised (untiled) until restored.
+    user_maximized: HashSet<u32>,
+    external_move_at: HashMap<u32, Instant>,
     access_denied_hwnds: HashSet<u32>,
     original_frames: HashMap<u32, Rect>,
     minimum_sizes: HashMap<u32, (i32, i32)>,
@@ -318,6 +321,8 @@ impl Engine {
             proc_cache: ProcessCache::default(),
             next_slot_id: 1,
             manual_floats: HashSet::new(),
+            user_maximized: HashSet::new(),
+            external_move_at: HashMap::new(),
             access_denied_hwnds: HashSet::new(),
             original_frames: HashMap::new(),
             minimum_sizes: HashMap::new(),
@@ -525,7 +530,7 @@ impl Engine {
                 .get(&hwnd)
                 .and_then(|id| self.monitors.get(id))
                 .and_then(|m| m.last_placements.get(&hwnd))
-                .is_some_and(|&placed| rects_match(placed, rect, MIN_TOLERANCE))
+                .is_some_and(|&placed| placed.approximately_equals(rect, MIN_TOLERANCE))
     }
 
     /// Stop treating a window as a tile (floated, minimised, skipped or on an ignored monitor).
@@ -685,16 +690,18 @@ impl Engine {
                         && gesture.hwnd == hwnd
                     {
                         self.update_gesture_kind(hwnd);
-                    } else if !self.paused
-                        && !in_self_apply
-                        && self.active_gesture.is_none()
-                        && self.tiled_slot(hwnd).is_some()
+                    } else if self.paused || in_self_apply || self.active_gesture.is_some() {
+                        // Our own placements, or nothing to track.
+                    } else if self.tiled_slot(hwnd).is_some()
                         && crate::win32::apply::left_mouse_down()
+                        && !is_window_zoomed(hwnd)
                     {
                         // Fallback for custom-chrome (Electron/Chromium) drags that resize/move
                         // before or without firing MoveSizeStart.
                         self.begin_gesture(hwnd, preview);
                         self.update_gesture_kind(hwnd);
+                    } else {
+                        self.note_external_geometry_change(hwnd, now);
                     }
                 }
                 WinEventKind::Show(_)
@@ -900,6 +907,8 @@ impl Engine {
 
     fn forget_closed_window(&mut self, hwnd: u32) {
         self.manual_floats.remove(&hwnd);
+        self.user_maximized.remove(&hwnd);
+        self.external_move_at.remove(&hwnd);
         self.access_denied_hwnds.remove(&hwnd);
         self.original_frames.remove(&hwnd);
         self.minimum_sizes.remove(&hwnd);
@@ -1043,6 +1052,12 @@ impl Engine {
             if win.eligibility != WindowEligibility::Tileable && !own_fullscreen_tile {
                 continue;
             }
+            if self.user_maximized.contains(&win.hwnd) {
+                if win.is_maximized {
+                    continue;
+                }
+                self.user_maximized.remove(&win.hwnd);
+            }
             if self.manual_floats.contains(&win.hwnd)
                 || self.access_denied_hwnds.contains(&win.hwnd)
             {
@@ -1155,6 +1170,63 @@ impl Engine {
         if state_mutated {
             self.mark_session_dirty();
         }
+        self.sync_location_watch();
+    }
+
+    /// Ask the WinEvent hook to report moves of the windows we manage, not only during drags.
+    fn sync_location_watch(&self) {
+        let watched = self
+            .hwnd_to_slot
+            .keys()
+            .chain(self.user_maximized.iter())
+            .copied()
+            .collect();
+        set_location_watch(watched);
+    }
+
+    /// A managed window moved or changed size without a drag: a keyboard snap (Win+Arrow),
+    /// Win+Shift+Arrow, or the app itself. A maximised tile is left maximised (and untiled)
+    /// until it is restored; any other move is reconciled so the layout and the tree agree.
+    fn note_external_geometry_change(&mut self, hwnd: u32, now: Instant) {
+        let zoomed = is_window_zoomed(hwnd);
+        if self.user_maximized.contains(&hwnd) {
+            if !zoomed {
+                self.user_maximized.remove(&hwnd);
+                self.schedule_reconcile(RECONCILE_DEBOUNCE);
+            }
+            return;
+        }
+        if self.tiled_slot(hwnd).is_none() {
+            return;
+        }
+        if zoomed {
+            sw_log!("tile {hwnd:#x} was maximised; leaving it maximised until it is restored");
+            self.user_maximized.insert(hwnd);
+            self.untrack_tiled(hwnd);
+            self.sync_location_watch();
+            self.schedule_reconcile(RECONCILE_DEBOUNCE);
+            return;
+        }
+        let Some(placed) = self
+            .hwnd_to_monitor
+            .get(&hwnd)
+            .and_then(|id| self.monitors.get(id))
+            .and_then(|m| m.last_placements.get(&hwnd))
+            .copied()
+        else {
+            return;
+        };
+        let h = hwnd_from_u32(hwnd);
+        let Some(cur) = get_extended_frame_bounds(h).or_else(|| get_window_rect(h)) else {
+            return;
+        };
+        if cur.approximately_equals(placed, MIN_TOLERANCE)
+            || !external_move_due(self.external_move_at.get(&hwnd).copied(), now)
+        {
+            return;
+        }
+        self.external_move_at.insert(hwnd, now);
+        self.schedule_reconcile(RECONCILE_DEBOUNCE);
     }
 
     fn ensure_slot(&mut self, hwnd: u32, monitor_id: &str) -> SlotId {
@@ -4889,12 +4961,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rects_match_allows_only_the_placement_tolerance() {
-        let placed = Rect::new(0, 0, 2560, 1440);
-        let tol = MIN_TOLERANCE;
-        assert!(rects_match(placed, Rect::new(1, -2, 2560, 1441), tol));
-        assert!(!rects_match(placed, Rect::new(0, 0, 2560, 1400), tol));
-        assert!(!rects_match(placed, Rect::new(-8, 0, 2560, 1440), tol));
+    fn external_move_cooldown_limits_reconciles_per_window() {
+        let t0 = Instant::now();
+        assert!(external_move_due(None, t0));
+        let soon = t0 + Duration::from_millis(500);
+        assert!(!external_move_due(Some(t0), soon));
+        assert!(external_move_due(Some(t0), t0 + EXTERNAL_MOVE_COOLDOWN));
     }
 
     #[test]

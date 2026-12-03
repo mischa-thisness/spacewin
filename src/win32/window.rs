@@ -456,6 +456,12 @@ pub fn is_any_fullscreen_active(
         && !is_own_placement(u32_from_hwnd(fg), visible)
 }
 
+/// Is this window maximised right now?
+#[must_use]
+pub fn is_window_zoomed(hwnd: u32) -> bool {
+    unsafe { IsZoomed(hwnd_from_u32(hwnd)) != 0 }
+}
+
 #[must_use]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // HWND is an opaque Win32 handle, not a Rust pointer.
 pub fn is_window_cloaked(hwnd: HWND) -> bool {
