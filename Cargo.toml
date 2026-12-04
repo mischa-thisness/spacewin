@@ -25,7 +25,7 @@ path = "src/bin/spacewin-daemon.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 toml_edit = "0.22"
 windows-sys = { version = "0.59", features = [
     "Win32_Devices_Display",
