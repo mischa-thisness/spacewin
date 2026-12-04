@@ -351,6 +351,7 @@ SpaceWin — including its native Rust Win32 daemon, tray/HUD shell, Named Pipe 
 - [skills/spacewin/SKILL.md](skills/spacewin/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Workspace architecture and coding-agent reference.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Security model and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build, test, clippy, and contribution guide.
 
