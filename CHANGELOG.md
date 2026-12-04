@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Animated Walkthrough & CI Hygiene:** Added 56 KB WebP workspace demo (`docs/assets/demo-workspaces.webp`), upgraded CI to `@v7`/`@v6` Actions with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
+
 ### Changed
 - **Documentation & Showcase Refresh (`8cd4f9b`):** Refreshed the `v0.5.0` tray flyout showcase, SDF icon matrix, architecture diagram, and GitHub social preview.
 

@@ -25,6 +25,15 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust �
 <p align="center">
   <img src="docs/assets/showcase-desktop.png" alt="SpaceWin Visual Showcase" width="100%" />
 </p>
+
+<details>
+<summary><b>Animated Walkthrough — Workspaces 1–0, Hold-Alt+Shift Overlay &amp; Split Reflow (56 KB WebP)</b></summary>
+
+<p align="center">
+  <img src="docs/assets/demo-workspaces.webp" alt="SpaceWin v0.5.0 Workspaces & Hold-Alt+Shift Overlay Demo" width="100%" />
+</p>
+</details>
+
 <!-- sovereign-studio:showcase:end -->
 
 ---

@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose an enhancement or new capability
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the feature, use case, and platform scope.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed behavior / guardrails
+      description: Note any local-first security, MCP tool, or cross-OS parity considerations.

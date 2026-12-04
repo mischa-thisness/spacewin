@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a reproducible bug or regression
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows 11
+        - macOS
+        - Android
+        - Linux
+        - Cross-platform / MCP
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise summary of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / relevant logs
+      description: Include version/commit SHA and sanitized logs (never include tokens or personal IPs).
