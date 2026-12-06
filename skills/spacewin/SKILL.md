@@ -1,6 +1,6 @@
 ---
 name: spacewin
-description: Inspect and control Windows 11 automatic window tiling, Dwindle/Columns split trees, multi-monitor layouts, window rules, and reframing via SpaceWin's embedded MCP (:18439/mcp), REST/SSE API, or CLI with zero cloud dependency.
+description: Inspect and control Windows 11 automatic window tiling, Dwindle/Columns split trees, multi-monitor layouts, window rules, and reframing via SpaceWin's embedded Rust MCP (:18439/mcp), REST/SSE API, or CLI across 10 native Win11 Virtual Desktops.
 ---
 
 # SpaceWin — Portable AI Agent Skill
@@ -32,5 +32,5 @@ Use this skill whenever the user wants to inspect, arrange, focus, swap, resize,
 ## Safety Guardrails
 
 - **Non-Destructive by Default:** Never close user windows; `close_excluded_check` is strictly a read-only eligibility/rule diagnostic.
-- **Zero Cloud & Secret Hygiene:** Never print or log `agent_remote_token` or `SPACEWIN_MCP_TOKEN`; `spacewin://config` automatically redacts tokens.
+- **Token & Secret Hygiene:** Never print or log `agent_remote_token` or `SPACEWIN_MCP_TOKEN`; `spacewin://config` automatically redacts tokens.
 - **Reversible Workspace Edits:** When experimenting with a major rearrangement, remember that `spacewin_reframe(restore_frames=true)` restores original pre-tiling window frames cleanly.

@@ -9,7 +9,7 @@
 
 ## Security Architecture & Guardrails
 
-SpaceWin is designed from the ground up as a **zero-cloud, local-only** native Windows 11 desktop utility:
+SpaceWin is a standalone native Rust Windows 11 daemon with strict loopback and local Named Pipe IPC boundaries:
 
 1. **Loopback-Only Embedded MCP/REST/SSE Server (`127.0.0.1:18439`):**
    - By default, `spacewin-daemon.exe` and `mcp/spacewin_mcp.py --http` bind strictly to `127.0.0.1`.

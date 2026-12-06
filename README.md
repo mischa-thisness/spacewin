@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="SpaceWin â€” RUST TILING WINDOW REFRAMER" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # SpaceWin (v0.5.0)
 
@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4.svg?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF.svg?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local-16A34A.svg?style=flat-square)](#security-model)
+[![Core](https://img.shields.io/badge/Core-Pure_Rust_Win32_%C2%B7_10_Desktops-8B5CFF?style=flat-square)](#highlights)
 
 Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust â€” powered by vendored MIT layout core modules from [`anomalyco/spaceman`](https://github.com/anomalyco/spaceman) (Dwindle & Columns split tree, per-monitor overrides, 4K/ultrawide single-window centering, learned min-size arbitration, and drag-drop geometry) with a **native embedded Streamable HTTP MCP, local REST API v1, OpenAPI 3.1, and real-time SSE server**.
 
@@ -19,7 +19,7 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust â
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
@@ -34,7 +34,7 @@ Lean, **AI-agent-native** Windows 11 automatic window reframer written in Rust â
 </p>
 </details>
 
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -154,13 +154,13 @@ See [mcp/README.md](mcp/README.md) for full schemas, Bearer token auth, and isol
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="SpaceWin Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -339,7 +339,7 @@ spacewin --help              # Show all CLI subcommands
 
 ## Security Model
 
-- **Zero Cloud:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic stays strictly local on your machine (or authenticated private LAN/Tailscale if you opt in).
+- **Strict Loopback & Named-Pipe Boundary:** All Win32 management, Named Pipe IPC (`PIPE_REJECT_REMOTE_CLIENTS`), and MCP/REST/SSE traffic binds to loopback (`127.0.0.1:18439`) by default (or authenticated private LAN/Tailscale only when explicitly opted in).
 - **Loopback-Only by Default:** `127.0.0.1:18439` refuses non-loopback bindings unless `agent_remote_token` (or `SPACEWIN_MCP_TOKEN`) is configured.
 - **Browser CSRF & DNS-Rebinding Defense:** Every HTTP endpoint rejects requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and returns `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth, Kill Switch & Secret Redaction:** Optional Bearer tokens are verified in constant time, `agent_mcp_enabled = false` immediately disables `/mcp` and `/api/v1/*` (`503`), and `spacewin://config` / `GET /api/v1/config` automatically redact secrets.
