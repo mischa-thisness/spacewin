@@ -6,16 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Added
-- **Animated Walkthrough & CI Hygiene:** Added 56 KB WebP workspace demo (`docs/assets/demo-workspaces.webp`), upgraded CI to `@v7`/`@v6` Actions with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
-
 ### Changed
-- **Documentation & Showcase Refresh (`8cd4f9b`):** Refreshed the `v0.5.0` tray flyout showcase, SDF icon matrix, architecture diagram, and GitHub social preview.
+- **Changelog Alignment (`2026-12-05`):** Aligned `v0.5.0` release entries with tag `v0.5.0` (`8811f47`) and GitHub Release metadata.
 
-## [v0.5.0] — 2026-12-03
+## [v0.5.0] — 2026-12-04
 
 ### Added
 - **Native Windows 11 Virtual Desktops & Numbered Workspaces (`6035ed4`):** Added native Windows 11 Virtual Desktop integration, numbered workspaces, per-workspace window memory, and the `Hold-Alt+Shift` workspace overlay.
+- **Animated Walkthrough & CI Hygiene (`8811f47`):** Added 56 KB WebP workspace demo (`docs/assets/demo-workspaces.webp`), upgraded CI to `@v7`/`@v6` Actions with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
+
+### Changed
+- **Documentation & Showcase Refresh (`8cd4f9b`):** Refreshed the `v0.5.0` tray flyout showcase, SDF icon matrix, architecture diagram, and GitHub social preview.
 
 ## [v0.4.0] — 2026-12-03
 
