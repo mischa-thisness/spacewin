@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-spacewin_mcp.py — Universal Zero-Dependency Stdio & HTTP MCP Server for SpaceWin (v0.3.0).
+spacewin_mcp.py — Universal Zero-Dependency Stdio & HTTP MCP Server for SpaceWin (v0.5.0).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on Windows, macOS, and Linux:
   1. Fast Path (Live Daemon HTTP): Proxies MCP JSON-RPC 2.0 to SpaceWin's embedded Streamable
@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - Python 3.9/3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 SERVER_NAME = "spacewin"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.5.0"
 DEFAULT_PORT = 18439
 DEFAULT_BIND_HOST = "127.0.0.1"
 PIPE_NAME = r"\\.\pipe\SpaceWin_v1"
@@ -1866,7 +1866,7 @@ def run_self_test() -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SpaceWin Universal Stdio & HTTP MCP Server (v0.3.0)")
+    parser = argparse.ArgumentParser(description="SpaceWin Universal Stdio & HTTP MCP Server (v0.5.0)")
     parser.add_argument(
         "--print-config",
         choices=["http", "stdio", "claude", "cursor", "antigravity", "codex", "vscode"],

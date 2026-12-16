@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`spacewin` v0.3.0)
+# MCP & AI Agent Integration (`spacewin` v0.5.0)
 
 SpaceWin ships with an embedded pure-Rust **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE server** (`127.0.0.1:18439`). Whenever `spacewin-daemon.exe` is running, it exposes:
 

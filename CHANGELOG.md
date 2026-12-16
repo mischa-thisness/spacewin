@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Spaceman Live-Layout Tray Icon & Feature Parity (`9fe0e8d`):** Added dynamic live-layout tray icon rendering and full feature parity with Spaceman's tiling workflow.
 
 ### Changed
-- **Documentation & Sovereign Studio Visuals (`5e8ab96`, `21d6748`):** Added Sovereign Studio hero art, hardware icons, schematics, cross-OS screenshots, and an evergreen README hero banner.
+- **Documentation & Visual Showcase (`5e8ab96`, `21d6748`):** Added hero art, hardware icons, schematics, cross-OS screenshots, and an evergreen README hero banner.
 
 ## [v0.3.0] — 2026-11-29
 
